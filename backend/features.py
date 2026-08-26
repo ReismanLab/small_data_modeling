@@ -504,7 +504,28 @@ def as_keys(ligands: list[str]) -> tuple[list[str], list[dict]]:
     return keys, bad
 
 
-def coverage(ligands: list[str], set_keys: list[str]) -> dict:
+def diagnose_absent(ligands: list[str], set_key: str, deep: bool = True,
+                    limit: int = 200) -> dict:
+    """For ligands absent from one database, work out whether they really are.
+
+    Runs only on misses, and filters candidates by molecular formula first —
+    which is invariant under tautomerism and stereochemistry — so the expensive
+    normalisations touch two or three candidates rather than the whole library.
+    """
+    from . import matching
+
+    fs = get_set(set_key)
+    keys, _ = as_keys(ligands)
+    absent = [k for k in keys if k and not fs.has(k)]
+    if not absent:
+        return {"feature_set": set_key, "n_examined": 0,
+                "advice": "Every ligand was found by exact matching."}
+    return {"feature_set": set_key,
+            **matching.diagnose(absent, list(fs.df["_key"]), deep)}
+
+
+def coverage(ligands: list[str], set_keys: list[str],
+             diagnose_misses: bool = True) -> dict:
     """Which ligands are fully usable in every chosen database.
 
     "Usable" means every descriptor has a value. A ligand with a row but a
@@ -540,6 +561,13 @@ def coverage(ligands: list[str], set_keys: list[str]) -> dict:
             "n_descriptors": len(fs.descriptor_columns),
             "fingerprint": fs.fingerprint(),
         }
+        # Only for ligands with no row at all: a ligand that is present but
+        # missing one late-added descriptor is a different problem.
+        if diagnose_misses and c["absent"]:
+            from . import matching
+            if matching.RDKIT:
+                per_set[fs.key]["near_misses"] = matching.LibraryIndex(
+                    list(fs.df["_key"])).explain_misses(c["absent"])
 
     n_bad = sum(unusable_rows)
     return {

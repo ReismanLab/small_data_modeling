@@ -577,6 +577,115 @@ def test_why_unreadable_distinguishes_syntax_from_valence():
     assert "sanitis" in valence or "valence" in valence, valence
 
 
+
+# --------------------------------------------------------------------------- #
+# near-miss diagnosis: why a ligand was "not found"
+# --------------------------------------------------------------------------- #
+_LIB = ["LIB_RR", "LIB_KETO", "LIB_FREEBASE", "LIB_OTHER"]
+_F = {"LIB_RR": "C9H12N2", "LIB_KETO": "C5H8O2", "LIB_OTHER": "C9H12N2",
+      "LIB_FREEBASE": "C4H11N", "Q_SS": "C9H12N2", "Q_ENOL": "C5H8O2",
+      "Q_HCL": "C4H12ClN", "Q_NOVEL": "C20H30N2", "Q_ISOMER": "C9H12N2"}
+_FLAT = {"LIB_RR": "a", "Q_SS": "a", "LIB_KETO": "k", "Q_ENOL": "e",
+         "LIB_OTHER": "o", "Q_ISOMER": "i", "LIB_FREEBASE": "n",
+         "Q_HCL": "n_hcl", "Q_NOVEL": "z"}
+_TAUT = {"LIB_KETO": "X", "Q_ENOL": "X", "LIB_RR": "A", "Q_SS": "A",
+         "LIB_OTHER": "O", "Q_ISOMER": "I", "LIB_FREEBASE": "N",
+         "Q_HCL": "N", "Q_NOVEL": "Z"}
+_NEUT = {"LIB_FREEBASE": "amine", "Q_HCL": "amine", "LIB_RR": "a2",
+         "Q_SS": "a2", "LIB_KETO": "k2", "Q_ENOL": "e2", "LIB_OTHER": "o2",
+         "Q_ISOMER": "i2", "Q_NOVEL": "z2"}
+
+
+def _index():
+    from backend import matching
+    return matching.LibraryIndex(_LIB, formula_fn=_F.get, flat_fn=_FLAT.get,
+                                 tautomer_fn=_TAUT.get, neutral_fn=_NEUT.get)
+
+
+def test_stereoisomer_miss_is_identified_first():
+    """For a chiral ligand library this is the likeliest cause, and it must not
+    be mislabelled as a tautomer — the two need different fixes."""
+    from backend import matching
+    r = _index().explain_miss("Q_SS")
+    assert r["cause"] == matching.STEREO
+    assert r["candidates"] == ["LIB_RR"]
+    assert "ee" in r["message"], "must mention the consequence for the ee sign"
+
+
+def test_tautomer_miss_is_identified():
+    from backend import matching
+    r = _index().explain_miss("Q_ENOL")
+    assert r["cause"] == matching.TAUTOMER and r["candidates"] == ["LIB_KETO"]
+
+
+def test_salt_miss_is_found_despite_a_different_formula():
+    """A hydrochloride has a different formula, so the formula filter cannot
+    see it; the neutralised index has to."""
+    from backend import matching
+    r = _index().explain_miss("Q_HCL")
+    assert r["n_formula_candidates"] == 0
+    assert r["cause"] == matching.PROTONATION
+    assert r["candidates"] == ["LIB_FREEBASE"]
+
+
+def test_same_formula_different_molecule_is_not_oversold():
+    from backend import matching
+    r = _index().explain_miss("Q_ISOMER")
+    assert r["cause"] == matching.COINCIDENCE
+    assert "coincidence" in r["message"]
+
+
+def test_genuinely_absent_ligand_says_so():
+    r = _index().explain_miss("Q_NOVEL")
+    assert r["cause"] is None and not r["candidates"]
+    assert "needs computing" in r["message"]
+
+
+def test_batch_diagnosis_counts_what_is_recoverable():
+    idx = _index()
+    out = idx.explain_misses(["Q_SS", "Q_ENOL", "Q_HCL", "Q_ISOMER", "Q_NOVEL"])
+    assert out["n_recoverable"] == 3
+    assert out["n_genuinely_absent"] == 1
+    assert "expensive mistake" in out["advice"]
+
+
+def test_only_the_formula_index_is_built_eagerly():
+    """The efficiency claim: expensive normalisation runs on candidates only."""
+    calls = {"taut": 0, "neut": 0}
+
+    def taut(s):
+        calls["taut"] += 1
+        return _TAUT.get(s)
+
+    def neut(s):
+        calls["neut"] += 1
+        return _NEUT.get(s)
+
+    from backend import matching
+    idx = matching.LibraryIndex(_LIB, formula_fn=_F.get, flat_fn=_FLAT.get,
+                                tautomer_fn=taut, neutral_fn=neut)
+    assert calls == {"taut": 0, "neut": 0}, "indexing must not normalise"
+    idx.explain_miss("Q_SS")          # resolved by stereo, no tautomer work
+    assert calls["taut"] == 0 and calls["neut"] == 0
+    idx.explain_miss("Q_ENOL")        # needs tautomers, but only for candidates
+    assert 0 < calls["taut"] <= 3, calls
+
+
+def test_real_rdkit_keys_behave_if_available():
+    """With RDKit: formula is invariant under stereochemistry, and the flat key
+    collapses enantiomers while canonical SMILES does not."""
+    from backend import chem, matching
+    if not matching.RDKIT:
+        return
+    rr = chem.canonical_smiles("C[C@H](N)C(=O)O")
+    ss = chem.canonical_smiles("C[C@@H](N)C(=O)O")
+    assert rr != ss
+    assert matching.formula(rr) == matching.formula(ss)
+    assert matching.flat_key(rr) == matching.flat_key(ss)
+    idx = matching.LibraryIndex([rr])
+    assert idx.explain_miss(ss)["cause"] == matching.STEREO
+
+
 # --------------------------------------------------------------------------- #
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())

@@ -162,6 +162,34 @@ app says so when you add the batch, and `python descriptors.py status` lists
 which columns are only in some batches. Backfill by adding a batch with the old
 ligands and the new column.
 
+## When a ligand is reported as missing but isn't
+
+Exact canonical-SMILES matching is the right way to decide identity, but a bare
+"not found" is unhelpful: it says the same thing whether the ligand was never
+computed or is sitting in the library written differently. Before you request
+new calculations, the interface diagnoses each miss — and recomputing a ligand
+you already have is the expensive mistake.
+
+The search is cheap because it only runs on misses and because **molecular
+formula does the filtering**. Formula is invariant under tautomerism and under
+stereochemistry, so any near miss shares a formula with its library entry, and
+the expensive normalisations only ever touch the two or three candidates a
+formula lookup returns. Only the formula index is built over the whole library.
+
+Four causes, tested most-likely-first for a chiral ligand library:
+
+| Cause | What it means | What to do |
+|---|---|---|
+| `stereochemistry` | same constitution, different or absent stereocentres | Decide which configuration you actually used. Descriptors are identical for both enantiomers, and the **sign of ee** depends on the answer |
+| `tautomer` | same molecule, proton and double bond moved | Descriptors belong to the library's tautomer, which may not be the relevant form |
+| `protonation_or_salt` | a counterion or an extra proton; the formula differs, so this is caught on a neutralised, desalted form | Strip the counterion in your sheet |
+| `same_formula_different_structure` | shares a formula, genuinely different molecule | Probably coincidence; the ligand really is absent |
+
+Nothing is ever substituted automatically — the output is a named suggestion for
+a person to accept. Tautomer comparison needs
+`rdkit.Chem.MolStandardize`; without it the stereochemistry and formula checks
+still work, and the interface says so.
+
 ## Missing ligands
 
 When ligands in an uploaded table have no row in the database, the interface can
