@@ -35,3 +35,7 @@ data/incoming/*
 *.ipynb
 notebooks/
 .ipynb_checkpoints/
+
+# macOS
+.DS_Store
+**/.DS_Store
