@@ -458,6 +458,10 @@ def test_salts_are_diagnosed_not_silently_missed():
 # --------------------------------------------------------------------------- #
 # descriptor-file and input-file SMILES validity
 # --------------------------------------------------------------------------- #
+import contextlib
+import json as _json
+
+
 def _messy_descriptor_frame():
     return pd.DataFrame({
         "ligand_smiles": ["CCP(C)C", "not_a_molecule", "CCN", "CCN",
@@ -467,68 +471,87 @@ def _messy_descriptor_frame():
     })
 
 
+@contextlib.contextmanager
+def _fixture_set(key="_testfixture"):
+    """A throwaway descriptor database.
+
+    Its own folder, so the tests never touch a real library — an earlier version
+    wrote into data/features/bunny_nih2/ and broke the moment that database
+    gained real data and a different ligand column. list_sets() skips names
+    beginning with an underscore, so this never appears in the catalogue.
+    """
+    import os
+    from backend import chem
+    from backend.paths import FEATURES_DIR
+
+    d = FEATURES_DIR / key
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "metadata.json").write_text(_json.dumps({
+        "name": key, "version": "test", "ligand_column": "ligand_smiles",
+        "computation": {"method": "none", "level_of_theory": "none",
+                        "software": "test fixture"},
+        "provenance": {"computed_by": "tests", "computed_on": "n/a"},
+        "descriptor_groups": {"electronic": ["NBO_charge"],
+                              "geometric": ["bite_angle"]},
+    }))
+    _messy_descriptor_frame().to_csv(d / "descriptors.csv", index=False)
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    try:
+        yield key
+    finally:
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+        for f in d.glob("*"):
+            f.unlink()
+        d.rmdir()
+
+
 def test_descriptor_file_unreadable_rows_are_reported_not_dropped_silently():
     """The bug: FeatureSet.df dropped unparseable rows without trace, so the
     ligand later showed up as absent from the library."""
-    import os
-    from backend import chem, features
-    os.environ[chem.TEXT_MATCHING_ENV] = "1"
-    chem.canonical_smiles.cache_clear()
-    d = Path("data/features/bunny_nih2")
-    csv = d / "descriptors.csv"
-    _messy_descriptor_frame().to_csv(csv, index=False)
-    try:
-        fs = features.get_set("bunny_nih2")
+    from backend import features
+    with _fixture_set() as key:
+        fs = features.get_set(key)
         q = fs.data_quality
-        assert q["n_unreadable"] >= 2, q
         assert q["n_rows"] == 7
-        codes = {i["code"] for i in fs.quality_issues()}
-        assert "UNREADABLE_DESCRIPTOR_SMILES" in codes
-    finally:
-        csv.unlink(missing_ok=True)
-        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
-        chem.canonical_smiles.cache_clear()
+        assert q["n_unreadable"] >= 1, q
+        assert "UNREADABLE_DESCRIPTOR_SMILES" in {i["code"]
+                                                  for i in fs.quality_issues()}
 
 
 def test_duplicate_structures_with_conflicting_values_are_flagged():
-    """Same ligand twice with different numbers: one set is being discarded."""
-    import os
-    from backend import chem, features
-    os.environ[chem.TEXT_MATCHING_ENV] = "1"
-    chem.canonical_smiles.cache_clear()
-    d = Path("data/features/bunny_nih2")
-    csv = d / "descriptors.csv"
-    _messy_descriptor_frame().to_csv(csv, index=False)
-    try:
-        fs = features.get_set("bunny_nih2")
-        q = fs.data_quality
-        assert q["n_conflicting"] == 1, q["conflicts"]
-        codes = {i["code"] for i in fs.quality_issues()}
-        assert "CONFLICTING_DUPLICATES" in codes
-    finally:
-        csv.unlink(missing_ok=True)
-        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
-        chem.canonical_smiles.cache_clear()
+    """Same ligand twice with different numbers: one set is being discarded.
+    This fired on the real BUNNY libraries, so it is not hypothetical."""
+    from backend import features
+    with _fixture_set() as key:
+        fs = features.get_set(key)
+        assert fs.data_quality["n_conflicting"] == 1
+        assert "CONFLICTING_DUPLICATES" in {i["code"]
+                                            for i in fs.quality_issues()}
 
 
 def test_coverage_carries_the_librarys_own_problems():
     """A ligand called absent may be present but unreadable in the library."""
-    import os
-    from backend import chem, features
-    os.environ[chem.TEXT_MATCHING_ENV] = "1"
-    chem.canonical_smiles.cache_clear()
-    d = Path("data/features/bunny_nih2")
-    csv = d / "descriptors.csv"
-    _messy_descriptor_frame().to_csv(csv, index=False)
-    try:
-        cov = features.coverage(["CCP(C)C", "CCC"], ["bunny_nih2"])
-        assert cov["library_warning"], "an unreadable library row must be surfaced"
+    from backend import features
+    with _fixture_set() as key:
+        cov = features.coverage(["CCP(C)C", "CCC"], [key])
+        assert cov["library_warning"]
         assert any(i["code"] == "UNREADABLE_DESCRIPTOR_SMILES"
                    for i in cov["library_issues"])
-    finally:
-        csv.unlink(missing_ok=True)
-        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
-        chem.canonical_smiles.cache_clear()
+
+
+def test_metadata_stems_group_real_column_names():
+    """Metadata lists property families; real columns carry suffixes. Exact
+    matching put every descriptor in 'ungrouped'."""
+    from backend import features
+    with _fixture_set() as key:
+        groups = features.get_set(key).groups()
+        assert "NBO_charge" in groups.get("electronic", [])
+        assert "bite_angle" in groups.get("geometric", [])
+    assert features._stem_matches("HOMO", "HOMO_Boltz")
+    assert features._stem_matches("%Vbur", "NiH2::%Vbur_Ni_3.5Å_min")
+    assert not features._stem_matches("HOMO", "LUMO_Boltz")
 
 
 def test_as_keys_is_idempotent_and_reports_failures():

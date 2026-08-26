@@ -1,0 +1,45 @@
+name: tests
+
+# Guards the invariants that have no visible symptom when they break:
+# no ligand on both sides of a split, scaling fitted on training rows only,
+# no gaps reaching ROBERT, no silent text matching of SMILES.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"      # the version BUNNY's modeling.yml pins
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Tests
+        run: pytest tests/ -q
+
+      - name: Examples still run
+        run: |
+          python make_notebooks.py
+          python examples/01_ee_and_ddg.py > /dev/null
+          python examples/03_splits_and_noise.py > /dev/null
+          python examples/04_mlr_and_baselines.py > /dev/null
+
+      - name: Constants still match the published values
+        run: |
+          python -c "
+          from backend import thermo
+          problems = thermo.self_check()
+          assert not problems, problems
+          print('ddG constants agree with BUNNY SI Table S15')
+          "

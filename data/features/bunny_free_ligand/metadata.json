@@ -3,7 +3,7 @@
   "label": "BUNNY \u2014 free N,N-ligand (single points on the complex geometry)",
   "version": "1.0-zenodo-19224101",
   "description": "Descriptors of the N,N-bidentate ligand alone. IMPORTANT: this is not a relaxed free ligand. The geometry is taken from an optimised Ni complex with the metal and its two ancillary ligands deleted, and only single points were run on it \u2014 so these are 'ligand in its bound conformation' descriptors. Gave slightly poorer models than NiH2 for Case Study I (test MAE 0.17 against 0.10 kcal/mol), which the paper reads as evidence that catalytically relevant complexes are preferable in sparse-data regimes (SI \u00a76.1.4).",
-  "ligand_column": "ligand_smiles",
+  "ligand_column": "SMILES",
   "computation": {
     "method": "DFT",
     "level_of_theory": "single points only, M06-D3/def2-TZVP, on geometry inherited from the optimised Ni complex. No optimisation or frequency calculation was performed on the free ligand.",
@@ -34,11 +34,10 @@
     "buried_volume_note": "Metal-referenced descriptors are the open question for this set. Buried volume is defined with Ni at the centre of the sphere, and Ni\u2013N distances and the N1\u2013Ni\u2013N2 bite angle all reference an atom that has been deleted. Which of these survive for the free ligand must be read off the delivered file rather than assumed \u2014 see verify_against_data."
   },
   "conformer_condensations": {
-    "Boltz": "Boltzmann-weighted average over the conformer ensemble at 298.15 K, using relative free energies corrected with the gas-phase single-point electronic energy. An estimate rather than exact where the ensemble was truncated.",
+    "min": "lowest value across the conformer ensemble",
     "max": "highest value across the ensemble",
-    "min": "lowest value across the ensemble",
-    "low_E": "value for the lowest-energy conformer (abbreviated LEC in SI Table S39)",
-    "note": "Every descriptor exists in all four condensations, so each appears four times in the table. This is the first of the four naming axes that backend/names.py uses to build swap groups."
+    "avg": "unweighted mean across the ensemble. Note this is NOT the Boltzmann-weighted average used for the two Ni complexes, so free-ligand descriptors are not directly comparable with their complex counterparts condensation-for-condensation.",
+    "note": "Three condensations here against four for the complexes. This settles SI \u00a74.3.3: the Boltzmann weighting and lowest-energy-conformer values really were collected only for the Ni complexes."
   },
   "descriptor_groups": {
     "_matching": "These are the property families of SI Tables S35\u2013S38, listed by property stem rather than by exact column name. Exact column names carry site, radius and condensation suffixes and are reconciled against the delivered file on first load; unmatched names are reported, not silently dropped. The axis-based swap groups (condensation, radius, site, complex) are derived automatically from the real column names by backend/names.py.",
@@ -109,23 +108,25 @@
     "buried_sterimol_radius_angstrom": 5.0
   },
   "ligand_classes": {
-    "note": "The experimental screening set of 31 ligands (SI \u00a75). Used for the leave-one-class-out split in backend/splits.py.",
-    "bipyridine": "L1\u2013L5",
-    "phenanthroline": "L6\u2013L8",
-    "bioxazoline": "L9\u2013L15",
-    "biimidazole": "L16\u2013L17",
-    "pyridine-oxazoline / pyridine-imidazole": "L18\u2013L23",
-    "bisoxazoline": "L24\u2013L31",
-    "si_wording_caveat": "SI \u00a75 names both L9\u2013L15 and L24\u2013L31 'bioxazoline'. From the chelate-ring discussion in \u00a74.3.1 the second group is almost certainly bisoxazoline (Box, six-membered chelate) as against bioxazoline (BiOx, five-membered). Confirm before relying on the class labels."
+    "note": "Read from the 'ligand_class' column of the delivered file, which is what leave_one_class_out uses. The 31-ligand experimental screening set of SI \u00a75 is a subset of these 1068 ligands.",
+    "source": "ligand_class column"
   },
   "verify_against_data": [
-    "WHICH PARENT COMPLEX the geometry came from. SI \u00a74.3 says the metal was removed 'from the complex' without saying whether that was the square planar NiH2 or the tetrahedral NiF2 structure \u2014 and the two give different ligand conformations. This changes what the set means.",
-    "WHETHER ALL FOUR CONDENSATIONS EXIST. SI \u00a74.3.3 states that 'properties have only been collected for the two Ni-ligand complexes', yet \u00a76.1.4 reports free-ligand models. Either the condensation statement is loose or this set is single-conformer. Read it off the file.",
-    "Which metal-referenced descriptors are present, if any (see property_collection_scope.buried_volume_note).",
-    "Reconcile descriptor_groups stems against the real column names, and report any column matching no family.",
-    "Confirm the units of HOMO, LUMO, mu, eta and omega.",
-    "Count ligands and check the set covers the same ligands as the two complex sets \u2014 a ligand present in one set but not another is what the coverage check exists to surface."
+    "RESOLVED: three condensations (min/max/avg), not four - see conformer_condensations. SI \u00a74.3.3 was accurate.",
+    "RESOLVED: 252 columns against 515 for the complexes, consistent with metal-referenced descriptors being absent here.",
+    "STILL OPEN: which parent complex the geometry came from. SI \u00a74.3 says the metal was removed 'from the complex' without saying whether that was the square planar NiH2 or the tetrahedral NiF2 structure, and the two give different ligand conformations.",
+    "Reconcile descriptor_groups stems against the 252 real column names; 'Visible_volume' does not appear in SI Tables S35-S38.",
+    "Confirm the units of HOMO, LUMO, mu, eta and omega."
   ],
   "citation": "Guti\u00e9rrez-Valencia, N. E.; Schleinitz, J.; Wild, T. H.; et al. BUNNY: An N,N-Bidentate Nitrogen Ligand Descriptor Library. ACS Catal. 2026. https://doi.org/10.1021/acscatal.6c02585 \u2014 dataset: https://doi.org/10.5281/zenodo.19224101 (CC-BY-4.0)",
-  "exclude_columns": []
+  "exclude_columns": [],
+  "delivered_file": {
+    "n_ligands": 1068,
+    "n_columns": 252,
+    "ligand_column": "SMILES",
+    "name_column": "id",
+    "class_column": "ligand_class",
+    "condensations_present": "min, max, avg (three - NOT the four of SI Table S39; no Boltzmann weighting and no lowest-energy-conformer value)",
+    "checked_on": "2026-08-26, against the file in this repository"
+  }
 }

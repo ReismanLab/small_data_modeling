@@ -1,7 +1,7 @@
 # How to distrust this code
 
 A test suite written by whoever wrote the code can only fail in ways that author
-anticipated. Mine passes 31 tests, which tells you the code does what I *think*
+anticipated. Mine passes 52 tests, which tells you the code does what I *think*
 it does — not that what I think is right. This document is for establishing the
 second thing.
 
@@ -30,7 +30,7 @@ Then confirm the suite passes on *your* machine, with real RDKit and
 scikit-learn rather than the numpy-only environment I had:
 
 ```bash
-python tests/test_layer.py     # 31 tests, no pytest needed
+python tests/test_layer.py     # 52 tests, no pytest needed
 pytest tests/ -q               # same, if you prefer
 python selftest.py             # the older end-to-end path
 ```

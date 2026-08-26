@@ -44,7 +44,12 @@ SUBSTITUTIONS = [
     (" ", "_"), ("\t", "_"), ("\n", "_"),
 ]
 
-CONDENSATIONS = ("Boltz", "low_E", "LEC", "min", "max")
+# Longest-first, because "low_E" must be tested before "E" could ever match and
+# because endswith is checked in order. `avg` is the free-ligand library's
+# condensation: it carries min/max/avg where the two Ni complexes carry
+# Boltz/min/max/low_E, so a parser that knows only the complexes' four suffixes
+# silently fails to group any free-ligand descriptor.
+CONDENSATIONS = ("Boltz", "low_E", "LEC", "avg", "min", "max")
 SITES = ("N1", "N2", "C1", "C2", "Ni")
 RADIUS_RE = re.compile(r"(?<![0-9])([0-9]\.[05])(?:A|Å)?(?![0-9])")
 

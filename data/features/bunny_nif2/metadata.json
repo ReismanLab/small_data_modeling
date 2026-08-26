@@ -3,7 +3,7 @@
   "label": "BUNNY \u2014 [L\u00b7Ni(F)2] tetrahedral complex",
   "version": "1.0-zenodo-19224101",
   "description": "Descriptors of the N,N-bidentate ligand bound in a tetrahedral [LNi(F)2] complex. Gave the best models for Case Study II (acyl couplings), where the retained kernel-ridge models all used NiF2 features (SI Table S46) \u2014 the opposite of Case Study I, where NiH2 won. The two complexes are therefore not interchangeable, and comparing them is a real experiment rather than a formality.",
-  "ligand_column": "ligand_smiles",
+  "ligand_column": "SMILES",
   "computation": {
     "method": "DFT",
     "level_of_theory": "opt+freq B3LYP-D3(BJ)/LANL2TZ(Ni),6-31G(d)(other atoms); single points M06-D3/def2-TZVP",
@@ -119,23 +119,24 @@
     "buried_sterimol_radius_angstrom": 5.0
   },
   "ligand_classes": {
-    "note": "The experimental screening set of 31 ligands (SI \u00a75). Used for the leave-one-class-out split in backend/splits.py.",
-    "bipyridine": "L1\u2013L5",
-    "phenanthroline": "L6\u2013L8",
-    "bioxazoline": "L9\u2013L15",
-    "biimidazole": "L16\u2013L17",
-    "pyridine-oxazoline / pyridine-imidazole": "L18\u2013L23",
-    "bisoxazoline": "L24\u2013L31",
-    "si_wording_caveat": "SI \u00a75 names both L9\u2013L15 and L24\u2013L31 'bioxazoline'. From the chelate-ring discussion in \u00a74.3.1 the second group is almost certainly bisoxazoline (Box, six-membered chelate) as against bioxazoline (BiOx, five-membered). Confirm before relying on the class labels."
+    "note": "Read from the 'ligand_class' column of the delivered file, which is what leave_one_class_out uses. The 31-ligand experimental screening set of SI \u00a75 is a subset of these 1068 ligands.",
+    "source": "ligand_class column"
   },
   "verify_against_data": [
-    "Which condensations are actually present. SI \u00a74.3.3 says 'properties have only been collected for the two Ni-ligand complexes', implying all four condensations exist here \u2014 but \u00a76.1.4 also reports free-ligand models, so the free-ligand set must have something. Check what each file really contains.",
-    "Reconcile descriptor_groups stems against the real column names, and report any column that matches no family.",
-    "Confirm the units of HOMO, LUMO, mu, eta and omega (eV or hartree).",
-    "Confirm the ligand class labels, in particular the bioxazoline / bisoxazoline wording above.",
-    "Check that %Vbur_octant and %Vbur_quadrant column names survive sanitisation \u2014 they contain commas and en-dashes, e.g. '%Vbur_Ni_octant_\u2013,+,\u2013_min'.",
-    "Count ligands and confirm the 31-ligand screening set is a subset."
+    "RESOLVED: four condensations (Boltz/min/max/low_E) present, as SI Table S39 describes.",
+    "Reconcile descriptor_groups stems against the 515 real column names; 'Visible_volume_Ni' does not appear in SI Tables S35-S38 and will be bucketed as ungrouped until listed.",
+    "Confirm the units of HOMO, LUMO, mu, eta and omega.",
+    "Check that the octant/quadrant column names survive sanitisation (they contain commas and en-dashes)."
   ],
   "citation": "Guti\u00e9rrez-Valencia, N. E.; Schleinitz, J.; Wild, T. H.; et al. BUNNY: An N,N-Bidentate Nitrogen Ligand Descriptor Library. ACS Catal. 2026. https://doi.org/10.1021/acscatal.6c02585 \u2014 dataset: https://doi.org/10.5281/zenodo.19224101 (CC-BY-4.0)",
-  "exclude_columns": []
+  "exclude_columns": [],
+  "delivered_file": {
+    "n_ligands": 1068,
+    "n_columns": 515,
+    "ligand_column": "SMILES",
+    "name_column": "id",
+    "class_column": "ligand_class",
+    "condensations_present": "Boltz, min, max, low_E (four, as SI Table S39 describes)",
+    "checked_on": "2026-08-26, against the file in this repository"
+  }
 }

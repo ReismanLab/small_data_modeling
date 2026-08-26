@@ -59,6 +59,17 @@ def _read(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",")
 
 
+def _norm(s: str) -> str:
+    """Lowercase, alphanumerics only — so '%Vbur' matches 'pcVbur_Ni_3.5A'."""
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def _stem_matches(stem: str, column: str) -> bool:
+    """Does a metadata property family cover this column name?"""
+    col = column.split("::")[-1]
+    return _norm(col).startswith(_norm(stem))
+
+
 def check_metadata(meta: dict) -> list[str]:
     """List the traceability fields this database is missing."""
     problems = [f"missing '{k}'" for k in REQUIRED_METADATA if not meta.get(k)]
@@ -261,7 +272,12 @@ class FeatureSet:
             # would otherwise be iterated character by character.
             if gname.startswith("_") or not isinstance(members, (list, tuple)):
                 continue
-            present = [m for m in members if m in cols]
+            # Match by stem, not by exact name. Metadata lists property families
+            # ("HOMO", "%Vbur") while real columns carry site, radius and
+            # condensation suffixes ("HOMO_Boltz", "%Vbur_Ni_3.5Å_min"), so
+            # exact matching would put every descriptor in "ungrouped".
+            present = [c for c in cols
+                       if any(_stem_matches(m, c) for m in members)]
             if present:
                 out[gname] = present
                 listed.update(present)
