@@ -454,6 +454,129 @@ def test_salts_are_diagnosed_not_silently_missed():
     assert "counterion" in r["advice"]
 
 
+
+# --------------------------------------------------------------------------- #
+# descriptor-file and input-file SMILES validity
+# --------------------------------------------------------------------------- #
+def _messy_descriptor_frame():
+    return pd.DataFrame({
+        "ligand_smiles": ["CCP(C)C", "not_a_molecule", "CCN", "CCN",
+                          "CCO", "CCO", ""],
+        "NBO_charge": [0.10, 0.20, 0.30, 0.30, 0.40, 0.99, 0.5],
+        "bite_angle": [80.0, 81.0, 82.0, 82.0, 83.0, 83.0, 84.0],
+    })
+
+
+def test_descriptor_file_unreadable_rows_are_reported_not_dropped_silently():
+    """The bug: FeatureSet.df dropped unparseable rows without trace, so the
+    ligand later showed up as absent from the library."""
+    import os
+    from backend import chem, features
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    d = Path("data/features/bunny_nih2")
+    csv = d / "descriptors.csv"
+    _messy_descriptor_frame().to_csv(csv, index=False)
+    try:
+        fs = features.get_set("bunny_nih2")
+        q = fs.data_quality
+        assert q["n_unreadable"] >= 2, q
+        assert q["n_rows"] == 7
+        codes = {i["code"] for i in fs.quality_issues()}
+        assert "UNREADABLE_DESCRIPTOR_SMILES" in codes
+    finally:
+        csv.unlink(missing_ok=True)
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+
+
+def test_duplicate_structures_with_conflicting_values_are_flagged():
+    """Same ligand twice with different numbers: one set is being discarded."""
+    import os
+    from backend import chem, features
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    d = Path("data/features/bunny_nih2")
+    csv = d / "descriptors.csv"
+    _messy_descriptor_frame().to_csv(csv, index=False)
+    try:
+        fs = features.get_set("bunny_nih2")
+        q = fs.data_quality
+        assert q["n_conflicting"] == 1, q["conflicts"]
+        codes = {i["code"] for i in fs.quality_issues()}
+        assert "CONFLICTING_DUPLICATES" in codes
+    finally:
+        csv.unlink(missing_ok=True)
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+
+
+def test_coverage_carries_the_librarys_own_problems():
+    """A ligand called absent may be present but unreadable in the library."""
+    import os
+    from backend import chem, features
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    d = Path("data/features/bunny_nih2")
+    csv = d / "descriptors.csv"
+    _messy_descriptor_frame().to_csv(csv, index=False)
+    try:
+        cov = features.coverage(["CCP(C)C", "CCC"], ["bunny_nih2"])
+        assert cov["library_warning"], "an unreadable library row must be surfaced"
+        assert any(i["code"] == "UNREADABLE_DESCRIPTOR_SMILES"
+                   for i in cov["library_issues"])
+    finally:
+        csv.unlink(missing_ok=True)
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+
+
+def test_as_keys_is_idempotent_and_reports_failures():
+    from backend import chem, features
+    if not chem.rdkit_available():
+        return
+    once, bad = features.as_keys(["c1ccncc1", "C1=CC=CN=C1", "nonsense!!"])
+    twice, _ = features.as_keys([k for k in once if k])
+    assert once[0] == once[1], "two spellings must give one key"
+    assert twice == [k for k in once if k], "canonicalising twice is a no-op"
+    assert len(bad) == 1 and bad[0]["reason"]
+
+
+def test_input_file_smiles_are_checked_once_the_column_is_known():
+    """The user's file: per-row reasons, not just a count."""
+    import os
+    from backend import chem, ingest
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    try:
+        df = pd.DataFrame({"Ligand SMILES": ["CCP(C)C", "not_a_molecule",
+                                             "c1ccncc1", "CCP.Cl", ""],
+                           "ee (%)": [71, 55, 0, 33, 20]})
+        mapping = {"ligand": "Ligand SMILES", "ee": "ee (%)", "yield": None,
+                   "ligand_name": None, "reference": [], "notes": []}
+        issues, summary = ingest.validate(df, mapping)
+        codes = {i.code for i in issues}
+        assert "INVALID_SMILES" in codes
+        assert "MULTI_FRAGMENT_LIGAND" in codes, "salts must be flagged"
+        assert summary["smiles_check"]["n_rows"] == 5
+        bad = next(i for i in issues if i.code == "INVALID_SMILES")
+        assert bad.rows, "offending spreadsheet rows must be listed"
+    finally:
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+
+
+def test_why_unreadable_distinguishes_syntax_from_valence():
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    assert chem.why_unreadable("c1ccncc1") == ""
+    syntax = chem.why_unreadable("C1CC")            # unclosed ring
+    valence = chem.why_unreadable("C1CC1(C)(C)(C)C")  # five bonds to carbon
+    assert syntax and valence
+    assert "sanitis" in valence or "valence" in valence, valence
+
+
 # --------------------------------------------------------------------------- #
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())

@@ -134,6 +134,7 @@ class FeatureSet:
                 self.data_path = found[0] if found else None
 
         self.metadata_problems = check_metadata(self.meta)
+        self.load_report: dict = {}
 
     @property
     def usable(self) -> bool:
@@ -172,12 +173,70 @@ class FeatureSet:
                     raise ValueError(
                         f"'{self.key}' has no ligand identifier column "
                         f"(expected one of {ID_COLUMNS} or metadata.ligand_column)")
-                df["_key"] = [chem.canonical_smiles(v) if isinstance(v, str) else None
-                              for v in df[id_col]]
+                # Validate before dropping. A descriptor row whose SMILES cannot
+                # be read used to vanish here, and the ligand it described was
+                # then reported as absent from the library - which reads as
+                # missing data rather than a broken row.
+                check = chem.validate_smiles_column(df[id_col], id_col)
+                df["_key"] = check["canonical"]
+                numeric = [c for c in df.columns
+                           if c != id_col and c != "_key"
+                           and pd.api.types.is_numeric_dtype(df[c])]
+                self.load_report = {
+                    **{k: v for k, v in check.items() if k != "canonical"},
+                    **chem.duplicate_conflicts(check, df, numeric),
+                }
                 df = df[df["_key"].notna()].drop_duplicates("_key", keep="first")
             self._df = df.reset_index(drop=True)
             self._index = {k: i for i, k in enumerate(self._df["_key"])}
         return self._df
+
+    @property
+    def data_quality(self) -> dict:
+        """What loading this database found wrong with it. Empty until loaded."""
+        if self._df is None:
+            try:
+                _ = self.df
+            except Exception as exc:
+                return {"error": str(exc)}
+        if self.layout == "append-only-batches":
+            return dict(self._df.attrs.get("load_report", {}))
+        return dict(getattr(self, "load_report", {}) or {})
+
+    def quality_issues(self) -> list[dict]:
+        """Data-quality problems worth putting in front of the user."""
+        q = self.data_quality
+        out = []
+        if q.get("error"):
+            return [{"severity": "error", "code": "LOAD_FAILED",
+                     "message": q["error"]}]
+        if q.get("n_unreadable"):
+            examples = "; ".join(
+                f"row {u['row']}: {u['value']!r} ({u['reason'][:50]})"
+                for u in (q.get("unreadable") or [])[:3])
+            out.append({
+                "severity": "error", "code": "UNREADABLE_DESCRIPTOR_SMILES",
+                "message": (f"{q['n_unreadable']} of {q['n_rows']} rows in "
+                            f"'{self.key}' have a structure RDKit cannot read, "
+                            f"so those ligands are missing from the library "
+                            f"entirely and will be reported as absent."),
+                "fix": f"Correct them at the source. First few - {examples}",
+                "n": q["n_unreadable"]})
+        if q.get("n_conflicting"):
+            out.append({
+                "severity": "warning", "code": "CONFLICTING_DUPLICATES",
+                "message": (f"{q['n_conflicting']} structure(s) in '{self.key}' "
+                            f"appear more than once with different descriptor "
+                            f"values; only the first row is kept."),
+                "fix": q.get("advice", ""), "n": q["n_conflicting"]})
+        elif q.get("n_duplicated_keys"):
+            out.append({
+                "severity": "info", "code": "DUPLICATE_STRUCTURES",
+                "message": (f"{q['n_duplicated_keys']} structure(s) in "
+                            f"'{self.key}' are written more than one way; their "
+                            f"values agree, so collapsing them loses nothing."),
+                "fix": "", "n": q["n_duplicated_keys"]})
+        return out
 
     @property
     def descriptor_columns(self) -> list[str]:
@@ -263,6 +322,12 @@ class FeatureSet:
                 d["n_ligands"] = int(len(self.df))
                 d["n_descriptors"] = len(self.descriptor_columns)
                 d["groups"] = {g: len(m) for g, m in self.groups().items()}
+                q = self.data_quality
+                d["data_quality"] = {k: q.get(k) for k in
+                                     ("n_rows", "n_readable", "n_unreadable",
+                                      "n_unique", "n_duplicated_keys",
+                                      "n_conflicting", "rdkit")}
+                d["quality_issues"] = self.quality_issues()
             except Exception as exc:
                 d["usable"] = False
                 d["metadata_error"] = str(exc)
@@ -420,6 +485,25 @@ def add_descriptors(key: str, table: pd.DataFrame, note: str = "",
 # --------------------------------------------------------------------------- #
 # coverage
 # --------------------------------------------------------------------------- #
+def as_keys(ligands: list[str]) -> tuple[list[str], list[dict]]:
+    """Normalise a ligand list to identity keys, idempotently.
+
+    Callers are supposed to pass canonical SMILES already, but canonicalising a
+    canonical SMILES is a no-op while forgetting to canonicalise gives a silently
+    wrong answer — so it is done defensively here. Anything unreadable is
+    returned separately rather than dropped.
+    """
+    keys, bad = [], []
+    for i, lg in enumerate(ligands):
+        k = chem.canonical_smiles(lg) if isinstance(lg, str) else None
+        if k is None:
+            bad.append({"position": i, "value": (str(lg)[:120] if lg is not None
+                                                 else None),
+                        "reason": chem.why_unreadable(lg) or "unknown"})
+        keys.append(k)
+    return keys, bad
+
+
 def coverage(ligands: list[str], set_keys: list[str]) -> dict:
     """Which ligands are fully usable in every chosen database.
 
@@ -429,8 +513,13 @@ def coverage(ligands: list[str], set_keys: list[str]) -> dict:
     because the fix is different.
     """
     chem.require_matching("A coverage report")
+    ligands, unreadable = as_keys(ligands)
     sets = [get_set(k) for k in set_keys]
     per_set = {}
+    # Unreadable rows in a descriptor file masquerade as absent ligands, so the
+    # library's own problems are reported alongside the coverage numbers.
+    library_issues = [{**i, "feature_set": fs.key}
+                      for fs in sets for i in fs.quality_issues()]
     # per row, so this figure always equals the number of rows build_matrix keeps
     unusable_rows = [False] * len(ligands)
     for fs in sets:
@@ -463,6 +552,14 @@ def coverage(ligands: list[str], set_keys: list[str]) -> dict:
                                       if bad})[:200],
         "total_descriptors": sum(v["n_descriptors"] for v in per_set.values()),
         "can_proceed_with_all": n_bad == 0,
+        "unreadable_query_ligands": unreadable,
+        "n_unreadable_query_ligands": len(unreadable),
+        "library_issues": library_issues,
+        "library_warning": (
+            "Some ligands reported as absent may not be absent: see "
+            "library_issues, where a descriptor row with an unreadable "
+            "structure has been dropped from the library."
+            if any(i["severity"] == "error" for i in library_issues) else None),
     }
 
 
@@ -480,6 +577,7 @@ def build_matrix(ligands: list[str], set_keys: list[str],
     # Descriptor lookup is pure identity matching, so it must not proceed on
     # text comparison: a mismatch would show up as a missing ligand.
     chem.require_matching("Building a descriptor matrix")
+    ligands, unreadable_query = as_keys(ligands)
     sets = [get_set(k) for k in set_keys]
     blocks = [fs.rows_for(ligands) for fs in sets]
     X = pd.concat(blocks, axis=1)
@@ -488,6 +586,10 @@ def build_matrix(ligands: list[str], set_keys: list[str],
     incomplete = X.drop(columns=["ligand_smiles"]).isna().any(axis=1)
     record = {
         "feature_sets": [fs.fingerprint() for fs in sets],
+        "chem": chem.fingerprint(),
+        "unreadable_query_ligands": unreadable_query,
+        "library_issues": [{**i, "feature_set": fs.key}
+                           for fs in sets for i in fs.quality_issues()],
         "descriptor_groups": {f"{fs.key}::{g}": [f"{fs.key}::{c}" for c in cols]
                               for fs in sets for g, cols in fs.groups().items()},
         "n_ligands_in": len(ligands),

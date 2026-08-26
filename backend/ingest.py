@@ -179,17 +179,47 @@ def validate(df: pd.DataFrame, mapping: dict) -> tuple[list[Issue], dict]:
                             "Choose one of the listed columns.", column=lig))
         return issues, summary
 
+    # Full validation of the ligand column, now that the user has told us which
+    # column it is. Reasons are reported per row, because "could not be parsed"
+    # and "impossible valence" call for different corrections.
     raw = df[lig].astype("object")
-    canon = [chem.canonical_smiles(v) if isinstance(v, str) else None for v in raw]
+    check = chem.validate_smiles_column(raw, lig)
+    canon = check["canonical"]
+    summary["smiles_check"] = {k: v for k, v in check.items() if k != "canonical"}
+
     bad = [i + 2 for i, c in enumerate(canon) if c is None]
     if bad:
         sev = "error" if len(bad) > 0.5 * len(df) else "warning"
+        reasons: dict[str, int] = {}
+        for u in check["unreadable"]:
+            reasons[u["reason"]] = reasons.get(u["reason"], 0) + 1
+        detail = "; ".join(f"{n}× {r}" for r, n in
+                           sorted(reasons.items(), key=lambda kv: -kv[1])[:3])
+        examples = ", ".join(f"row {u['row'] + 2}: {u['value']!r}"
+                             for u in check["unreadable"][:3])
         issues.append(Issue(
             "INVALID_SMILES", sev,
-            f"{len(bad)} of {len(df)} ligand entries could not be parsed as a structure.",
-            "Fix those SMILES in the file, or proceed and they will be dropped.",
+            f"{len(bad)} of {len(df)} ligand entries could not be read as a "
+            f"structure ({detail}).",
+            f"These rows are dropped, and their ligands will be missing from "
+            f"every model. Fix them in the file and upload again. First few — "
+            f"{examples}.",
             column=lig, rows=bad))
     summary["n_valid_ligands"] = int(sum(c is not None for c in canon))
+
+    # Salts and counterions: a likely cause of a ligand later being reported as
+    # absent from the descriptor library when it is present as the free base.
+    frags = chem.fragment_report([c for c in canon if c])
+    if frags["n_multi_fragment"]:
+        summary["fragments"] = frags
+        issues.append(Issue(
+            "MULTI_FRAGMENT_LIGAND", "warning",
+            f"{frags['n_multi_fragment']} ligand(s) describe more than one "
+            f"disconnected species — usually a salt or counterion.",
+            "The descriptor library almost certainly stores the free ligand, so "
+            "these will be reported as having no descriptors. Strip the "
+            "counterion in your file, or use chem.largest_fragment().",
+            column=lig))
 
     ser = pd.Series(canon)
     dup_mask = ser.duplicated(keep=False) & ser.notna()

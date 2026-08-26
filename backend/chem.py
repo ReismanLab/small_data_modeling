@@ -153,6 +153,105 @@ def largest_fragment(smiles: str) -> str | None:
     return Chem.MolToSmiles(biggest)
 
 
+@lru_cache(maxsize=100_000)
+def why_unreadable(smiles: str) -> str:
+    """Why RDKit rejected a SMILES, in terms a chemist can act on.
+
+    Distinguishing a syntax error from a valence error matters: the first is a
+    typo, the second is usually a real drawing mistake.
+    """
+    if not isinstance(smiles, str) or not smiles.strip():
+        return "blank"
+    if not RDKIT:
+        return "RDKit not installed, so the structure could not be read"
+    s = smiles.strip()
+    if Chem.MolFromSmiles(s) is not None:
+        return ""
+    try:
+        loose = Chem.MolFromSmiles(s, sanitize=False)
+    except Exception:
+        loose = None
+    if loose is not None:
+        return ("the SMILES parses but fails sanitisation — usually an "
+                "impossible valence or an aromatic ring that cannot be "
+                "kekulised")
+    return "the SMILES could not be parsed at all — likely a typo or truncation"
+
+
+def validate_smiles_column(values, label: str = "ligand") -> dict:
+    """Check a column of SMILES: what is unreadable, and what collides.
+
+    Used for both the uploaded experimental table and every descriptor file,
+    because a descriptor row whose SMILES cannot be read does not merely
+    disappear — the ligand it described is later reported as absent from the
+    library, which looks like missing data rather than a broken row.
+
+    Duplicates are reported too. Two spellings of one molecule collapsing to a
+    single key is normally fine, but if their descriptor values differ, one of
+    them is being silently discarded.
+    """
+    raw = list(values)
+    canonical: list[str | None] = []
+    unreadable: list[dict] = []
+    by_key: dict[str, list[int]] = {}
+
+    for i, v in enumerate(raw):
+        key = canonical_smiles(v) if isinstance(v, str) else None
+        canonical.append(key)
+        if key is None:
+            unreadable.append({"row": i, "value": (str(v)[:120] if v is not None
+                                                   else None),
+                               "reason": why_unreadable(v) or "unknown"})
+        else:
+            by_key.setdefault(key, []).append(i)
+
+    duplicates = {k: rows for k, rows in by_key.items() if len(rows) > 1}
+    return {
+        "column": label,
+        "n_rows": len(raw),
+        "n_readable": sum(1 for c in canonical if c is not None),
+        "n_unreadable": len(unreadable),
+        "n_unique": len(by_key),
+        "unreadable": unreadable[:100],
+        "duplicates": {k: v for k, v in list(duplicates.items())[:50]},
+        "n_duplicated_keys": len(duplicates),
+        "canonical": canonical,
+        "rdkit": RDKIT_VERSION,
+    }
+
+
+def duplicate_conflicts(report: dict, frame, columns) -> dict:
+    """Of the duplicated structures, which carry disagreeing descriptor values.
+
+    A genuine conflict: the same ligand appearing twice with different numbers
+    means one set is about to be discarded by whichever row happens to come
+    first.
+    """
+    import numpy as np
+
+    conflicts = {}
+    for key, rows in (report.get("duplicates") or {}).items():
+        block = frame.iloc[rows][list(columns)].to_numpy(dtype=float)
+        if len(block) < 2:
+            continue
+        spread = np.nanmax(block, axis=0) - np.nanmin(block, axis=0)
+        differing = [c for c, s in zip(columns, spread)
+                     if np.isfinite(s) and s > 1e-9]
+        if differing:
+            conflicts[key] = {"rows": rows, "n_columns_differing": len(differing),
+                              "examples": differing[:8]}
+    return {
+        "n_conflicting": len(conflicts),
+        "conflicts": dict(list(conflicts.items())[:25]),
+        "advice": ("The same structure appears more than once with different "
+                   "descriptor values. Only the first row is kept, so the "
+                   "others are being discarded silently — decide which is "
+                   "correct and remove the rest." if conflicts else
+                   "Duplicated structures carry identical values, so collapsing "
+                   "them loses nothing."),
+    }
+
+
 def fragment_report(smiles_list) -> dict:
     """Multi-fragment entries, the most likely cause of a silent match failure.
 

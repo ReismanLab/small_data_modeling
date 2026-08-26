@@ -120,6 +120,15 @@ def cmd_status(a) -> None:
         print(f"  {s.get('n_ligands', 0)} ligands, "
               f"{s.get('n_descriptors', 0)} descriptors, "
               f"groups: {s.get('groups', {})}")
+        q = s.get("data_quality") or {}
+        if q:
+            print(f"  structures: {q.get('n_readable')} readable of "
+                  f"{q.get('n_rows')}, {q.get('n_unique')} unique "
+                  f"(RDKit {q.get('rdkit')})")
+        for issue in s.get("quality_issues") or []:
+            print(f"  {issue['severity'].upper()}: {issue['message']}")
+            if issue.get("fix"):
+                print(f"     -> {issue['fix'][:150]}")
         store = s.get("store")
         if store:
             print(f"  {store['n_batches']} batches, last added "

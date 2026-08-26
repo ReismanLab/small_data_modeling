@@ -197,7 +197,11 @@ def load(root: Path, ligand_column: str | None = None,
               f"{root.name}-{vh}-{_disk_signature(root, index)}-rd{rd}{batch_suffix()}")
     if use_cache and cached.exists():
         try:
-            return _read_table(cached)
+            hit = _read_table(cached)
+            side = cached.with_suffix(".report.json")
+            if side.exists():
+                hit.attrs["load_report"] = json.loads(side.read_text())
+            return hit
         except Exception:
             cached.unlink(missing_ok=True)
 
@@ -223,8 +227,16 @@ def load(root: Path, ligand_column: str | None = None,
     if id_col not in out.columns:
         raise ValueError(f"batches have no '{id_col}' column "
                          f"(found: {', '.join(map(str, out.columns[:12]))})")
-    out["_key"] = [chem.canonical_smiles(v) if isinstance(v, str) else None
-                   for v in out[id_col]]
+    # Validate before dropping, and keep the report on the frame: a row whose
+    # SMILES cannot be read used to disappear here without trace, and the
+    # ligand would later be reported as absent from the library.
+    check = chem.validate_smiles_column(out[id_col], id_col)
+    out["_key"] = check["canonical"]
+    numeric = [c for c in out.columns
+               if c not in (id_col, "_key", "_batch")
+               and pd.api.types.is_numeric_dtype(out[c])]
+    report = {**{k: v for k, v in check.items() if k != "canonical"},
+              **chem.duplicate_conflicts(check, out, numeric)}
     out = out[out["_key"].notna()]
 
     # A later batch supersedes an earlier one cell by cell, not row by row: a
@@ -237,9 +249,14 @@ def load(root: Path, ligand_column: str | None = None,
               .last()
               .reset_index(drop=True))
 
+    out.attrs["load_report"] = report
     if use_cache:
         try:
             _write_table(out, cached)
+            # attrs do not survive a parquet/CSV round trip, so the report is
+            # written beside the cached table
+            (cached.with_suffix(".report.json")).write_text(
+                json.dumps(to_jsonable(report), indent=2))
         except Exception:
             pass          # a cache we cannot write is not an error
     return out
