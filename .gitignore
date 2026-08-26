@@ -23,3 +23,7 @@ robert_stdout.txt
 # the SI PDF and any published data dropped in for validation
 *.pdf
 *_si_*.pdf
+
+# third-party validation data, published elsewhere
+data/incoming/*
+!data/incoming/README.md
