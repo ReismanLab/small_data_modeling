@@ -27,3 +27,11 @@ robert_stdout.txt
 # third-party validation data, published elsewhere
 data/incoming/*
 !data/incoming/README.md
+
+# Notebooks stay out of git: their outputs make diffs unreadable and can carry
+# unpublished data. The runnable sources live in examples/*.py (jupytext
+# percent format, committed and diffable); `python make_notebooks.py` turns
+# them into notebooks/ for actual use.
+*.ipynb
+notebooks/
+.ipynb_checkpoints/

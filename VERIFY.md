@@ -1,0 +1,168 @@
+# How to distrust this code
+
+A test suite written by whoever wrote the code can only fail in ways that author
+anticipated. Mine passes 31 tests, which tells you the code does what I *think*
+it does — not that what I think is right. This document is for establishing the
+second thing.
+
+Work through it in order. Each section is a way of not taking my word for it.
+
+## 0. Install
+
+```bash
+cd ~/Desktop/NN_workflow
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt          # pinned to the BUNNY modeling.yml
+pip install -r requirements-dev.txt      # pytest, jupyterlab, jupytext
+```
+
+`scikit-learn` is pinned to 1.7.2 deliberately — the version the published
+models were built with. If pip resolves something else, reproducing coefficients
+in M1c stops being meaningful.
+
+ROBERT is a separate install, and not needed until you run a model search:
+
+```bash
+pip install robert
+```
+
+Then confirm the suite passes on *your* machine, with real RDKit and
+scikit-learn rather than the numpy-only environment I had:
+
+```bash
+python tests/test_layer.py     # 31 tests, no pytest needed
+pytest tests/ -q               # same, if you prefer
+python selftest.py             # the older end-to-end path
+```
+
+## 1. Run the examples
+
+```bash
+python make_notebooks.py       # examples/*.py -> notebooks/*.ipynb (gitignored)
+jupyter lab notebooks/
+```
+
+| Notebook | What it lets you check |
+|---|---|
+| `01_ee_and_ddg` | ΔΔG‡ against SI Table S15 by hand; the error bars diverging near 100% ee; what happens to `>99` and `n.d.` |
+| `02_stereo_checks` | the mirror test on real BiOx and PyOx SMILES, with actual RDKit; a deliberately corrupted enantiomer pair |
+| `03_splits_and_noise` | how much a row-wise split would flatter a model, versus grouped; pooled σ and the R²_max ceiling |
+| `04_mlr_and_baselines` | sparse MLR recovering a planted model; the gap-penalty sensitivity; descriptors losing to a ligand-class baseline |
+
+Every example prints numbers you can check independently. Where a claim is
+checkable by hand, the notebook says how.
+
+## 2. Break it on purpose
+
+This is the most valuable thing you can do, and it takes twenty minutes. Make
+each change, run `python tests/test_layer.py`, and confirm the *named* test
+fails. **A mutation that does not break a test means that test is decoration.**
+
+| Change | File | Test that must fail |
+|---|---|---|
+| `R_KCAL = 1.987e-3` → `8.314e-3` (kJ not kcal) | `thermo.py` | `test_ddg_matches_the_published_values` |
+| `DEFAULT_TEMPERATURE_K` → `273.15` | `thermo.py` | `test_ddg_matches_the_published_values` |
+| `EE_REFUSE = 100.0` → `101.0` | `thermo.py` | `test_ddg_refuses_the_singularity` |
+| in `parse_ee`, drop the `s[0] in "><≥≤"` branch | `thermo.py` | `test_parse_ee_handles_real_spreadsheets` |
+| in `invert_tags`, remove the `\x00` placeholder step | `stereo.py` | `test_invert_tags_is_an_involution` |
+| in `analyse`, change `(a > 0) == (b > 0)` to `!=` | `stereo.py` | `test_enantiomer_pair_with_the_same_sign_blocks` |
+| in `fold`, return `folded: True` regardless of `blocked` | `stereo.py` | `test_enantiomer_pair_with_the_same_sign_blocks` |
+| in `NameMap.build`, drop the `while safe in to_original` loop | `names.py` | `test_colliding_names_stay_distinct_and_are_recorded` |
+| in `swap_groups`, replace `out[m].update(...)` with `out[m] = set(...)` | `names.py` | `test_swap_groups_overlap_across_axes` |
+| `MIN_DF = 5` → `1` | `replicates.py` | `test_noise_floor_is_suppressed_when_barely_estimated` |
+| in `summarise`, use `np.mean([sd²])` instead of pooling | `replicates.py` | `test_pooled_sigma_recovers_planted_noise` (usually) |
+| in `_fold`, delete the `overlap` assertion | `splits.py` | `test_no_ligand_is_ever_on_both_sides` |
+| in `_rows_for`, index rows rather than groups | `splits.py` | `test_no_ligand_is_ever_on_both_sides` |
+| in `collinear`, `return False` immediately | `sparse_mlr.py` | `test_intra_model_collinearity_is_enforced` |
+| in `Scaler.fit`, fit on all rows not train | `sparse_mlr.py` | `test_scaler_is_fitted_on_training_rows_only` |
+| in `prepare`, remove the `gaps.sum()` check | `robert_io.py` | `test_handoff_refuses_missing_descriptors` |
+| `FIXED_ARGS["auto_fill"]` → `True` | `robert_io.py` | `test_handoff_writes_sanitised_csvs` |
+
+`git checkout -- backend/` puts everything back.
+
+Two of these matter more than the rest. The `Scaler` mutation is information
+leakage — the classic way to publish an over-optimistic model. The `_rows_for`
+mutation is R9, the ligand-level leak, which would inflate every test score in
+the project without any visible symptom.
+
+## 3. Feed it deliberately broken data
+
+The point of the ingest checks is that bad data produces a *named refusal*, not
+a plausible-looking number. Each of these should be caught, and you should be
+able to tell which check caught it:
+
+| Input | Expected |
+|---|---|
+| ee = `100` | refused, with an explanation about detection limits |
+| ee = `>99` | censored; excluded by default, or used as `99` under the `limit` policy — never silently `99` |
+| ee = `n.d.`, blank, `abc` | no value, row unusable, reason recorded |
+| an (R,R)/(S,S) pair with both ee positive | **blocks**, and folding refuses |
+| an (R,R)/(S,S) pair with opposite signs | folded, and reported as a new replicate |
+| a ligand with no stereocentres in an ee dataset | flagged achiral |
+| an atropisomeric biaryl | flagged *undecidable*, not quietly called achiral |
+| a descriptor matrix with one `NaN` | handoff refuses, mentioning ROBERT's KNN imputer |
+| ee column with 2 replicates only | no R²_max reported, and it says why |
+| a ligand in two reactions, split by row | must be impossible — every split is grouped |
+
+Notebook `02` sets several of these up for you.
+
+## 4. What is *not* covered
+
+Being explicit, because a passing suite invites the wrong conclusion.
+
+- **The science.** Nothing here has touched real BUNNY data. Every number in the
+  tests is synthetic or taken from the paper's own tables.
+- **`stereo.py` against real RDKit.** My tests inject fake mirror functions,
+  because RDKit was not installed where I worked. The RDKit paths —
+  `mirror_smiles`, `FindPotentialStereo`, the biaryl SMARTS — have never
+  executed. Notebook `02` is the first time they will. **Treat this as the most
+  likely place to find a bug.**
+- **`robert_io.run()`**. The handoff files are tested; the invocation is not.
+  ROBERT has never been run from here.
+- **The older engine** (`modeling.py`, `workflows.py`, `validity.py`,
+  `plots.py`, `main.py`). Verified only by adversarial review with a stubbed
+  scikit-learn, and scheduled for deletion during M1.
+- **The null test.** The single most important check — shuffle the outcomes and
+  confirm nothing passes — is milestone M2 and is *not yet implemented*. Until it
+  is, take any "pass" verdict as provisional.
+- **Baseline comparison is not yet wired into the pipeline.** `baselines.py`
+  works standalone; nothing calls it automatically yet.
+
+## 5. Reading the code in a useful order
+
+Smallest and most checkable first:
+
+1. `backend/thermo.py` — pure functions, one formula, constants you can verify
+   against Table S15 with a calculator.
+2. `backend/replicates.py` — textbook statistics; check the pooled-variance
+   formula and the χ² interval against any reference.
+3. `backend/names.py` — string handling, no maths.
+4. `backend/splits.py` — read `_fold` and satisfy yourself the assertion cannot
+   be bypassed.
+5. `backend/stereo.py` — the decision table in `analyse`. Ask whether the four
+   outcomes are the right four.
+6. `backend/sparse_mlr.py` — the part I would most expect to differ from your
+   published protocol. Compare against
+   `SigmanGroup/BNNY/modeling/linear_modeling_oos_validations_cs1.ipynb`.
+7. `backend/robert_io.py` — read the three numbered points in the docstring and
+   check them against ROBERT's own source.
+
+## 6. Where I would look for my own mistakes
+
+Being specific rather than modest:
+
+- **`sparse_mlr.search`** — the stepwise growth is fiddlier than the rest, and
+  the `frontier` bookkeeping is the code I am least confident in. The exhaustive
+  path (subsets up to 2 terms) is solid; the stepwise extension to 3 is where I
+  would look first.
+- **The gap penalty weight.** Default 0.5, invented by me. On synthetic data it
+  demoted a correct model from rank 1 to rank 11. Your SI describes the penalty
+  but not its weight — this needs calibrating against CS I.
+- **`names.axes` site matching** takes the *first* site token it finds, so a name
+  mentioning two sites (`Sterimol_B5_N2_Ni`) is assigned one of them. That is
+  fine for grouping but may not be what you would call the site.
+- **`kennard_stone`** averages descriptors per ligand before selecting, which is
+  a reasonable but arbitrary choice for pooled reactions.
+- **`thermo.parse_ee`** accepts a comma decimal separator, which means `1,5`
+  becomes `1.5` rather than being rejected. Deliberate, but if your data ever
+  contains thousands separators it will silently mangle them.
