@@ -1,0 +1,1251 @@
+/* Ligand correlation workbench - single-file interface, no build step. */
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* ------------------------------------------------------------------ api --- */
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: opts.body instanceof FormData ? undefined
+      : { "Content-Type": "application/json", ...(opts.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({ error: "Bad response from server" }));
+  // Only the HTTP status decides whether the request failed. A successful
+  // response describing a failed *run* is still a successful response.
+  // FastAPI puts its own messages under "detail", ours are under "error".
+  if (!res.ok) throw new Error(data.error
+    || (typeof data.detail === "string" ? data.detail : null)
+    || `HTTP ${res.status}`);
+  return data;
+}
+const post = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || {}) });
+const num = (v, d = 3) => (v === null || v === undefined ? "-" : Number(v).toFixed(d));
+
+/* --------------------------------------------------------------- widgets --- */
+function Err({ e, onClose }) {
+  if (!e) return null;
+  return <div className="err"><b>Something went wrong.</b> {String(e)}
+    {onClose && <> <button className="link" onClick={onClose}>dismiss</button></>}</div>;
+}
+
+function Pick({ on, disabled, label, desc, meta, children, onClick }) {
+  return (
+    <div className={`pick ${on ? "on" : ""} ${disabled ? "bad" : ""}`}
+         onClick={disabled ? undefined : onClick}>
+      <input type="checkbox" checked={!!on} disabled={disabled} readOnly />
+      <div style={{ flex: 1 }}>
+        <div className="label">{label}</div>
+        {desc && <div className="desc">{desc}</div>}
+        {meta && <div className="meta">{meta}</div>}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Issues({ items }) {
+  if (!items || !items.length) return null;
+  const order = { error: 0, warning: 1, info: 2 };
+  return <>{[...items].sort((a, b) => order[a.severity] - order[b.severity]).map((i, k) => (
+    <div key={k} className={`issue ${i.severity}`}>
+      <b>{i.message}</b>
+      {i.fix && <div className="fix">{i.fix}</div>}
+      {i.row_count > 0 && <div className="rows">
+        spreadsheet row{i.row_count > 1 ? "s" : ""}: {i.rows.join(", ")}
+        {i.row_count > i.rows.length && ` ... (${i.row_count} total)`}
+      </div>}
+    </div>
+  ))}</>;
+}
+
+function Table({ columns, rows, limit = 12 }) {
+  return (
+    <div className="scroll">
+      <table className="grid">
+        <thead><tr>{columns.map(c => <th key={c}>{c}</th>)}</tr></thead>
+        <tbody>{rows.slice(0, limit).map((r, i) => (
+          <tr key={i}>{columns.map(c => (
+            <td key={c}>{r[c] === null || r[c] === undefined ? "" : String(r[c])}</td>
+          ))}</tr>))}</tbody>
+      </table>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------- step 1: data --- */
+function StepData({ session, setSession, setError }) {
+  const [over, setOver] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [map, setMap] = useState(session ? { ...session.mapping } : null);
+  const [policy, setPolicy] = useState("mean");
+  const fileRef = useRef();
+
+  const upload = async (file) => {
+    setBusy(true); setError(null);
+    try {
+      const fd = new FormData(); fd.append("file", file);
+      const s = await api("/api/upload", { method: "POST", body: fd });
+      setMap({ ...s.mapping }); setSession(s);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const confirm = async () => {
+    setBusy(true); setError(null);
+    try {
+      setSession(await post(`/api/sessions/${session.session_id}/mapping`,
+        { ...map, replicate_policy: policy }));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!session) return (
+    <div className="card">
+      <h2>Start with your table</h2>
+      <p className="hint">An Excel or CSV file with one row per experiment. It needs a
+        column of ligand SMILES; yield and ee columns are found automatically if present.
+        A table of ligands only is fine too - you can screen those with a saved model.</p>
+      <div className={`drop ${over ? "over" : ""}`}
+           onClick={() => fileRef.current.click()}
+           onDragOver={e => { e.preventDefault(); setOver(true); }}
+           onDragLeave={() => setOver(false)}
+           onDrop={e => { e.preventDefault(); setOver(false);
+                          if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); }}>
+        <strong>{busy ? "Reading the file..." : "Drop your file here"}</strong>
+        <span>or click to choose - .xlsx, .xls, .csv, .tsv</span>
+      </div>
+      <input ref={fileRef} type="file" hidden accept=".xlsx,.xls,.csv,.tsv"
+             onChange={e => e.target.files[0] && upload(e.target.files[0])} />
+    </div>
+  );
+
+  const cols = session.detected.all_columns;
+  const opt = (v) => <option key={v || "-none-"} value={v || ""}>{v || "- none -"}</option>;
+  const single = (key, title, help) => (
+    <div>
+      <label className="field">{title}</label>
+      <select value={(map && map[key]) || ""}
+              onChange={e => setMap({ ...map, [key]: e.target.value || null })}>
+        {[null, ...cols].map(opt)}
+      </select>
+      {help && <div className="muted" style={{ marginTop: 4 }}>{help}</div>}
+    </div>
+  );
+
+  return (
+    <>
+      <div className="card">
+        <div className="spread">
+          <div>
+            <h2>{session.file.original_name}</h2>
+            <p className="hint">{session.file.n_rows} rows, {session.file.n_columns} columns
+              {session.file.sheet_used ? ` - sheet "${session.file.sheet_used}"` : ""}
+              {" - fingerprint "}{session.file.sha256_16}</p>
+          </div>
+          <button className="ghost" onClick={() => { setMap(null); setSession(null); }}>
+            Use a different file
+          </button>
+        </div>
+        <Table columns={session.preview.columns} rows={session.preview.rows} />
+      </div>
+
+      <div className="card">
+        <h2>Which column is which</h2>
+        <p className="hint">These were detected from the file. Correct anything that is
+          wrong, then confirm.</p>
+        <div className="grid2">
+          {single("ligand", "Ligand structure (SMILES)", session.detected.evidence.ligand)}
+          {single("ee", "Enantiomeric excess", session.detected.evidence.ee)}
+          {single("yield", "Yield", session.detected.evidence.yield)}
+          {single("ligand_name", "Ligand name or code (optional)")}
+          <div>
+            <label className="field">Repeated ligands</label>
+            <select value={policy} onChange={e => setPolicy(e.target.value)}>
+              <option value="mean">average the replicates</option>
+              <option value="median">take the median</option>
+              <option value="first">keep the first row</option>
+              <option value="none">keep every row separately</option>
+            </select>
+          </div>
+        </div>
+        {((session.detected.reference || []).length > 0 ||
+          (session.detected.notes || []).length > 0) &&
+          <p className="muted" style={{ marginTop: 12 }}>
+            Carried through untouched for traceability:{" "}
+            {[...(session.detected.reference || []),
+              ...(session.detected.notes || [])].join(", ")}
+          </p>}
+      </div>
+
+      <div className="card">
+        <h2>Checks</h2>
+        {session.issues.length === 0
+          ? <div className="issue info"><b>No problems found.</b></div>
+          : <Issues items={session.issues} />}
+        <div className="row" style={{ marginTop: 14 }}>
+          <button className="primary" onClick={confirm}
+                  disabled={busy || !(map && map.ligand)}>
+            {busy ? "Checking..." : "Confirm and continue"}
+          </button>
+          {session.clean && <span className="muted">
+            Ready: {session.clean.rows_out} ligands
+            {session.clean.rows_dropped_invalid_smiles ?
+              ` - ${session.clean.rows_dropped_invalid_smiles} dropped (unreadable structure)` : ""}
+            {session.clean.rows_merged_as_replicates ?
+              ` - ${session.clean.rows_merged_as_replicates} merged as replicates` : ""}
+            {" - outcomes: "}{session.clean.available_outcomes.join(", ") || "none"}
+          </span>}
+        </div>
+        {(session.blocking_issues || []).length > 0 &&
+          <p className="muted" style={{ marginTop: 10 }}>
+            The red items stop the pipeline. Fix them in your file and upload it again.
+          </p>}
+      </div>
+    </>
+  );
+}
+
+/* --------------------------------------------------- step 2: descriptors --- */
+/* Connecting a database that lives elsewhere - typically a synced group folder.
+   Only the path is stored; no descriptor value is copied into the project. */
+function ConnectStore({ onDone, setError }) {
+  const [open, setOpen] = useState(false);
+  const [key, setKey] = useState("");
+  const [path, setPath] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const connect = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await post("/api/features/connect", { key, path, note });
+      setOpen(false); setKey(""); setPath(""); setNote("");
+      onDone(r);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!open) return (
+    <button className="ghost" onClick={() => setOpen(true)}>
+      Connect a database stored elsewhere</button>
+  );
+
+  return (
+    <div className="card" style={{ background: "#fbfcfe" }}>
+      <h3>Connect a database</h3>
+      <p className="hint">Point at the folder holding <code>metadata.json</code>.
+        It can sit in Box, SharePoint, Drive or on a network share — anywhere this
+        Mac can see it. Nothing is copied: the app reads it in place, so when the
+        folder syncs, the app sees the new data.</p>
+      <div className="row">
+        <div>
+          <label className="field">Name it (shown in the list)</label>
+          <input type="text" value={key} placeholder="NiH2"
+            onChange={e => setKey(e.target.value)} />
+        </div>
+        <div style={{ flex: 1, minWidth: 320 }}>
+          <label className="field">Folder path</label>
+          <input type="text" value={path} style={{ width: "100%" }}
+            placeholder="/Users/you/Library/CloudStorage/Box-Box/ligand_descriptors/NiH2"
+            onChange={e => setPath(e.target.value)} />
+        </div>
+      </div>
+      <div className="row" style={{ marginTop: 10 }}>
+        <div style={{ flex: 1, minWidth: 320 }}>
+          <label className="field">Note (optional)</label>
+          <input type="text" value={note} style={{ width: "100%" }}
+            placeholder="shared group store, synced by Box"
+            onChange={e => setNote(e.target.value)} />
+        </div>
+      </div>
+      <p className="muted" style={{ marginTop: 8 }}>
+        In Finder, right-click the folder and hold Option to copy its path.
+      </p>
+      <div className="row" style={{ marginTop: 12 }}>
+        <button className="primary" onClick={connect} disabled={busy || !key || !path}>
+          {busy ? "Checking…" : "Connect"}</button>
+        <button className="ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+/* Appending new descriptor rows to an append-only database. */
+function AddBatch({ fs, onDone, setError }) {
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const [who, setWho] = useState("");
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef();
+
+  const upload = async (file) => {
+    setBusy(true); setError(null);
+    try {
+      const fd = new FormData(); fd.append("file", file);
+      const q = new URLSearchParams({ note: note || file.name, added_by: who });
+      onDone(await api(`/api/features/${fs.key}/add-batch?${q.toString()}`,
+        { method: "POST", body: fd }));
+      setOpen(false); setNote("");
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (fs.layout !== "append-only-batches") return null;
+  if (!open) return (
+    <button className="ghost" onClick={e => { e.stopPropagation(); setOpen(true); }}>
+      Add new descriptors</button>
+  );
+
+  return (
+    <div onClick={e => e.stopPropagation()} style={{ marginTop: 10 }}>
+      <div className="row">
+        <div style={{ flex: 1, minWidth: 300 }}>
+          <label className="field">What is in this batch?</label>
+          <input type="text" value={note} style={{ width: "100%" }}
+            placeholder="e.g. phosphites from the September run"
+            onChange={e => setNote(e.target.value)} />
+        </div>
+        <div>
+          <label className="field">Who computed it</label>
+          <input type="text" value={who} placeholder="your name"
+            onChange={e => setWho(e.target.value)} />
+        </div>
+      </div>
+      <p className="muted" style={{ marginTop: 6 }}>
+        A CSV or Excel file with a ligand SMILES column and the descriptor columns.
+        It is stored as a new batch — nothing already in the database is rewritten.
+        Where this batch gives a value for a ligand already present, that value
+        wins; descriptors it does not mention keep what they had.
+      </p>
+      <div className="row" style={{ marginTop: 8 }}>
+        <button className="primary" disabled={busy}
+          onClick={() => fileRef.current.click()}>
+          {busy ? "Adding…" : "Choose the file"}</button>
+        <button className="ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      <input ref={fileRef} type="file" hidden accept=".csv,.tsv,.xlsx,.xls"
+        onChange={e => e.target.files[0] && upload(e.target.files[0])} />
+    </div>
+  );
+}
+
+function BatchReport({ r }) {
+  if (!r) return null;
+  const warn = (r.columns_new_to_the_store || []).length
+    || (r.columns_missing_from_this_batch || []).length
+    || r.n_unreadable_structures || r.n_duplicate_rows_in_input;
+  return (
+    <div className={`issue ${warn ? "warning" : "info"}`}>
+      <b>Batch {r.batch.n} added to {r.feature_set}: {r.n_rows_written} rows
+        ({r.n_new_ligands} new ligands, {r.n_superseded_ligands} replaced).
+        Store is now at version {r.version}.</b>
+      <div className="fix">
+        {r.n_unreadable_structures > 0 && <div>
+          {r.n_unreadable_structures} row(s) had an unreadable structure and were
+          skipped: {(r.unreadable_structures || []).join(", ")}</div>}
+        {r.n_duplicate_rows_in_input > 0 && <div>
+          {r.n_duplicate_rows_in_input} row(s) named the same ligand twice; the
+          last one was kept.</div>}
+        {(r.columns_new_to_the_store || []).length > 0 && <div>
+          New descriptor columns: {r.columns_new_to_the_store.join(", ")}. Every
+          ligand already in the database is blank for these, so they count as
+          incomplete for this descriptor until you add a batch that fills it in.</div>}
+        {(r.columns_missing_from_this_batch || []).length > 0 && <div>
+          This batch says nothing about {r.columns_missing_from_this_batch.join(", ")}.
+          Ligands it introduces are incomplete for those descriptors; ligands it
+          corrects keep the values they already had.</div>}
+        {!warn && <div>No column or structure problems.</div>}
+      </div>
+    </div>
+  );
+}
+
+function StepFeatures({ session, chosen, setChosen, setError, goNext }) {
+  const [sets, setSets] = useState([]);
+  const [cov, setCov] = useState(null);
+  const [drop, setDrop] = useState(true);
+  const [vspace, setVspace] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null);
+  const [batch, setBatch] = useState(null);
+
+  const loadSets = useCallback(() => {
+    api("/api/features").then(d => setSets(d.feature_sets))
+      .catch(e => setError(e.message));
+  }, []);
+  useEffect(() => { loadSets(); }, []);
+
+  const toggle = (k) => { setCov(null);
+    setChosen(chosen.includes(k) ? chosen.filter(x => x !== k) : [...chosen, k]); };
+
+  const check = async () => {
+    setBusy(true); setError(null);
+    try {
+      setCov(await post(`/api/sessions/${session.session_id}/coverage`,
+        { feature_sets: chosen }));
+      setVspace(await post("/api/features/virtual-space",
+        { feature_sets: chosen, session_id: session.session_id }));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const requestCalc = async (setKey, ligands) => {
+    setBusy(true);
+    try {
+      const r = await post("/api/features/request-calculation", {
+        feature_set: setKey, ligands, session_id: session.session_id,
+        note: "Requested from the interface because descriptors were missing.",
+      });
+      setMessage(`A job specification for ${r.n_ligands} ligands was written to ` +
+        `${r.path}. It restates the exact protocol recorded in that database's ` +
+        `metadata, so new numbers stay comparable with the existing rows.`);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  return (
+    <>
+      <div className="card">
+        <h2>Descriptor sets</h2>
+        <p className="hint">Each of these is a database of computed descriptors carrying
+          its own record of how it was produced. Pick one or several - descriptors from
+          several sets are simply used side by side.</p>
+        {sets.length === 0 && <p className="muted">
+          No descriptor database yet. Connect one below, or see the README in
+          data/features/ for the two files each database needs.</p>}
+        {sets.map(fs => (
+          <Pick key={fs.key} on={chosen.includes(fs.key)} disabled={!fs.usable}
+                onClick={() => toggle(fs.key)} label={fs.label}
+                desc={fs.description || fs.metadata_error}
+                meta={fs.usable
+                  ? `${fs.n_ligands} ligands - ${fs.n_descriptors} descriptors - ` +
+                    `${Object.keys(fs.groups || {}).length} groups - version ${fs.version || "?"}` +
+                    (fs.store ? ` - ${fs.store.n_batches} batches, last added ` +
+                      `${(fs.store.last_added || "").slice(0, 10)}` : "") +
+                    (fs.external ? ` - ${fs.location}` : "")
+                  : fs.metadata_error}>
+            {fs.usable && <>
+              {!fs.metadata_ok && <div className="issue warning" style={{ marginTop: 8 }}>
+                <b>Incomplete provenance metadata</b>
+                <div className="fix">{(fs.metadata_problems || []).join("; ")}. Models
+                  built on this database will not be fully reproducible until these are
+                  filled in.</div>
+              </div>}
+              {(fs.store && fs.store.problems || []).length > 0 &&
+                <div className="issue warning" style={{ marginTop: 8 }}>
+                  <b>Some batches are not readable right now</b>
+                  <div className="fix">{fs.store.problems.join(" ")}</div>
+                </div>}
+              <details onClick={e => e.stopPropagation()}>
+                <summary>How these numbers were computed</summary>
+                <dl className="kv" style={{ marginTop: 8 }}>
+                  {Object.entries(fs.computation || {}).map(([k, v]) =>
+                    <React.Fragment key={k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
+                  {Object.entries(fs.provenance || {}).map(([k, v]) =>
+                    <React.Fragment key={"p" + k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
+                  {fs.citation && <><dt>citation</dt><dd>{fs.citation}</dd></>}
+                  {fs.external && <><dt>read from</dt><dd>{fs.location}</dd></>}
+                  <dt>layout</dt><dd>{fs.layout}</dd>
+                </dl>
+                {fs.store && <dl className="kv" style={{ marginTop: 8 }}>
+                  <dt>version</dt><dd>{fs.store.version} ({fs.store.version_hash})</dd>
+                  {(fs.store.batches || []).slice(-6).reverse().map(b =>
+                    <React.Fragment key={b.n}>
+                      <dt>batch {b.n}</dt>
+                      <dd>{b.n_rows} rows, {(b.added_utc || "").slice(0, 10)}
+                        {b.note ? ` - ${b.note}` : ""}</dd>
+                    </React.Fragment>)}
+                </dl>}
+              </details>
+            </>}
+            {/* also offered for an empty store: the first batch has to get in
+                somehow, and that is exactly when the set is not yet usable */}
+            <AddBatch fs={fs} setError={setError}
+              onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
+            {!fs.usable && fs.layout === "append-only-batches" &&
+              <div className="muted" style={{ marginTop: 6 }}>
+                Connected, but empty so far — add a first batch of descriptors.</div>}
+          </Pick>
+        ))}
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={check} disabled={!chosen.length || busy}>
+            {busy ? "Checking..." : "Check my ligands against these"}
+          </button>
+          <ConnectStore setError={setError}
+            onDone={() => { setCov(null); loadSets(); }} />
+        </div>
+      </div>
+
+      {batch && <div className="card"><BatchReport r={batch} /></div>}
+
+      {message && <div className="card"><div className="issue info">
+        <b>Calculation requested</b><div className="fix">{message}</div></div></div>}
+
+      {cov && <div className="card">
+        <h2>Coverage</h2>
+        <p className="hint">{cov.n_complete} of {cov.n_ligands} ligands have every
+          descriptor in every set you chose. {cov.total_descriptors} descriptors available
+          in total.</p>
+        {Object.entries(cov.per_set).map(([k, v]) => (
+          <div key={k} style={{ marginBottom: 12 }}>
+            <div className="spread">
+              <div><b>{v.label}</b> <span className="tag">{v.n_covered} usable</span>
+                {v.n_absent > 0 &&
+                  <span className="tag fail">{v.n_absent} not in the database</span>}
+                {v.n_partial > 0 &&
+                  <span className="tag borderline">{v.n_partial} missing some descriptors</span>}
+              </div>
+              {v.n_missing > 0 && <button className="ghost"
+                onClick={() => requestCalc(k, v.missing_ligands)}>
+                Request these calculations</button>}
+            </div>
+            {v.n_partial > 0 && <div className="issue warning" style={{ marginTop: 6 }}>
+              <b>Some descriptors were added to this database after these ligands</b>
+              <div className="fix">Blank for:{" "}
+                {Object.entries(v.blank_columns || {}).map(([c, n]) =>
+                  `${c} (${n} ligands)`).join(", ")}. Only those columns need
+                computing — the rest of each ligand is already done.</div>
+            </div>}
+            {v.n_missing > 0 && <details>
+              <summary>Which ligands are affected</summary>
+              <pre className="eq">
+                {(v.absent_ligands || []).length > 0
+                  ? "NOT IN THE DATABASE AT ALL\n" + v.absent_ligands.join("\n") + "\n\n"
+                  : ""}
+                {Object.keys(v.partial_ligands || {}).length > 0
+                  ? "MISSING ONLY SOME DESCRIPTORS\n" +
+                    Object.entries(v.partial_ligands)
+                      .map(([lg, cols]) => `${lg}\n    needs: ${cols.join(", ")}`)
+                      .join("\n")
+                  : ""}
+              </pre>
+            </details>}
+          </div>
+        ))}
+        {cov.n_incomplete > 0 && <>
+          <Pick on={drop} onClick={() => setDrop(!drop)}
+            label={`Drop the ${cov.n_incomplete} ligands that lack descriptors`}
+            desc="Recommended. The alternative is to keep them, and their missing
+                  descriptors are then filled with the training-set median - a made-up
+                  number that the model will treat as a measurement." />
+          {!drop && <div className="issue warning">
+            <b>Keeping them means imputing them</b>
+            <div className="fix">{cov.n_incomplete} ligands will enter the model with
+              median-filled descriptors. Any correlation involving those ligands is
+              partly an artefact of that filling. The run records this either way.</div>
+          </div>}
+        </>}
+        {vspace && vspace.n_candidates > 0 && <p className="muted">
+          These databases also hold {vspace.n_candidates} ligands that are not in your
+          table. That is the virtual screening space available once you save a model.</p>}
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => goNext(drop)}
+                  disabled={cov.n_complete < 8}>
+            Continue with {drop ? cov.n_complete : cov.n_ligands} ligands
+          </button>
+          {cov.n_complete < 8 && <span className="muted">
+            At least 8 ligands with complete descriptors are needed to model anything.</span>}
+        </div>
+      </div>}
+    </>
+  );
+}
+
+/* ----------------------------------------------------- step 3: workflows --- */
+/* Which options start ticked comes from the backend registries, so adding a
+   strategy there needs no change here. */
+function defaultsFrom(catalog) {
+  const on = (list) => list.filter(x => x.default).map(x => x.key);
+  return {
+    splits: on(catalog.splits),
+    preprocessing: on(catalog.preprocessing),
+    selection: on(catalog.selection),
+    models: catalog.default_models,
+  };
+}
+
+function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
+  if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
+
+  const toggleList = (key, value) => {
+    const cur = spec[key] || [];
+    setSpec({ ...spec, [key]: cur.includes(value) ? cur.filter(v => v !== value)
+      : [...cur, value] });
+  };
+  const combos = spec.splits.length * spec.preprocessing.length * spec.selection.length;
+  const outcomes = (session.clean && session.clean.available_outcomes) || [];
+
+  if (outcomes.length === 0) return (
+    <div className="card">
+      <h2>This table has no measured outcome</h2>
+      <p className="hint">There is no yield or ee column, so there is nothing to fit a
+        model to. That is a fine place to be — it is what virtual screening is for.</p>
+      <div className="issue info">
+        <b>What you can do instead</b>
+        <div className="fix">Go to <b>Library</b> and screen these ligands with a model
+          saved from an earlier run. If you did mean to train a model, go back to
+          <b> Data</b> and map your outcome column.</div>
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      <div className="card">
+        <div className="spread">
+          <div>
+            <h2>What to model, and how</h2>
+            <p className="hint">Every combination you tick is run separately and compared.
+              Ticking more is safer but slower.</p>
+          </div>
+          <button className="ghost" onClick={() => setSpec({ ...spec,
+            ...defaultsFrom(catalog) })}>Reset to the defaults</button>
+        </div>
+        <div className="row">
+          <div>
+            <label className="field">Outcome to model</label>
+            <select value={spec.outcome}
+                    onChange={e => setSpec({ ...spec, outcome: e.target.value })}>
+              {outcomes.map(o => <option key={o} value={o}>{o}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="field">Cross-validation folds</label>
+            <input type="number" min="2" max="20" value={spec.cv_folds}
+              onChange={e => setSpec({ ...spec, cv_folds: +e.target.value })} />
+          </div>
+          <div>
+            <label className="field">Models to keep</label>
+            <input type="number" min="1" max="50" value={spec.n_best}
+              onChange={e => setSpec({ ...spec, n_best: +e.target.value })} />
+          </div>
+          <div>
+            <label className="field">Random seed</label>
+            <input type="number" value={spec.seed}
+              onChange={e => setSpec({ ...spec, seed: +e.target.value })} />
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>Train / test splitting</h3>
+        {catalog.splits.map(s => (
+          <Pick key={s.key} on={spec.splits.includes(s.key)} label={s.label}
+                desc={s.description} onClick={() => toggleList("splits", s.key)} />
+        ))}
+      </div>
+
+      <div className="card">
+        <h3>Preprocessing</h3>
+        {catalog.preprocessing.map(s => (
+          <Pick key={s.key} on={spec.preprocessing.includes(s.key)} label={s.label}
+                desc={s.description} onClick={() => toggleList("preprocessing", s.key)} />
+        ))}
+      </div>
+
+      <div className="card">
+        <h3>Descriptor selection</h3>
+        {catalog.selection.map(s => (
+          <Pick key={s.key} on={spec.selection.includes(s.key)} label={s.label}
+                desc={s.description} onClick={() => toggleList("selection", s.key)} />
+        ))}
+      </div>
+
+      <div className="card">
+        <h3>Model families</h3>
+        {catalog.models.map(m => (
+          <Pick key={m.key} on={spec.models.includes(m.key)} label={m.label}
+                desc={m.description} meta={`${m.n_settings} hyperparameter setting(s)`}
+                onClick={() => toggleList("models", m.key)} />
+        ))}
+      </div>
+
+      <div className="card">
+        <h3>Refinement and statistical validity</h3>
+        <Pick on={spec.refine} onClick={() => setSpec({ ...spec, refine: !spec.refine })}
+          label="Fine-tune by swapping descriptors within their groups"
+          desc="For each kept model, try replacing each descriptor with other members of
+                its group, and keep a swap only if cross-validation improves." />
+        <Pick on={spec.validate} onClick={() => setSpec({ ...spec, validate: !spec.validate })}
+          label="Test against chance (y-randomisation)"
+          desc="Shuffle the outcome, redo the whole descriptor search, and count how often
+                chance does as well. This is what separates a real correlation from a
+                lucky search." />
+        {spec.validate && <div className="row" style={{ marginTop: 10 }}>
+          <div><label className="field">Permutations</label>
+            <input type="number" min="10" max="1000" value={spec.n_permutations}
+              onChange={e => setSpec({ ...spec, n_permutations: +e.target.value })} /></div>
+          <div><label className="field">Models to test</label>
+            <input type="number" min="1" max="20" value={spec.n_validated}
+              onChange={e => setSpec({ ...spec, n_validated: +e.target.value })} /></div>
+          <div><label className="field">Max p-value to pass</label>
+            <input type="number" step="0.01" min="0.001" max="0.5"
+              value={spec.thresholds.max_p_value}
+              onChange={e => setSpec({ ...spec, thresholds: { ...spec.thresholds,
+                max_p_value: +e.target.value } })} /></div>
+          <div><label className="field">Min cross-validated R2</label>
+            <input type="number" step="0.05" min="0" max="1"
+              value={spec.thresholds.min_cv_r2}
+              onChange={e => setSpec({ ...spec, thresholds: { ...spec.thresholds,
+                min_cv_r2: +e.target.value } })} /></div>
+        </div>}
+        <Pick on={spec.use_cache}
+          onClick={() => setSpec({ ...spec, use_cache: !spec.use_cache })}
+          label="Reuse cached results"
+          desc="Identical computations are never repeated. Change one setting and only the
+                affected parts are recomputed." />
+      </div>
+
+      <div className="card">
+        <div className="spread">
+          <div className="muted">
+            {combos} workflow{combos === 1 ? "" : "s"} x {spec.models.length} model
+            famil{spec.models.length === 1 ? "y" : "ies"} will be searched.
+          </div>
+          <button className="primary" onClick={goNext}
+            disabled={!combos || !spec.models.length || !outcomes.includes(spec.outcome)}>
+            Estimate the time
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ----------------------------------------------------------- step 4: run --- */
+function expandWorkflows(spec) {
+  const out = [];
+  for (const s of spec.splits)
+    for (const p of spec.preprocessing)
+      for (const f of spec.selection)
+        out.push({ split: s, split_params: {}, preprocessing: p,
+                   selection: f, selection_params: {} });
+  return out;
+}
+
+function toRunSpec(spec, featureSets, drop) {
+  return {
+    outcome: spec.outcome, feature_sets: featureSets, drop_incomplete: drop,
+    workflows: expandWorkflows(spec), models: spec.models,
+    cv_folds: spec.cv_folds, seed: spec.seed, n_best: spec.n_best,
+    refine: spec.refine, validate: spec.validate,
+    n_validated: spec.n_validated, n_permutations: spec.n_permutations,
+    thresholds: spec.thresholds, use_cache: spec.use_cache,
+  };
+}
+
+function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
+  const [est, setEst] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [runId, setRunId] = useState(null);
+  const [prog, setProg] = useState(null);
+
+  useEffect(() => {
+    setBusy(true);
+    post(`/api/sessions/${session.session_id}/estimate`,
+         toRunSpec(spec, featureSets, drop))
+      .then(setEst).catch(e => setError(e.message)).finally(() => setBusy(false));
+  }, []);
+
+  useEffect(() => {
+    if (!runId) return;
+    const t = setInterval(async () => {
+      try {
+        const p = await api(`/api/runs/${runId}/progress`);
+        setProg(p);
+        if (p.status === "completed") { clearInterval(t); onFinished(runId); }
+        if (p.status === "failed") {
+          clearInterval(t);
+          setError(p.run_error || p.message || "The run failed. See the terminal "
+            + "and data/runs/" + runId + "/error.txt for the traceback.");
+        }
+      } catch (e) { /* transient: keep polling */ }
+    }, 1200);
+    return () => clearInterval(t);
+  }, [runId]);
+
+  const start = async () => {
+    setError(null);
+    try {
+      const r = await post(`/api/sessions/${session.session_id}/run`,
+                           toRunSpec(spec, featureSets, drop));
+      setRunId(r.run_id);
+    } catch (e) { setError(e.message); }
+  };
+
+  return (
+    <div className="card">
+      <h2>Time required</h2>
+      {busy && <p className="muted">Timing one fit of each model family on your data...</p>}
+      {est && <>
+        <div className="metrics">
+          <div className="metric"><b>{est.estimated_human}</b><span>on this laptop</span></div>
+          <div className="metric"><b>{est.n_fits.total.toLocaleString()}</b>
+            <span>model fits</span></div>
+          <div className="metric"><b>{est.n_ligands_used}</b><span>ligands used</span></div>
+          <div className="metric"><b>{est.n_descriptors}</b><span>descriptors</span></div>
+        </div>
+        <p className="hint">{est.advice}</p>
+        <details>
+          <summary>Where the time goes</summary>
+          <dl className="kv" style={{ marginTop: 8 }}>
+            <dt>model search</dt>
+            <dd>{est.breakdown.model_search_s}s ({est.n_fits.search} fits)</dd>
+            <dt>refinement + permutations</dt>
+            <dd>{est.breakdown.refinement_and_validation_s}s
+              ({est.n_fits.refinement + est.n_fits.permutations} fits)</dd>
+            <dt>cores assumed</dt><dd>{est.assumed_parallelism} of {est.cpu_count}</dd>
+            {Object.entries(est.seconds_per_fit).map(([k, v]) =>
+              <React.Fragment key={k}><dt>{k}</dt><dd>{v}s per fit</dd></React.Fragment>)}
+          </dl>
+          <p className="muted">{est.note}</p>
+        </details>
+        {est.n_ligands_dropped > 0 && <p className="muted">
+          {est.n_ligands_dropped} ligand(s) left out for missing descriptors.</p>}
+        {est.n_ligands_imputed > 0 && <p className="muted">
+          {est.n_ligands_imputed} ligand(s) kept with median-filled descriptors,
+          as you chose in step 2.</p>}
+      </>}
+
+      {!runId && <div className="row" style={{ marginTop: 14 }}>
+        <button className="primary" onClick={start} disabled={!est}>Run it now</button>
+      </div>}
+
+      {runId && <div style={{ marginTop: 18 }}>
+        <div className="spread" style={{ marginBottom: 6 }}>
+          <b>{(prog && prog.message) || "Starting..."}</b>
+          <span className="muted">{(prog && prog.percent) || 0}%</span>
+        </div>
+        <div className="bar"><div style={{ width: `${(prog && prog.percent) || 0}%` }} /></div>
+        <p className="muted" style={{ marginTop: 8 }}>
+          Run {runId} - stage: {(prog && prog.stage) || "queued"}. You can leave this page;
+          the run continues and will appear under Library.
+        </p>
+      </div>}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------- step 5: results --- */
+function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
+  const q = new URLSearchParams({ kind });
+  if (candidateId) q.set("candidate_id", candidateId);
+  if (workflowId) q.set("workflow_id", workflowId);
+  return (
+    <div style={{ marginTop: 10 }}>
+      <img className="plot" alt={kind} src={`/api/runs/${runId}/plot?${q.toString()}`} />
+      {caption && <div className="muted" style={{ marginTop: 4 }}>{caption}</div>}
+    </div>
+  );
+}
+
+function ModelCard({ res, model, runId, onSaved, setError }) {
+  const [open, setOpen] = useState(model.rank === 1);
+  const [plot, setPlot] = useState("parity");
+  const [name, setName] = useState("");
+  const v = model.validity;
+  const eq = model.coefficients;
+
+  const save = async () => {
+    try {
+      onSaved(await post(`/api/runs/${runId}/save-model`, {
+        candidate_id: model.candidate_id,
+        name: name || `${res.outcome}-${model.model}-rank${model.rank}`,
+      }));
+    } catch (e) { setError(e.message); }
+  };
+
+  const equation = eq ? `${res.outcome} = ${num(eq.intercept, 3)}` +
+    Object.entries(eq.terms).map(([k, c]) =>
+      ` ${c >= 0 ? "+" : "-"} ${Math.abs(c).toFixed(3)}*${k.split("::").pop()}`).join("") +
+    "\n\n(descriptors are standardised, so coefficients are directly comparable)" : null;
+
+  return (
+    <div className={`model ${model.rank === 1 ? "top" : ""}`}>
+      <div className="spread">
+        <div>
+          <b>#{model.rank} {model.model_label}</b>{" "}
+          <span className={`tag ${v.verdict}`}>{v.verdict}</span>
+          <span className="tag blue">{model.n_features} descriptors</span>
+          <div className="muted">{model.workflow_label}</div>
+        </div>
+        <button className="ghost" onClick={() => setOpen(!open)}>
+          {open ? "Hide detail" : "Show detail"}</button>
+      </div>
+
+      <div className="metrics">
+        <div className="metric"><b>{num(model.cv_r2, 2)}</b>
+          <span>cross-validated R2</span></div>
+        <div className="metric">
+          <b>{num(model.test ? (model.test.q2_external ?? model.test.r2) : null, 2)}</b>
+          <span>hold-out R2</span></div>
+        <div className="metric"><b>{num(model.cv && model.cv.rmse, 1)}</b>
+          <span>CV RMSE</span></div>
+        <div className="metric">
+          <b>{model.y_randomisation ? num(model.y_randomisation.p_value, 3) : "-"}</b>
+          <span>p vs chance</span></div>
+        <div className="metric"><b>{num(model.samples_per_feature, 1)}</b>
+          <span>ligands per descriptor</span></div>
+      </div>
+      <p className="hint">{v.summary}</p>
+
+      {open && <>
+        <h3>Descriptors used</h3>
+        <div>{model.features.map(f =>
+          <span className="tag" key={f}>{f.split("::").pop()}</span>)}</div>
+        {equation && <pre className="eq">{equation}</pre>}
+        {model.importances && <pre className="eq">{Object.entries(model.importances)
+          .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
+          .join("\n")}</pre>}
+
+        <h3>Checks</h3>
+        {v.checks.map((c, i) => (
+          <div key={i} className={`issue ${c.passed === false ? "warning" : "info"}`}>
+            <b>{c.check.replace(/_/g, " ")}: {num(c.value, 3)}{" "}
+              {c.passed === false ? `(below the ${c.threshold} threshold)`
+                : c.passed === null ? "(not applicable)" : "ok"}</b>
+            <div className="fix">{c.explanation}</div>
+          </div>
+        ))}
+
+        {model.refinement && model.refinement.performed && <>
+          <h3>Descriptor swapping</h3>
+          <p className="muted">{model.refinement.n_trials} swaps tried,{" "}
+            {model.refinement.n_swaps_accepted} kept
+            {model.refinement.n_swaps_accepted > 0 &&
+              ` (CV R2 ${num(model.refinement.cv_r2_before, 3)} to ` +
+              `${num(model.refinement.cv_r2_after, 3)})`}.</p>
+          {(model.refinement.swaps || []).map((s, i) => <div key={i} className="muted">
+            {s.replaced.split("::").pop()} to {s.with.split("::").pop()}{" "}
+            ({num(s.cv_r2_before, 3)} to {num(s.cv_r2_after, 3)})</div>)}
+        </>}
+
+        <h3>Look at it</h3>
+        <div className="row">
+          <select value={plot} onChange={e => setPlot(e.target.value)}>
+            <option value="parity">predicted vs measured</option>
+            <option value="residuals">residuals</option>
+            <option value="permutation_null">y-randomisation</option>
+            <option value="descriptor_correlation">descriptor correlation</option>
+            <option value="refinement_trials">descriptor swaps</option>
+          </select>
+        </div>
+        <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />
+
+        <h3>Keep this model</h3>
+        <div className="row">
+          <input type="text" placeholder="name it, e.g. ee-NiH2-forward-bic"
+            value={name} onChange={e => setName(e.target.value)}
+            style={{ minWidth: 280 }} />
+          <button className="primary" onClick={save}>Save with full metadata</button>
+        </div>
+      </>}
+    </div>
+  );
+}
+
+function StepResults({ runId, setError }) {
+  const [res, setRes] = useState(null);
+  const [saved, setSaved] = useState(null);
+  const [wfPlot, setWfPlot] = useState("outcome_distribution");
+  const [wfId, setWfId] = useState(null);
+
+  useEffect(() => { setRes(null); api(`/api/runs/${runId}`).then(r => {
+    setRes(r); setWfId(r.workflows[0] && r.workflows[0].workflow_id);
+  }).catch(e => setError(e.message)); }, [runId]);
+
+  if (!res) return <div className="card"><p className="muted">Loading results...</p></div>;
+
+  return (
+    <>
+      <div className="card">
+        <div className="spread">
+          <div>
+            <h2>{res.models.length} models kept out of {res.n_candidates} tried</h2>
+            <p className="hint">Modelling {res.outcome} for {res.dataset.n_ligands} ligands
+              with {res.dataset.n_descriptors} descriptors from{" "}
+              {res.spec.feature_sets.join(", ")}. Ranked by cross-validated R2, with any
+              model that fails — or was never given — a statistical check pushed down.</p>
+            {res.feature_provenance.n_incomplete > 0 &&
+              <div className="issue warning">
+                <b>{res.feature_provenance.n_incomplete} ligand(s) had missing descriptors</b>
+                <div className="fix">{res.feature_provenance.drop_incomplete
+                  ? "They were left out of this run entirely."
+                  : "They were kept, with their gaps filled by the training-set median."}</div>
+              </div>}
+          </div>
+          <a className="ghost" style={{ textDecoration: "none", padding: "7px 14px" }}
+             href={`/api/runs/${runId}/manifest`} target="_blank">Full provenance record</a>
+        </div>
+        <div className="row">
+          <a className="link" href={`/api/runs/${runId}/table?which=modelling_table`}>
+            download the table that was modelled</a>
+          <a className="link" href={`/api/runs/${runId}/table?which=descriptor_matrix`}>
+            download the descriptor matrix</a>
+        </div>
+      </div>
+
+      {saved && <div className="card"><div className="issue info">
+        <b>Saved as "{saved.metadata.name}"</b>
+        <div className="fix">In data/saved_models/{saved.folder}/ with the fitted
+          estimator, the fitted preprocessing, and a metadata file naming the run,
+          the dataset and the database versions behind it. It is now available under
+          Library for screening.</div>
+      </div></div>}
+
+      <div className="card">
+        <h2>Look back at any stage</h2>
+        <div className="row">
+          <select value={wfPlot} onChange={e => setWfPlot(e.target.value)}>
+            <option value="outcome_distribution">the data you gave</option>
+            <option value="split_composition">how it was split</option>
+            <option value="selection_scores">which descriptors scored well</option>
+            <option value="leaderboard">every candidate model</option>
+          </select>
+          {(wfPlot === "split_composition" || wfPlot === "selection_scores") &&
+            <select value={wfId || ""} onChange={e => setWfId(e.target.value)}>
+              {res.workflows.map(w => <option key={w.workflow_id} value={w.workflow_id}>
+                {w.label}</option>)}
+            </select>}
+        </div>
+        <PlotBox runId={runId} kind={wfPlot}
+          workflowId={wfPlot === "split_composition" || wfPlot === "selection_scores"
+            ? wfId : null} />
+      </div>
+
+      <div className="card">
+        <h2>Models</h2>
+        {res.models.map(m => <ModelCard key={m.candidate_id} res={res} model={m}
+          runId={runId} onSaved={setSaved} setError={setError} />)}
+      </div>
+
+      <div className="card">
+        <h2>Every workflow that ran</h2>
+        {res.workflows.map(w => (
+          <details key={w.workflow_id}>
+            <summary>{w.label}</summary>
+            <dl className="kv" style={{ marginTop: 8 }}>
+              <dt>split</dt><dd>{w.split.n_train} train / {w.split.n_test} test</dd>
+              <dt>preprocessing</dt>
+              <dd>{w.preprocessing.n_in} to {w.preprocessing.n_out} descriptors</dd>
+              <dt>selection</dt>
+              <dd>{w.selection.method}, kept {w.selection.n_selected}</dd>
+              <dt>selected</dt>
+              <dd>{w.selection.selected.map(s => s.split("::").pop()).join(", ")}</dd>
+            </dl>
+          </details>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------- library --- */
+function Library({ setError, openRun }) {
+  const [runs, setRuns] = useState([]);
+  const [models, setModels] = useState([]);
+  const [cacheInfo, setCacheInfo] = useState(null);
+  const [pred, setPred] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    api("/api/runs").then(setRuns).catch(e => setError(e.message));
+    api("/api/models").then(setModels).catch(e => setError(e.message));
+    api("/api/cache").then(setCacheInfo).catch(() => {});
+  }, []);
+  useEffect(() => { load(); }, []);
+
+  const screen = async (folder) => {
+    setBusy(true); setPred(null);
+    try { setPred(await post(`/api/models/${folder}/predict`,
+      { use_virtual_space: true })); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  return (
+    <>
+      <div className="card">
+        <h2>Past runs</h2>
+        {runs.length === 0 && <p className="muted">Nothing yet.</p>}
+        {runs.length > 0 && <div className="scroll">
+          <table className="grid">
+            <thead><tr><th>run</th><th>when</th><th>outcome</th><th>descriptor sets</th>
+              <th>status</th><th>best CV R2</th><th>verdict</th><th></th></tr></thead>
+            <tbody>{runs.map(r => (
+              <tr key={r.run_id}>
+                <td>{r.run_id}</td>
+                <td>{(r.created_utc || "").replace("T", " ").slice(0, 16)}</td>
+                <td>{r.outcome}</td>
+                <td>{(r.feature_sets || []).join(", ")}</td>
+                <td>{r.status}{r.status === "running" &&
+                  ` (${(r.progress && r.progress.percent) || 0}%)`}</td>
+                <td>{num(r.best_cv_r2, 3)}</td>
+                <td>{r.best_verdict &&
+                  <span className={`tag ${r.best_verdict}`}>{r.best_verdict}</span>}</td>
+                <td>{r.status === "completed" &&
+                  <button className="link" onClick={() => openRun(r.run_id)}>open</button>}</td>
+              </tr>))}</tbody>
+          </table>
+        </div>}
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="ghost" onClick={load}>Refresh</button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h2>Saved models</h2>
+        {models.length === 0 && <p className="muted">
+          Save a model from a run's results to reuse it here.</p>}
+        {models.map(m => (
+          <div className="model" key={m.folder}>
+            <div className="spread">
+              <div>
+                <b>{m.name}</b> <span className={`tag ${m.verdict || "untested"}`}>
+                  {m.verdict || "no verdict recorded"}</span>
+                <div className="muted">{m.model_label} - {m.outcome} - {m.n_features}{" "}
+                  descriptors - CV R2 {num(m.cv_r2, 2)} - from {m.run_id}</div>
+              </div>
+              <button className="ghost" disabled={busy} onClick={() => screen(m.folder)}>
+                Screen the virtual space</button>
+            </div>
+          </div>
+        ))}
+        {pred && <>
+          <h3>Predictions</h3>
+          <p className="muted">{pred.n_predicted} ligands scored with {pred.model.name}
+            {pred.n_skipped_no_descriptors > 0 &&
+              `, ${pred.n_skipped_no_descriptors} skipped for missing descriptors`}.
+            Ligands this model already has a measurement for are excluded.</p>
+          {pred.message && <div className="issue info"><b>{pred.message}</b></div>}
+          {pred.database_drift.map((d, i) => (
+            <div key={i} className={`issue ${d.provenance_intact ? "info" : "warning"}`}>
+              <b>{d.feature_set}: version {d.saved_version} when saved,
+                {" "}{d.current_version} now</b>
+              <div className="fix">{d.message}</div>
+            </div>))}
+          <div className="scroll">
+            <table className="grid">
+              <thead><tr><th>#</th><th>ligand</th><th>predicted {pred.model.outcome}</th>
+                <th>uncertainty</th><th>inside the training range</th>
+                <th>already tested</th></tr></thead>
+              <tbody>{pred.predictions.slice(0, 100).map((p, i) => (
+                <tr key={p.ligand_smiles}>
+                  <td>{i + 1}</td>
+                  <td>{p.ligand_smiles}</td>
+                  <td>{num(p.prediction, 1)}</td>
+                  <td>{p.uncertainty === null ? "-" : num(p.uncertainty, 1)}</td>
+                  <td>{p.within_training_range ? "yes"
+                    : <span className="tag fail">extrapolating</span>}</td>
+                  <td>{p.in_training_set
+                    ? <span className="tag">trained on it</span>
+                    : p.already_measured
+                      ? <span className="tag">held out, measured</span> : "no"}</td>
+                </tr>))}</tbody>
+            </table>
+          </div>
+        </>}
+      </div>
+
+      {cacheInfo && <div className="card">
+        <h2>Cache</h2>
+        <p className="hint">{cacheInfo.entries} stored computations, {cacheInfo.size_mb} MB.
+          Identical work is never repeated; clearing it costs time, never results.</p>
+        <button className="ghost" onClick={async () => {
+          await api("/api/cache", { method: "DELETE" }); load();
+        }}>Clear the cache</button>
+      </div>}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ app --- */
+const STEPS = ["Data", "Descriptors", "Workflows", "Run", "Results", "Library"];
+
+function App() {
+  const [step, setStep] = useState(0);
+  const [error, setError] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [session, setSession] = useState(null);
+  const [featureSets, setFeatureSets] = useState([]);
+  const [drop, setDrop] = useState(true);
+  const [catalog, setCatalog] = useState(null);
+  const [runId, setRunId] = useState(null);
+  const [spec, setSpec] = useState({
+    outcome: "ee", splits: [], preprocessing: [], selection: [],
+    models: [], cv_folds: 5, seed: 0, n_best: 10, refine: true, validate: true,
+    n_validated: 5, n_permutations: 50, use_cache: true,
+    thresholds: { min_cv_r2: 0.4, min_test_r2: 0.3, max_p_value: 0.05,
+                  min_samples_per_feature: 5 },
+  });
+
+  useEffect(() => {
+    api("/api/status").then(setStatus).catch(() => {});
+    api("/api/workflows").then(c => {
+      setCatalog(c);
+      setSpec(s => ({ ...s, ...defaultsFrom(c),
+        thresholds: { ...s.thresholds, ...c.default_thresholds } }));
+    }).catch(e => setError(e.message));
+  }, []);
+
+  useEffect(() => {
+    const outs = session && session.clean && session.clean.available_outcomes;
+    if (outs && outs.length && !outs.includes(spec.outcome))
+      setSpec(s => ({ ...s, outcome: outs[0] }));
+  }, [session]);
+
+  const ready = !!(session && session.clean);
+  const configured = ready && featureSets.length > 0;
+  // Step 4 must not be reachable with an empty plan: the backend would fill in
+  // its own defaults and the manifest would record choices nobody made.
+  const planned = configured && spec.models.length > 0 &&
+    expandWorkflows(spec).length > 0 &&
+    ((session.clean.available_outcomes || []).includes(spec.outcome));
+  const canGo = [true, ready, configured, configured, !!runId, true];
+
+  return (
+    <>
+      <header className="top">
+        <h1>Ligand correlation workbench</h1>
+        <span className="muted">data - descriptors - workflows - models - provenance</span>
+        <div className="env">
+          {status && <>
+            {status.rdkit ? "RDKit ready" : "RDKit missing: structures matched as text"}
+            {" - "}{status.n_feature_sets} descriptor sets
+            {" - "}{status.cache.entries} cached steps
+          </>}
+        </div>
+      </header>
+      <nav className="steps">
+        {STEPS.map((s, i) => (
+          <button key={s} className={i === step ? "active" : canGo[i] ? "done" : ""}
+                  disabled={!canGo[i]} onClick={() => setStep(i)}>
+            {i < 5 ? `${i + 1}. ` : ""}{s}
+          </button>
+        ))}
+      </nav>
+      <main>
+        <Err e={error} onClose={() => setError(null)} />
+        {step === 0 && <StepData session={session}
+          setSession={s => { setSession(s); if (s && s.clean) setStep(1); }}
+          setError={setError} />}
+        {step === 1 && <StepFeatures session={session} chosen={featureSets}
+          setChosen={setFeatureSets} setError={setError}
+          goNext={(d) => { setDrop(d); setStep(2); }} />}
+        {step === 2 && <StepWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
+          session={session} goNext={() => setStep(3)} />}
+        {step === 3 && (planned
+          ? <StepRun session={session} spec={spec} featureSets={featureSets}
+              drop={drop} setError={setError}
+              onFinished={(id) => { setRunId(id); setStep(4); }} />
+          : <div className="card">
+              <h2>Nothing to run yet</h2>
+              <p className="hint">Go back to <b>Workflows</b> and tick at least one
+                splitting strategy, one preprocessing recipe, one selection method and
+                one model family, with an outcome this table actually contains.</p>
+              <button className="primary" onClick={() => setStep(2)}>
+                Back to Workflows</button>
+            </div>)}
+        {step === 4 && runId && <StepResults runId={runId} setError={setError} />}
+        {step === 5 && <Library setError={setError}
+          openRun={(id) => { setRunId(id); setStep(4); }} />}
+      </main>
+    </>
+  );
+}
+
+const root = document.getElementById("root");
+root.dataset.started = "1";   // tells index.html the boot watchdog can stand down
+ReactDOM.createRoot(root).render(<App />);

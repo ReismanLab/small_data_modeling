@@ -1,0 +1,30 @@
+# Pinned to match the BUNNY paper's own modelling environment
+# (SigmanGroup/BNNY modeling.yml), because reproducing published coefficients
+# only means something if the library versions agree. RFECV and SelectKBest
+# defaults have moved between scikit-learn releases.
+scikit-learn==1.7.2
+numpy>=2.3,<3
+pandas>=2.3,<3
+scipy>=1.16
+rdkit>=2025.3
+
+# the interface
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
+
+# figures, storage, IO
+matplotlib>=3.10
+joblib>=1.5
+openpyxl>=3.1
+pyarrow>=14.0
+
+# tests
+pytest>=8.0
+
+# The machine learning engine. Install separately, since it pulls a large
+# dependency tree and is only needed once you run a model search:
+#     pip install robert
+# AQME is NOT required: BUNNY descriptors are precomputed, so the CSV workflow
+# needs ROBERT alone. See REFERENCES.md.
+# robert>=1.2

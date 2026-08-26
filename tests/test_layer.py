@@ -1,0 +1,380 @@
+"""Tests for the modules this project owns, as opposed to those it delegates.
+
+Runs under pytest, or standalone with `python tests/test_layer.py` — useful
+because these need only numpy and pandas, so they pass in environments where
+scikit-learn and RDKit are absent.
+
+Each test names the failure mode it guards against. Several are regressions for
+bugs already found and fixed once.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from backend import (baselines, names, replicates, robert_io,  # noqa: E402
+                     sparse_mlr, splits, stereo, thermo)
+
+
+# --------------------------------------------------------------------------- #
+# thermo
+# --------------------------------------------------------------------------- #
+def test_ddg_matches_the_published_values():
+    """Guards the constants: SI Table S15 gives +71% -> 1.04, -79% -> -1.26."""
+    assert not thermo.self_check()
+    assert abs(thermo.ee_to_ddg(71.0).ddg_kcal - 1.04) < 0.02
+    assert abs(thermo.ee_to_ddg(-79.0).ddg_kcal + 1.26) < 0.02
+
+
+def test_ddg_refuses_the_singularity():
+    """100% ee is a detection limit, not a number; it must not become inf."""
+    assert thermo.ee_to_ddg(100.0).refused
+    assert thermo.ee_to_ddg(-100.0).refused
+    assert thermo.ee_to_ddg(99.5).notes, "near-ceiling values must be flagged"
+
+
+def test_ddg_uncertainty_diverges_towards_the_ceiling():
+    """The reason the ceiling matters: error bars explode where ee is best."""
+    at90 = thermo.ddg_uncertainty(90, 298.15, 1.0)
+    at99 = thermo.ddg_uncertainty(99, 298.15, 1.0)
+    assert at99 > 8 * at90, (at90, at99)
+
+
+def test_ddg_round_trip():
+    for ee in (-95.0, -20.0, 0.0, 33.3, 88.0):
+        back = thermo.ddg_to_ee(thermo.ee_to_ddg(ee).ddg_kcal)
+        assert abs(back - ee) < 1e-8
+
+
+def test_parse_ee_handles_real_spreadsheets():
+    assert thermo.parse_ee(">99", "exclude")[0] is None
+    assert thermo.parse_ee(">99", "exclude")[1] is True         # still censored
+    assert thermo.parse_ee(">99", "limit")[0] == 99.0
+    assert thermo.parse_ee("99.5%")[0] == 99.5
+    assert thermo.parse_ee("85,3")[0] == 85.3                   # comma decimal
+    for junk in ("n.d.", "", "-", None, "abc"):
+        assert thermo.parse_ee(junk)[0] is None
+
+
+def test_temperature_is_required_and_recorded():
+    out = thermo.convert_column([50.0, 60.0], temperature_k=273.15)
+    assert out["temperature_k"] == 273.15
+    assert out["convention"]["positive_means"] == "(R,R)"
+    assert thermo.ee_to_ddg(50.0, temperature_k=0).refused
+
+
+# --------------------------------------------------------------------------- #
+# stereo
+# --------------------------------------------------------------------------- #
+def test_invert_tags_is_an_involution():
+    """The @@ -> @ ordering bug: naive replacement leaves @@ unchanged."""
+    for s in ("C[C@H](N)O", "C[C@@H](N)O", "C[C@H]([C@@H](C)N)O"):
+        assert stereo.invert_tags(stereo.invert_tags(s)) == s
+    assert stereo.invert_tags("C[C@H](N)O") == "C[C@@H](N)O"
+    assert stereo.invert_tags("C[C@@H](N)O") == "C[C@H](N)O"
+
+
+_MIRROR = {"RR": "SS", "SS": "RR", "MESO": "MESO"}
+
+
+def _fake_mirror(s):
+    return _MIRROR.get(s)
+
+
+def _fake_classify(s):
+    if s == "MESO":
+        return stereo.ACHIRAL, "mirror is the same molecule"
+    return stereo.CHIRAL, None
+
+
+def test_enantiomer_pair_with_opposite_signs_is_consistent():
+    r = stereo.analyse(["RR", "SS"], [1.04, -1.10],
+                       mirror_fn=_fake_mirror, classify_fn=_fake_classify)
+    assert r.pairs[0].status == "consistent"
+
+
+def test_enantiomer_pair_with_the_same_sign_blocks():
+    """The failure this module exists for: identical descriptors, same answer."""
+    r = stereo.analyse(["RR", "SS"], [1.04, 1.10],
+                       mirror_fn=_fake_mirror, classify_fn=_fake_classify)
+    assert r.pairs[0].status == "same_sign"
+    assert stereo.fold(["RR", "SS"], [1.04, 1.10], r)["folded"] is False
+
+
+def test_folding_a_pair_creates_a_replicate():
+    r = stereo.analyse(["RR", "SS"], [1.04, -1.10],
+                       mirror_fn=_fake_mirror, classify_fn=_fake_classify)
+    f = stereo.fold(["RR", "SS"], [1.04, -1.10], r)
+    assert f["folded"] and f["n_rows_flipped"] == 1
+    assert f["replicate_groups_created"][0]["n_replicates_after_folding"] == 2
+
+
+def test_achiral_ligand_is_detected_by_the_mirror_test():
+    r = stereo.analyse(["MESO"], [0.0], mirror_fn=_fake_mirror,
+                       classify_fn=_fake_classify)
+    assert "MESO" in r.achiral and not r.pairs
+
+
+# --------------------------------------------------------------------------- #
+# names
+# --------------------------------------------------------------------------- #
+REAL_NAMES = [
+    "%Vbur_Ni_octant_–,+,–_min", "Sterimol_B5_N2_Ni(Å)_morfeus_min",
+    "SASA_surface_area(Å²)_max", "NMR_shift_C2_min", "NMR_shift_C2_max",
+    "NMR_shift_C2_Boltz", "NMR_shift_C2_low_E", "%Vbur_Ni_2.0Å_min",
+    "%Vbur_Ni_3.5Å_min", "η_max", "HOMO_low_E",
+]
+
+
+def test_sanitised_names_are_ascii_safe_and_reversible():
+    """R11: commas and non-ASCII in headers are a silent-corruption risk."""
+    nm = names.NameMap.build(REAL_NAMES)
+    for original in REAL_NAMES:
+        safe = nm.safe(original)
+        assert "," not in safe and "(" not in safe
+        assert safe.isascii(), safe
+        assert nm.original(safe) == original
+
+
+def test_colliding_names_stay_distinct_and_are_recorded():
+    nm = names.NameMap.build(["a(b)", "a,b", "a b"])
+    assert len(set(nm.to_safe.values())) == 3
+    assert len(nm.collisions) == 2
+
+
+def test_swap_groups_overlap_across_axes():
+    """The bug this fixes: a descriptor kept only its last group's siblings."""
+    prefixed = [f"{c}::{n}" for c in ("NiH2", "NiF2") for n in REAL_NAMES]
+    g = names.swap_groups(prefixed)
+    key = "NiH2::NMR_shift_C2_min"
+    sib = set(g[key])
+    assert "NiH2::NMR_shift_C2_max" in sib          # condensation axis
+    assert "NiF2::NMR_shift_C2_min" in sib          # complex axis
+    radius_key = "NiH2::%Vbur_Ni_3.5Å_min"
+    assert "NiH2::%Vbur_Ni_2.0Å_min" in set(g[radius_key])   # radius axis
+
+
+def test_axes_parse_the_bunny_convention():
+    a = names.axes("NiH2::%Vbur_Ni_3.5Å_min")
+    assert (a["complex"], a["condensation"], a["radius"], a["site"]) == \
+        ("NiH2", "min", "3.5", "Ni")
+    b = names.axes("NMR_shift_C2_low_E")
+    assert b["condensation"] == "low_E" and b["site"] == "C2"
+
+
+# --------------------------------------------------------------------------- #
+# replicates
+# --------------------------------------------------------------------------- #
+def test_pooled_sigma_recovers_planted_noise():
+    rng = np.random.default_rng(3)
+    true, sigma = rng.normal(1.0, 0.6, 20), 0.12
+    g, v = [], []
+    for i, t in enumerate(true):
+        for _ in range(3):
+            g.append(f"L{i}")
+            v.append(t + rng.normal(0, sigma))
+    n = replicates.summarise(g, v)
+    assert n["usable"] and n["df"] == 40
+    assert n["sigma_ci95"][0] <= sigma <= n["sigma_ci95"][1]
+    assert 0 < n["r2_max"] < 1
+
+
+def test_noise_floor_is_suppressed_when_barely_estimated():
+    """A precise-looking ceiling from two measurements is worse than none."""
+    n = replicates.summarise(["A", "A", "B", "C"], [1.0, 1.1, 2.0, 3.0])
+    assert n["usable"] is False and n["r2_max"] is None
+    assert "degree" in n["message"]
+
+
+def test_chi2_fallback_agrees_with_scipy_values():
+    """Wilson-Hilferty is used when scipy is absent; check it is close."""
+    assert abs(replicates._chi2_quantile(0.975, 40) - 59.34) < 0.1
+    assert abs(replicates._chi2_quantile(0.025, 40) - 24.43) < 0.1
+
+
+def test_aggregate_collapses_and_weights():
+    a = replicates.aggregate(["A", "A", "A", "B"], [1.0, 2.0, 3.0, 9.0])
+    assert a["n_out"] == 2 and a["n_collapsed"] == 2
+    first = a["rows"][0]
+    assert first["value"] == 2.0 and abs(first["weight"] - 1 / 3) < 1e-12
+
+
+# --------------------------------------------------------------------------- #
+# splits
+# --------------------------------------------------------------------------- #
+def _pooled_setup(n_lig=12, per=2):
+    ligs = [f"L{i}" for i in range(n_lig)]
+    groups = [lg for lg in ligs for _ in range(per)]
+    rng = np.random.default_rng(0)
+    base = dict(zip(ligs, rng.normal(1, 0.5, n_lig)))
+    y = np.array([base[g] + rng.normal(0, 0.05) for g in groups])
+    return ligs, groups, y, base
+
+
+def test_no_ligand_is_ever_on_both_sides():
+    """R9: the leak that makes a test score measure interpolation."""
+    ligs, groups, y, _ = _pooled_setup()
+    X = np.random.default_rng(1).normal(0, 1, (len(groups), 5))
+    for s in ("y_equidistant", "kennard_stone", "random",
+              "leave_one_ligand_out"):
+        for f in splits.build(s, groups, y, X=X):
+            assert not (set(f["train_ligands"]) & set(f["test_ligands"]))
+            assert not (set(f["train_index"]) & set(f["test_index"]))
+
+
+def test_leave_one_ligand_out_covers_every_row_once():
+    _, groups, y, _ = _pooled_setup()
+    folds = splits.build("leave_one_ligand_out", groups, y)
+    covered = sorted(r for f in folds for r in f["test_index"])
+    assert covered == list(range(len(groups)))
+
+
+def test_leave_one_class_out_refuses_missing_labels():
+    _, groups, y, _ = _pooled_setup()
+    try:
+        splits.build("leave_one_class_out", groups, y, classes={"L0": "biox"})
+    except ValueError as exc:
+        assert "class" in str(exc)
+    else:
+        raise AssertionError("missing class labels must be refused")
+
+
+def test_pooled_q2_is_near_zero_for_a_mean_predictor():
+    _, groups, y, base = _pooled_setup()
+    folds = splits.build("leave_one_ligand_out", groups, y)
+    pooled = splits.pooled_predictions(folds, lambda f: (
+        f["test_index"], y[f["test_index"]],
+        np.full(len(f["test_index"]), y[f["train_index"]].mean())))
+    assert pooled["q2"] < 0.15
+    perfect = splits.pooled_predictions(folds, lambda f: (
+        f["test_index"], y[f["test_index"]],
+        np.array([base[g] for g in np.array(groups)[f["test_index"]]])))
+    assert perfect["q2"] > 0.9
+
+
+def test_split_records_are_json_safe():
+    """numpy scalar types leaking into the manifest broke serialisation once."""
+    import json
+    _, groups, y, _ = _pooled_setup()
+    for s in ("random", "y_equidistant"):
+        f = splits.build(s, groups, y)[0]
+        json.dumps(f)
+
+
+# --------------------------------------------------------------------------- #
+# sparse MLR and baselines
+# --------------------------------------------------------------------------- #
+def _mlr_setup():
+    rng = np.random.default_rng(7)
+    n, p = 30, 12
+    X = rng.normal(0, 1, (n, p))
+    X[:, 3] = 0.95 * X[:, 0] + 0.3 * rng.normal(0, 1, n)     # proxy for x0
+    y = 0.45 + 0.42 * X[:, 0] + 0.24 * X[:, 5] + rng.normal(0, 0.15, n)
+    return X, y, [f"d{i}" for i in range(p)]
+
+
+def test_intra_model_collinearity_is_enforced():
+    """Not a global prune: the limit applies within a candidate model."""
+    X, y, nm = _mlr_setup()
+    sc = sparse_mlr.Scaler().fit(X[:20])
+    A = sc.transform(X)
+    res = sparse_mlr.search(A[:20], y[:20], A[20:], y[20:], feature_names=nm,
+                            max_terms=3)
+    assert res["n_blocked_by_collinearity"] > 0
+    for m in res["models"]:
+        assert not {"d0", "d3"} <= set(m["features"])
+
+
+def test_search_reports_both_rankings():
+    """The gap penalty can demote a correct model; that must be visible."""
+    X, y, nm = _mlr_setup()
+    sc = sparse_mlr.Scaler().fit(X[:20])
+    A = sc.transform(X)
+    res = sparse_mlr.search(A[:20], y[:20], A[20:], y[20:], feature_names=nm,
+                            max_terms=3, top_n=20)
+    assert all("rank_without_gap_penalty" in m for m in res["models"])
+    assert res["descriptor_frequency"]
+
+
+def test_scaler_is_fitted_on_training_rows_only():
+    X, y, _ = _mlr_setup()
+    sc = sparse_mlr.Scaler().fit(X[:20])
+    A = sc.transform(X)
+    assert abs(A[:20].mean()) < 1e-12
+    assert abs(A[20:].mean()) > 1e-9, "test rows must not be centred on themselves"
+
+
+def test_baseline_comparison_states_when_descriptors_lose():
+    result = {"descriptors": {"q2": 0.42}, "ligand_class": {"q2": 0.66},
+              "mean": {"q2": 0.0}}
+    c = baselines.compare(result)
+    assert c["verdict"] == "baseline_matches_or_wins"
+    assert "not earning their keep" in c["message"]
+    won = baselines.compare({"descriptors": {"q2": 0.8},
+                             "ligand_class": {"q2": 0.2}})
+    assert won["verdict"] == "descriptors_win"
+
+
+def test_onehot_baseline_shape():
+    A, cols = baselines.onehot_features(["biox", "pyox", "biox", "bpy"])
+    assert A.shape == (4, 3) and cols == ["type_biox", "type_bpy", "type_pyox"]
+    assert A.sum() == 4
+
+
+# --------------------------------------------------------------------------- #
+# ROBERT handoff
+# --------------------------------------------------------------------------- #
+def test_handoff_refuses_missing_descriptors(tmp_path=None):
+    """R13: auto_fill would silently KNN-impute anything we leave behind."""
+    dest = Path(tmp_path or "/tmp/robert_handoff_test")
+    X = pd.DataFrame({"a": [1.0, 2.0, np.nan], "b": [1.0, 2.0, 3.0]})
+    fold = {"train_index": [0, 1], "test_index": [2]}
+    try:
+        robert_io.prepare(X, [1.0, 2.0, 3.0], ["L1", "L2", "L3"], fold, dest)
+    except ValueError as exc:
+        assert "KNN" in str(exc)
+    else:
+        raise AssertionError("a matrix with gaps must be refused")
+
+
+def test_handoff_writes_sanitised_csvs(tmp_path=None):
+    dest = Path(tmp_path or "/tmp/robert_handoff_ok")
+    X = pd.DataFrame({"%Vbur_Ni_3.5Å_min": [1.0, 2.0, 3.0, 4.0],
+                      "SASA(Å²)_max": [4.0, 3.0, 2.0, 1.0]})
+    fold = {"train_index": [0, 1, 2], "test_index": [3],
+            "strategy": "y_equidistant"}
+    rec = robert_io.prepare(X, [1.0, 2.0, 3.0, 4.0],
+                            ["L1", "L2", "L3", "L4"], fold, dest)
+    assert rec["fixed_args"]["auto_fill"] is False
+    assert rec["fixed_args"]["test_set"] == 0
+    train = pd.read_csv(rec["train_csv"])
+    assert all(c.isascii() and "," not in c for c in train.columns)
+    assert robert_io.TARGET_COLUMN in train.columns
+    argv = robert_io.command(rec, dest, models=["MVL", "RF"])
+    assert "--auto_fill" in argv and "False" in argv
+    assert "--csv_test" in argv
+
+
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    tests = [(n, f) for n, f in sorted(globals().items())
+             if n.startswith("test_") and callable(f)]
+    failed = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"  ok    {name}")
+        except Exception as exc:
+            failed += 1
+            print(f"  FAIL  {name}: {type(exc).__name__}: {exc}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

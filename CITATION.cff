@@ -1,0 +1,108 @@
+cff-version: 1.2.0
+message: >-
+  If you use this pipeline, please cite it together with the components it
+  relies on — at minimum ROBERT, the BUNNY descriptor library, scikit-learn and
+  RDKit. See REFERENCES.md for the full list and where each is used.
+title: >-
+  N,N-ligand correlation workbench: a provenance-tracking layer over descriptor
+  libraries and automated machine learning
+abstract: >-
+  A graphical pipeline for correlating N,N-bidentate ligand descriptors with
+  enantioselectivity and yield. It manages versioned descriptor libraries such
+  as BUNNY, converts ee to differential activation free energy with an explicit
+  sign convention and temperature, checks stereochemical integrity of uploaded
+  datasets, builds chemically meaningful train/test splits grouped by ligand,
+  reports experimental noise as a ceiling on achievable model quality, and
+  delegates model screening to ROBERT while keeping an auditable provenance
+  chain over the whole workflow.
+type: software
+authors:
+  - given-names: Jules
+    family-names: Schleinitz
+    orcid: https://orcid.org/0000-0001-7116-4772
+    affiliation: California Institute of Technology
+license: MIT
+repository-code: ""
+keywords:
+  - asymmetric catalysis
+  - nickel
+  - N,N-bidentate ligands
+  - molecular descriptors
+  - machine learning
+  - reproducibility
+  - provenance
+references:
+  - type: article
+    title: >-
+      BUNNY: An N,N-Bidentate Nitrogen Ligand Descriptor Library — Development
+      and Application to Modeling of Ni-Catalyzed Asymmetric
+      Cross-Electrophile Coupling Reactions
+    authors:
+      - given-names: Neyci E.
+        family-names: Gutiérrez-Valencia
+      - given-names: Jules
+        family-names: Schleinitz
+      - given-names: Thérèse H.
+        family-names: Wild
+    journal: ACS Catalysis
+    year: 2026
+    doi: 10.1021/acscatal.6c02585
+  - type: dataset
+    title: Bidentate Unified N,N-Ligand Library (BUNNY) Descriptor files
+    authors:
+      - given-names: Jules
+        family-names: Schleinitz
+      - given-names: Neyci
+        family-names: Gutierrez Valencia
+      - given-names: Wendy
+        family-names: Williams
+      - given-names: Thérèse
+        family-names: Wild
+      - given-names: Danielle
+        family-names: Mantin
+      - given-names: Matthew
+        family-names: Sigman
+      - given-names: Abigail
+        family-names: Doyle
+      - given-names: Sarah
+        family-names: Reisman
+    year: 2026
+    doi: 10.5281/zenodo.19224101
+    license: CC-BY-4.0
+  - type: article
+    title: "ROBERT: Bridging the Gap between Machine Learning and Chemistry"
+    authors:
+      - given-names: David
+        family-names: Dalmau
+      - given-names: Juan V.
+        family-names: Alegre-Requena
+    journal: WIREs Computational Molecular Science
+    volume: 14
+    year: 2024
+    doi: 10.1002/wcms.1733
+  - type: article
+    title: "Scikit-learn: Machine Learning in Python"
+    authors:
+      - given-names: Fabian
+        family-names: Pedregosa
+    journal: Journal of Machine Learning Research
+    volume: 12
+    start: 2825
+    end: 2830
+    year: 2011
+  - type: software
+    title: "RDKit: Open-source cheminformatics"
+    authors:
+      - given-names: Greg
+        family-names: Landrum
+    url: https://www.rdkit.org
+  - type: software
+    title: Sigman lab linear modelling workflow
+    notes: >-
+      The bidirectional stepwise MLR protocol in backend/sparse_mlr.py is an
+      independent implementation of the workflow described here; no code is
+      copied.
+    url: https://github.com/SigmanGroup/python-modeling
+  - type: software
+    title: BNNY analysis scripts
+    url: https://github.com/SigmanGroup/BNNY

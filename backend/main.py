@@ -1,0 +1,421 @@
+"""HTTP layer. Thin on purpose: every endpoint delegates to one module."""
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import threading
+import traceback
+from pathlib import Path
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import (cache, chem, features, featurestore, ingest, modeling, pipeline,
+               plots, runtime, sessions, store, validity, workflows)
+from .paths import FRONTEND_DIR, RUNS_DIR
+from .provenance import to_jsonable
+
+app = FastAPI(title="Ligand correlation workbench")
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+_RUNNING: dict[str, dict] = {}
+
+
+def ok(payload) -> JSONResponse:
+    return JSONResponse(to_jsonable(payload))
+
+
+def _as_400(exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=400, content={
+        "error": str(exc) or type(exc).__name__,
+        "detail": traceback.format_exc().splitlines()[-4:],
+    })
+
+
+# Handlers are registered for the specific things that go wrong in normal use.
+# A genuine bug still surfaces as a 500 with a traceback in the terminal, which
+# is what you want while developing.
+@app.exception_handler(ValueError)
+async def on_value_error(request, exc):
+    return _as_400(exc)
+
+
+@app.exception_handler(KeyError)
+async def on_key_error(request, exc):
+    return JSONResponse(status_code=404, content={"error": f"Not found: {exc}"})
+
+
+@app.exception_handler(FileNotFoundError)
+async def on_missing_file(request, exc):
+    return JSONResponse(status_code=409, content={"error": str(exc)})
+
+
+@app.exception_handler(OSError)
+async def on_os_error(request, exc):
+    # A folder that exists but cannot be read - a permission prompt not yet
+    # answered, or a cloud path macOS is refusing - is the user's problem to
+    # fix, not a crash.
+    return JSONResponse(status_code=409, content={
+        "error": f"Could not read from disk: {exc}"})
+
+
+@app.exception_handler(ImportError)
+async def on_import_error(request, exc):
+    return JSONResponse(status_code=409, content={
+        "error": f"A required package is missing: {exc}"})
+
+
+SAFE_ID = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _safe_id(name: str, value: str) -> str:
+    """Anything that becomes part of a file path is checked first."""
+    s = str(value)
+    if not SAFE_ID.fullmatch(s) or ".." in s or len(s) > 128 or s == ".":
+        raise HTTPException(400, f"'{s[:60]}' is not a valid {name}")
+    return s
+
+
+def _clean(session_id: str) -> dict:
+    """The tidy table's summary, or a clear message that mapping is unconfirmed."""
+    state = sessions.get(session_id)
+    if not state.get("clean"):
+        raise HTTPException(409, "Confirm the column mapping for this file first.")
+    return state["clean"]
+
+
+# --------------------------------------------------------------------------- #
+# frontend
+# --------------------------------------------------------------------------- #
+@app.get("/")
+def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.get("/api/status")
+def status():
+    return ok({
+        "rdkit": chem.rdkit_available(),
+        "cache": cache.stats(),
+        "n_feature_sets": len(features.list_sets()),
+        "n_sessions": len(sessions.list_sessions()),
+        "n_runs": len(pipeline.list_runs()),
+    })
+
+
+# --------------------------------------------------------------------------- #
+# 1. upload and column mapping
+# --------------------------------------------------------------------------- #
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)):
+    suffix = Path(file.filename or "data.csv").suffix or ".csv"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = Path(tmp.name)
+    try:
+        state = sessions.create(tmp_path, file.filename or f"data{suffix}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return ok(state)
+
+
+@app.post("/api/sessions/{session_id}/mapping")
+def set_mapping(session_id: str, body: dict):
+    policy = body.pop("replicate_policy", "mean")
+    return ok(sessions.set_mapping(session_id, body, policy))
+
+
+@app.get("/api/sessions")
+def list_sessions():
+    return ok(sessions.list_sessions())
+
+
+@app.get("/api/sessions/{session_id}")
+def get_session(session_id: str):
+    return ok(sessions.get(session_id))
+
+
+# --------------------------------------------------------------------------- #
+# 2. feature databases
+# --------------------------------------------------------------------------- #
+@app.get("/api/features")
+def feature_catalog():
+    return ok({"feature_sets": features.catalog(),
+               "calculation_requests": features.list_requests()})
+
+
+@app.get("/api/features/{key}")
+def feature_detail(key: str):
+    fs = features.get_set(key)
+    return ok({**fs.summary(), "metadata": fs.meta,
+               "descriptor_groups": fs.groups(),
+               "fingerprint": fs.fingerprint()})
+
+
+@app.post("/api/features/connect")
+def connect_features(body: dict):
+    """Point a database name at a folder elsewhere on this machine."""
+    return ok(features.connect(body["key"], body["path"], body.get("note", "")))
+
+
+@app.post("/api/features/{key}/disconnect")
+def disconnect_features(key: str):
+    return ok(features.disconnect(key))
+
+
+@app.get("/api/features/{key}/verify")
+def verify_features(key: str):
+    """Re-hash every batch. Slow, and meant to be: run it when in doubt."""
+    fs = features.get_set(key)
+    if fs.layout != "append-only-batches":
+        raise HTTPException(400, f"'{key}' is a single-file database; there are "
+                                 f"no batches to verify.")
+    return ok(featurestore.verify(fs.root))
+
+
+@app.get("/api/features/{key}/columns")
+def feature_columns(key: str):
+    """Which descriptor columns exist in which batches."""
+    fs = features.get_set(key)
+    if fs.layout != "append-only-batches":
+        raise HTTPException(400, f"'{key}' is a single-file database.")
+    return ok(featurestore.column_coverage(fs.root))
+
+
+@app.post("/api/features/{key}/add-batch")
+async def add_batch(key: str, file: UploadFile = File(...), note: str = "",
+                    added_by: str = ""):
+    """Append a table of new or corrected descriptor rows as one batch."""
+    suffix = Path(file.filename or "rows.csv").suffix or ".csv"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = Path(tmp.name)
+    try:
+        table, _info = ingest.read_table(tmp_path)
+        return ok(features.add_descriptors(
+            key, table, note or f"from {Path(file.filename or '').name}",
+            added_by, source=Path(file.filename or "").name))
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@app.post("/api/sessions/{session_id}/coverage")
+def coverage(session_id: str, body: dict):
+    if not body.get("feature_sets"):
+        raise HTTPException(400, "Pick at least one descriptor database.")
+    cov = features.coverage(_clean(session_id)["ligands"], body["feature_sets"])
+    sessions.note(session_id, "coverage_check",
+                  {"feature_sets": body.get("feature_sets", []),
+                   "n_complete": cov["n_complete"], "n_incomplete": cov["n_incomplete"]})
+    return ok(cov)
+
+
+@app.post("/api/features/virtual-space")
+def virtual(body: dict):
+    exclude = body.get("exclude") or []
+    if body.get("session_id"):
+        exclude = _clean(body["session_id"])["ligands"]
+    return ok(features.virtual_space(body.get("feature_sets", []), exclude))
+
+
+@app.post("/api/features/request-calculation")
+def request_calc(body: dict):
+    """Write a job spec for the ligands this database is missing.
+
+    The missing list is recomputed here rather than taken from the client, so a
+    request always covers every gap even when the coverage report shown in the
+    interface was truncated for display.
+    """
+    ligands = body.get("ligands") or []
+    columns = body.get("columns") or None
+    if body.get("session_id"):
+        fs = features.get_set(body["feature_set"])
+        c = fs.coverage_for(_clean(body["session_id"])["ligands"])
+        ligands = c["absent"] + list(c["partial"])
+        if not c["absent"] and c["partial"]:
+            # nothing to compute from scratch: only the late-added descriptors
+            columns = sorted({col for cols in c["partial"].values() for col in cols})
+    res = features.request_calculation(
+        ligands, body["feature_set"],
+        body.get("requested_by", ""), body.get("note", ""), columns)
+    if body.get("session_id"):
+        sessions.note(body["session_id"], "calculation_requested", res)
+    return ok(res)
+
+
+# --------------------------------------------------------------------------- #
+# 3. workflow catalog
+# --------------------------------------------------------------------------- #
+@app.get("/api/workflows")
+def workflow_catalog():
+    return ok({**workflows.catalog(),
+               "models": modeling.catalog(),
+               "default_workflows": workflows.default_workflows(),
+               "default_models": modeling.default_models(),
+               "default_thresholds": validity.DEFAULT_THRESHOLDS,
+               "plot_kinds": plots.PLOT_KINDS})
+
+
+# --------------------------------------------------------------------------- #
+# 4. estimate and run
+# --------------------------------------------------------------------------- #
+def _prepare(session_id: str, spec: dict):
+    """Shared setup: tidy table, descriptor matrix, aligned outcome."""
+    table = sessions.clean_table(session_id)
+    X, record = features.build_matrix(table["ligand_smiles"].tolist(),
+                                     spec.get("feature_sets", []),
+                                     spec.get("drop_incomplete", True))
+    sub = table.iloc[X.index].reset_index(drop=True)
+    X = X.reset_index(drop=True)
+    outcome = spec.get("outcome", "ee")
+    if outcome not in sub.columns:
+        raise ValueError(f"'{outcome}' is not one of the outcomes in this table")
+    mask = sub[outcome].notna().to_numpy()
+    return table, X[mask].reset_index(drop=True), sub[mask].reset_index(drop=True), record
+
+
+@app.post("/api/sessions/{session_id}/estimate")
+def estimate(session_id: str, body: dict):
+    spec = {**pipeline.DEFAULT_SPEC, **body}
+    spec["workflows"] = spec["workflows"] or workflows.default_workflows()
+    spec["models"] = spec["models"] or modeling.default_models()
+    _, X, sub, record = _prepare(session_id, spec)
+    y = sub[spec["outcome"]].to_numpy(float)
+    Xd = X.drop(columns=["ligand_smiles"]).fillna(0.0).to_numpy(float)
+    est = runtime.estimate(spec, Xd, y)
+    dropping = spec.get("drop_incomplete", True)
+    return ok({**est, "n_ligands_used": int(len(y)),
+               "n_descriptors": int(Xd.shape[1]),
+               "n_ligands_dropped": record["n_incomplete"] if dropping else 0,
+               "n_ligands_imputed": 0 if dropping else record["n_incomplete"]})
+
+
+def _background(session_id: str, spec: dict, run_id: str):
+    try:
+        table = sessions.clean_table(session_id)
+        pipeline.run(table, spec, session_id=session_id, run_id=run_id)
+        _RUNNING[run_id] = {"status": "completed"}
+    except Exception as exc:
+        _RUNNING[run_id] = {"status": "failed", "error": str(exc)}
+
+
+@app.post("/api/sessions/{session_id}/run")
+def start_run(session_id: str, body: dict):
+    from .provenance import new_id
+    spec = {**pipeline.DEFAULT_SPEC, **body}
+    run_id = new_id("run")
+    pipeline.new_run_dir(run_id)
+    pipeline.write_progress(RUNS_DIR / run_id, "queued", 0, 1, "Starting")
+    _RUNNING[run_id] = {"status": "running"}
+    sessions.note(session_id, "run_started", {"run_id": run_id, "spec": spec})
+    threading.Thread(target=_background, args=(session_id, spec, run_id),
+                     daemon=True).start()
+    return ok({"run_id": run_id, "status": "running"})
+
+
+@app.get("/api/runs")
+def list_runs():
+    return ok(pipeline.list_runs())
+
+
+@app.get("/api/runs/{run_id}/progress")
+def progress(run_id: str):
+    p = RUNS_DIR / _safe_id("run id", run_id) / "progress.json"
+    if not p.exists():
+        raise HTTPException(404, f"No run {run_id}")
+    live = dict(_RUNNING.get(run_id, {}))
+    # deliberately not called "error": the client treats a top-level "error"
+    # key as a failed request, which a failed *run* is not
+    if "error" in live:
+        live["run_error"] = live.pop("error")
+    return ok({**json.loads(p.read_text()), **live})
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: str):
+    return ok(pipeline.load_results(_safe_id("run id", run_id)))
+
+
+@app.get("/api/runs/{run_id}/manifest")
+def get_manifest(run_id: str):
+    p = RUNS_DIR / _safe_id("run id", run_id) / "manifest.json"
+    if not p.exists():
+        raise HTTPException(404, f"No run {run_id}")
+    return ok(json.loads(p.read_text()))
+
+
+@app.get("/api/runs/{run_id}/plots")
+def plot_list(run_id: str):
+    return ok(plots.available(pipeline.load_results(_safe_id("run id", run_id))))
+
+
+@app.get("/api/runs/{run_id}/plot")
+def plot(run_id: str, kind: str, candidate_id: str | None = None,
+         workflow_id: str | None = None, refresh: bool = False):
+    path = plots.render(run_id, kind, candidate_id, workflow_id, refresh)
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/api/runs/{run_id}/table")
+def run_table(run_id: str, which: str = "modelling_table"):
+    if which not in ("modelling_table", "descriptor_matrix"):
+        raise HTTPException(400, "which must be modelling_table or descriptor_matrix")
+    p = RUNS_DIR / _safe_id("run id", run_id) / "artifacts" / f"{which}.csv"
+    if not p.exists():
+        raise HTTPException(404, f"No artifact {which}")
+    return FileResponse(p, media_type="text/csv", filename=f"{run_id}-{which}.csv")
+
+
+# --------------------------------------------------------------------------- #
+# 5. saving and reusing models
+# --------------------------------------------------------------------------- #
+@app.post("/api/runs/{run_id}/save-model")
+def save_model(run_id: str, body: dict):
+    run_id = _safe_id("run id", run_id)
+    return ok(store.save(run_id, _safe_id("model id", body["candidate_id"]),
+                         body.get("name") or f"{run_id}-best", body.get("note", "")))
+
+
+@app.get("/api/models")
+def saved_models():
+    return ok(store.list_saved())
+
+
+@app.get("/api/models/{folder}")
+def saved_model(folder: str):
+    return ok(store.get_saved(folder))
+
+
+@app.post("/api/models/{folder}/predict")
+def predict(folder: str, body: dict):
+    ligands = body.get("ligands") or []
+    if body.get("use_virtual_space"):
+        meta = store.get_saved(folder)
+        # exclude the ligands the model was trained on by default: screening
+        # your own training set is not screening
+        exclude = body.get("exclude")
+        if exclude is None:
+            exclude = (meta["training_data"].get("measured_ligands")
+                       or meta["training_data"]["train_ligands"])
+        vs = features.virtual_space(meta["feature_sets"], exclude)
+        ligands = vs["candidates"]
+    if body.get("session_id") and not ligands:
+        ligands = _clean(body["session_id"])["ligands"]
+    if not ligands:
+        raise HTTPException(400, "No ligands to predict for.")
+    canon = [c for c in (chem.canonical_smiles(s) for s in ligands) if c]
+    return ok(store.predict(folder, canon))
+
+
+# --------------------------------------------------------------------------- #
+# 6. cache
+# --------------------------------------------------------------------------- #
+@app.get("/api/cache")
+def cache_stats():
+    return ok(cache.stats())
+
+
+@app.delete("/api/cache")
+def cache_clear():
+    return ok(cache.clear())

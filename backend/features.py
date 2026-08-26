@@ -1,0 +1,582 @@
+"""Feature databases: discovery, metadata contract, coverage checks.
+
+Two layouts are supported, and the pipeline cannot tell them apart:
+
+  single-file    one table, edited by hand. Fine for a fixed dataset.
+
+      data/features/NiH2/
+          descriptors.csv      one row per ligand
+          metadata.json        how those numbers were computed
+
+  append-only    batches that are written once and never touched, for a
+                 database that keeps growing. See featurestore.py.
+
+Either can live outside this project - on a synced group folder, say - by
+placing a pointer instead of the data:
+
+      data/features/NiH2/source.json   {"path": "/Users/.../Box/NiH2"}
+
+No descriptor value is ever copied into the project in that case; the app
+reads the shared store in place.
+
+The metadata is not optional decoration - it is the record that makes any
+model built on these descriptors reproducible. `check_metadata` reports what
+is missing so a database can never quietly lose its provenance.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+
+from . import chem, featurestore
+from .paths import FEATURES_DIR, REQUESTS_DIR
+from .provenance import content_hash, file_hash, new_id, to_jsonable, utc_now
+
+DATA_FILENAMES = ("descriptors.parquet", "descriptors.csv", "descriptors.tsv",
+                  "descriptors.xlsx")
+
+REQUIRED_METADATA = ["name", "version", "computation", "provenance"]
+REQUIRED_COMPUTATION = ["method", "software", "level_of_theory"]
+REQUIRED_PROVENANCE = ["computed_by", "computed_on"]
+
+ID_COLUMNS = ("ligand_smiles", "smiles", "SMILES", "canonical_smiles")
+NAME_COLUMNS = ("ligand_name", "name", "label", "id", "ligand_id")
+
+
+# --------------------------------------------------------------------------- #
+# loading
+# --------------------------------------------------------------------------- #
+def _read(path: Path) -> pd.DataFrame:
+    if path.suffix == ".parquet":
+        return pd.read_parquet(path)
+    if path.suffix == ".xlsx":
+        return pd.read_excel(path)
+    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",")
+
+
+def check_metadata(meta: dict) -> list[str]:
+    """List the traceability fields this database is missing."""
+    problems = [f"missing '{k}'" for k in REQUIRED_METADATA if not meta.get(k)]
+    for parent, keys in (("computation", REQUIRED_COMPUTATION),
+                         ("provenance", REQUIRED_PROVENANCE)):
+        block = meta.get(parent) or {}
+        problems += [f"missing '{parent}.{k}'" for k in keys if not block.get(k)]
+    if not meta.get("descriptor_groups"):
+        problems.append("missing 'descriptor_groups' (needed for descriptor swapping)")
+    return problems
+
+
+class FeatureSet:
+    """One feature database, loaded lazily."""
+
+    def __init__(self, directory: Path):
+        self.dir = Path(directory)
+        self.key = self.dir.name
+        self._df: pd.DataFrame | None = None
+        self._index: dict[str, int] | None = None
+
+        # A database can live elsewhere - typically a synced folder shared with
+        # the group. data/features/<key>/source.json is then just a pointer, and
+        # no descriptor value is ever copied into this project.
+        self.source: dict | None = None
+        self.root = self.dir
+        self.source_error: str | None = None
+        src = self.dir / "source.json"
+        if src.exists():
+            try:
+                self.source = json.loads(src.read_text())
+                if not self.source.get("path"):
+                    raise ValueError("it has no 'path'")
+                self.root = Path(self.source["path"]).expanduser()
+            except Exception as exc:
+                # Never fall back to reading whatever happens to be in the
+                # project folder: that would serve the wrong data silently.
+                self.source = {"error": str(exc)}
+                self.source_error = (f"{src} is unusable: {exc}. Reconnect the "
+                                     f"database, or delete that file to use a "
+                                     f"local one.")
+
+        self.reachable = self.source_error is None and self.root.exists()
+        self.layout = "append-only-batches" if (
+            self.reachable and featurestore.is_store(self.root)) else "single-file"
+
+        self.meta_path = self.root / "metadata.json"
+        self.meta: dict = {}
+        self.meta_error: str | None = None
+        if self.source_error:
+            self.meta_error = self.source_error
+        elif not self.reachable:
+            self.meta_error = (
+                f"{self.root} is not reachable. If it lives in Box, SharePoint or "
+                f"Drive, check the sync client is running and that the folder is "
+                f"downloaded rather than online-only.")
+        elif self.meta_path.exists():
+            try:
+                self.meta = json.loads(self.meta_path.read_text())
+            except Exception as exc:
+                self.meta_error = f"metadata.json is not valid JSON: {exc}"
+        else:
+            self.meta_error = "metadata.json is missing"
+
+        self.data_path: Path | None = None
+        if self.reachable and self.layout == "single-file":
+            self.data_path = next(
+                (self.root / n for n in DATA_FILENAMES if (self.root / n).exists()), None)
+            if self.data_path is None:
+                found = [p for p in self.root.glob("*")
+                         if p.suffix in (".csv", ".parquet", ".tsv", ".xlsx")
+                         and p.name != "metadata.json"]
+                self.data_path = found[0] if found else None
+
+        self.metadata_problems = check_metadata(self.meta)
+
+    @property
+    def usable(self) -> bool:
+        """Usable means: readable, and it actually has descriptors in it."""
+        if not self.reachable:
+            return False
+        if self.layout == "append-only-batches":
+            try:
+                if not featurestore.read_index(self.root)["batches"]:
+                    return False
+            except Exception:
+                return False
+        elif self.data_path is None:
+            return False
+        try:
+            return len(self.descriptor_columns) > 0
+        except Exception:
+            return False
+
+    # -- data --------------------------------------------------------------- #
+    @property
+    def df(self) -> pd.DataFrame:
+        if self._df is None:
+            if not self.reachable:
+                raise FileNotFoundError(self.meta_error)
+            if self.layout == "append-only-batches":
+                df = featurestore.load(self.root, self.meta.get("ligand_column"))
+            else:
+                if self.data_path is None:
+                    raise FileNotFoundError(f"No descriptor table in {self.root}")
+                df = _read(self.data_path)
+                df.columns = [str(c).strip() for c in df.columns]
+                id_col = self.meta.get("ligand_column") or next(
+                    (c for c in ID_COLUMNS if c in df.columns), None)
+                if id_col is None:
+                    raise ValueError(
+                        f"'{self.key}' has no ligand identifier column "
+                        f"(expected one of {ID_COLUMNS} or metadata.ligand_column)")
+                df["_key"] = [chem.canonical_smiles(v) if isinstance(v, str) else None
+                              for v in df[id_col]]
+                df = df[df["_key"].notna()].drop_duplicates("_key", keep="first")
+            self._df = df.reset_index(drop=True)
+            self._index = {k: i for i, k in enumerate(self._df["_key"])}
+        return self._df
+
+    @property
+    def descriptor_columns(self) -> list[str]:
+        skip = set(ID_COLUMNS) | set(NAME_COLUMNS) | {"_key", "_batch"} | \
+            set(self.meta.get("exclude_columns", []))
+        idc = self.meta.get("ligand_column")
+        if idc:
+            skip.add(idc)
+        return [c for c in self.df.columns
+                if c not in skip and pd.api.types.is_numeric_dtype(self.df[c])]
+
+    def groups(self) -> dict[str, list[str]]:
+        """descriptor -> group mapping from metadata, restricted to real columns.
+
+        Descriptors not listed in metadata land in group 'ungrouped'.
+        """
+        cols = set(self.descriptor_columns)
+        out: dict[str, list[str]] = {}
+        listed: set[str] = set()
+        for gname, members in (self.meta.get("descriptor_groups") or {}).items():
+            present = [m for m in members if m in cols]
+            if present:
+                out[gname] = present
+                listed.update(present)
+        rest = sorted(cols - listed)
+        if rest:
+            out["ungrouped"] = rest
+        return out
+
+    # -- provenance --------------------------------------------------------- #
+    def fingerprint(self) -> dict:
+        """Exactly which data a run used, in a form that stays checkable.
+
+        For an append-only store that is the ordered batch hashes, so growth
+        later is recognisable as growth rather than as a mismatch.
+        """
+        base = {
+            "feature_set": self.key,
+            "version": self.meta.get("version"),
+            "layout": self.layout,
+            "metadata_sha256_16": (file_hash(self.meta_path)
+                                   if self.meta_path.exists() else None),
+            "n_ligands": int(len(self.df)) if self.usable else 0,
+            "n_descriptors": len(self.descriptor_columns) if self.usable else 0,
+        }
+        if self.layout == "append-only-batches":
+            base["store"] = featurestore.fingerprint(self.root)
+        else:
+            base["data_file"] = self.data_path.name if self.data_path else None
+            base["data_file_sha256_16"] = (file_hash(self.data_path)
+                                           if self.data_path else None)
+        return base
+
+    def summary(self) -> dict:
+        d: dict = {
+            "key": self.key,
+            "label": self.meta.get("label") or self.meta.get("name") or self.key,
+            "description": self.meta.get("description", ""),
+            "version": self.meta.get("version"),
+            "layout": self.layout,
+            "external": self.source is not None,
+            "location": str(self.root) if self.source else None,
+            "usable": self.usable,
+            "metadata_ok": self.meta_error is None and not self.metadata_problems,
+            "metadata_error": self.meta_error,
+            "metadata_problems": self.metadata_problems,
+            "computation": self.meta.get("computation", {}),
+            "provenance": self.meta.get("provenance", {}),
+            "citation": self.meta.get("citation"),
+        }
+        if self.layout == "append-only-batches" and self.reachable:
+            try:
+                d["store"] = featurestore.describe(self.root)
+            except Exception as exc:
+                d["usable"] = False
+                d["metadata_error"] = str(exc)
+        if d["usable"]:
+            try:
+                d["n_ligands"] = int(len(self.df))
+                d["n_descriptors"] = len(self.descriptor_columns)
+                d["groups"] = {g: len(m) for g, m in self.groups().items()}
+            except Exception as exc:
+                d["usable"] = False
+                d["metadata_error"] = str(exc)
+        else:
+            d["metadata_error"] = d["metadata_error"] or "no descriptor table found"
+        return d
+
+    # -- lookup ------------------------------------------------------------- #
+    def has(self, canonical: str) -> bool:
+        _ = self.df
+        return canonical in (self._index or {})
+
+    def coverage_for(self, keys: list[str]) -> dict:
+        """Two different kinds of gap, which need two different remedies.
+
+        A ligand can be *absent* - no row at all, so it needs calculating - or
+        *partial*: it has a row, but a descriptor added to the database later
+        than this ligand is blank for it, so only those columns need computing.
+        Both make a ligand unusable, and conflating them sends you off to
+        recompute work you have already done.
+        """
+        rows = self.rows_for(keys)
+        prefix = f"{self.key}::"
+        absent, partial = [], {}
+        blank_columns: dict[str, int] = {}
+        # Counted by row, not by distinct ligand: the same ligand can appear
+        # several times when replicates are kept separately, and the pipeline
+        # will drop each of those rows.
+        unusable_rows = [False] * len(keys)
+        na = rows.isna().to_numpy()
+        cols = [c[len(prefix):] for c in rows.columns]
+        for i, lg in enumerate(keys):
+            if not self.has(lg):
+                if lg not in absent:
+                    absent.append(lg)
+                unusable_rows[i] = True
+                continue
+            gaps = [c for j, c in enumerate(cols) if na[i, j]]
+            if gaps:
+                unusable_rows[i] = True
+                if lg not in partial:
+                    partial[lg] = gaps
+                    for c in gaps:
+                        blank_columns[c] = blank_columns.get(c, 0) + 1
+        return {
+            "absent": absent,
+            "partial": partial,
+            "unusable_rows": unusable_rows,
+            "n_complete": sum(not u for u in unusable_rows),
+            "blank_columns": dict(sorted(blank_columns.items(),
+                                         key=lambda kv: -kv[1])),
+        }
+
+    def rows_for(self, keys: Iterable[str]) -> pd.DataFrame:
+        """Descriptor rows in the given ligand order; missing ligands -> NaN row."""
+        df, cols = self.df, self.descriptor_columns
+        idx = [self._index.get(k, -1) for k in keys]
+        out = pd.DataFrame(np.nan, index=range(len(idx)),
+                           columns=[f"{self.key}::{c}" for c in cols])
+        present = [(i, j) for i, j in enumerate(idx) if j >= 0]
+        if present:
+            src = df.loc[[j for _, j in present], cols].to_numpy(dtype=float)
+            out.iloc[[i for i, _ in present], :] = src
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# registry
+# --------------------------------------------------------------------------- #
+def list_sets() -> list[FeatureSet]:
+    return [FeatureSet(d) for d in sorted(FEATURES_DIR.iterdir())
+            if d.is_dir() and not d.name.startswith(("_", "."))]
+
+
+SAFE_KEY = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def get_set(key: str) -> FeatureSet:
+    # The key arrives from the browser and becomes a path, so it is checked
+    # before it is used: only a plain folder name under data/features/.
+    name = str(key)
+    if not SAFE_KEY.fullmatch(name) or ".." in name or len(name) > 128 or name == ".":
+        raise KeyError(f"Unknown feature database '{name[:60]}'")
+    d = FEATURES_DIR / name
+    if not d.is_dir():
+        raise KeyError(f"Unknown feature database '{name}'")
+    return FeatureSet(d)
+
+
+def catalog() -> list[dict]:
+    return [fs.summary() for fs in list_sets()]
+
+
+# --------------------------------------------------------------------------- #
+# connecting an external store
+# --------------------------------------------------------------------------- #
+def connect(key: str, path: str, note: str = "") -> dict:
+    """Point a database key at a folder elsewhere on this machine.
+
+    Typically a synced group folder. Only the pointer is stored here.
+    """
+    name = str(key).strip()
+    if not SAFE_KEY.fullmatch(name) or ".." in name or len(name) > 128 or name == ".":
+        raise ValueError(f"'{name[:60]}' is not a usable name - letters, digits, "
+                         f"dot, dash and underscore only")
+    target = Path(str(path).strip()).expanduser()
+    if not target.exists():
+        raise ValueError(f"{target} does not exist. If it is in Box, SharePoint or "
+                         f"Drive, make sure the folder is downloaded locally and "
+                         f"paste the path the sync client shows in Finder.")
+    if not target.is_dir():
+        raise ValueError(f"{target} is a file. Point at the folder that holds "
+                         f"metadata.json.")
+
+    d = FEATURES_DIR / name
+    local = (d / "metadata.json").exists() or any(
+        (d / n).exists() for n in DATA_FILENAMES)
+    if local and not (d / "source.json").exists():
+        raise ValueError(
+            f"'{name}' already exists here as a local database. Pick a different "
+            f"name, or move data/features/{name} aside first - otherwise the "
+            f"local copy would be shadowed and easy to forget about.")
+
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "source.json").write_text(json.dumps({
+        "path": str(target), "note": note, "connected_utc": utc_now(),
+    }, indent=2))
+
+    fs = FeatureSet(d)
+    return {"key": name, "path": str(target), "summary": fs.summary()}
+
+
+def disconnect(key: str) -> dict:
+    """Forget an external database. The data itself is untouched."""
+    src = get_set(key).dir / "source.json"
+    existed = src.exists()
+    src.unlink(missing_ok=True)
+    return {"key": key, "removed_pointer": existed}
+
+
+def add_descriptors(key: str, table: pd.DataFrame, note: str = "",
+                    added_by: str = "", source: str = "") -> dict:
+    """Append a batch of descriptor rows to an append-only database."""
+    fs = get_set(key)
+    if fs.layout != "append-only-batches":
+        raise ValueError(
+            f"'{key}' is a single-file database, so rows cannot be appended "
+            f"safely. Convert it first (see data/features/README.md) or edit "
+            f"{fs.data_path.name if fs.data_path else 'the table'} by hand.")
+    report = featurestore.add_batch(fs.root, table, note, added_by, source,
+                                    fs.meta.get("ligand_column"))
+    return {"feature_set": key, **report}
+
+
+# --------------------------------------------------------------------------- #
+# coverage
+# --------------------------------------------------------------------------- #
+def coverage(ligands: list[str], set_keys: list[str]) -> dict:
+    """Which ligands are fully usable in every chosen database.
+
+    "Usable" means every descriptor has a value. A ligand with a row but a
+    blank descriptor is just as unusable as one with no row, and is counted
+    here the same way the pipeline will actually treat it - separately,
+    because the fix is different.
+    """
+    sets = [get_set(k) for k in set_keys]
+    per_set = {}
+    # per row, so this figure always equals the number of rows build_matrix keeps
+    unusable_rows = [False] * len(ligands)
+    for fs in sets:
+        c = fs.coverage_for(ligands)
+        missing = c["absent"] + list(c["partial"])
+        unusable_rows = [a or b for a, b in zip(unusable_rows, c["unusable_rows"])]
+        per_set[fs.key] = {
+            "label": fs.summary()["label"],
+            "layout": fs.layout,
+            "n_covered": c["n_complete"],
+            "n_missing": len(missing),
+            "n_absent": len(c["absent"]),
+            "n_partial": len(c["partial"]),
+            "missing_ligands": missing[:200],
+            "absent_ligands": c["absent"][:200],
+            "partial_ligands": dict(list(c["partial"].items())[:200]),
+            "blank_columns": c["blank_columns"],
+            "n_descriptors": len(fs.descriptor_columns),
+            "fingerprint": fs.fingerprint(),
+        }
+
+    n_bad = sum(unusable_rows)
+    return {
+        "feature_sets": set_keys,
+        "per_set": per_set,
+        "n_ligands": len(ligands),
+        "n_complete": len(ligands) - n_bad,
+        "n_incomplete": n_bad,
+        "incomplete_ligands": sorted({lg for lg, bad in zip(ligands, unusable_rows)
+                                      if bad})[:200],
+        "total_descriptors": sum(v["n_descriptors"] for v in per_set.values()),
+        "can_proceed_with_all": n_bad == 0,
+    }
+
+
+def build_matrix(ligands: list[str], set_keys: list[str],
+                 drop_incomplete: bool = True) -> tuple[pd.DataFrame, dict]:
+    """Assemble the descriptor matrix. Columns are prefixed '<set>::<descriptor>'.
+
+    Returns (matrix indexed 0..n-1, record) where record carries the exact
+    database fingerprints used and which ligands were dropped.
+    """
+    if not set_keys:
+        raise ValueError("Choose at least one descriptor database before running.")
+    if not ligands:
+        raise ValueError("No ligands to look up.")
+    sets = [get_set(k) for k in set_keys]
+    blocks = [fs.rows_for(ligands) for fs in sets]
+    X = pd.concat(blocks, axis=1)
+    X.insert(0, "ligand_smiles", ligands)
+
+    incomplete = X.drop(columns=["ligand_smiles"]).isna().any(axis=1)
+    record = {
+        "feature_sets": [fs.fingerprint() for fs in sets],
+        "descriptor_groups": {f"{fs.key}::{g}": [f"{fs.key}::{c}" for c in cols]
+                              for fs in sets for g, cols in fs.groups().items()},
+        "n_ligands_in": len(ligands),
+        "n_incomplete": int(incomplete.sum()),
+        "dropped_ligands": X.loc[incomplete, "ligand_smiles"].tolist() if drop_incomplete else [],
+        "drop_incomplete": drop_incomplete,
+        "built_utc": utc_now(),
+    }
+    if drop_incomplete and incomplete.any():
+        # keep the positional index: callers align their own table by X.index,
+        # which stays correct even when the same ligand appears in several rows
+        X = X[~incomplete]
+    record["kept_rows"] = X.index.tolist()
+    record["n_ligands_out"] = int(len(X))
+    record["descriptor_columns"] = [c for c in X.columns if c != "ligand_smiles"]
+    record["matrix_hash"] = content_hash({
+        "cols": record["descriptor_columns"],
+        "ligands": X["ligand_smiles"].tolist(),
+        "sets": record["feature_sets"],
+    })
+    return X, record
+
+
+def virtual_space(set_keys: list[str], exclude: list[str] | None = None) -> dict:
+    """Ligands that have complete descriptors but are not in the user's data.
+
+    This is the candidate pool for virtual screening.
+    """
+    sets = [get_set(k) for k in set_keys]
+    if not sets:
+        return {"n_candidates": 0, "candidates": []}
+    pool = set(sets[0].df["_key"])
+    for fs in sets[1:]:
+        pool &= set(fs.df["_key"])
+    pool -= set(exclude or [])
+    cands = sorted(pool)
+    return {"feature_sets": set_keys, "n_candidates": len(cands),
+            "candidates": cands, "preview": cands[:50]}
+
+
+# --------------------------------------------------------------------------- #
+# requesting new calculations
+# --------------------------------------------------------------------------- #
+def request_calculation(ligands: list[str], set_key: str, requested_by: str = "",
+                        note: str = "", columns: list[str] | None = None) -> dict:
+    """Write a portable job specification for ligands that lack descriptors.
+
+    Nothing is submitted anywhere: this file is the hand-off. It restates the
+    exact protocol from the database's own metadata so a new calculation is
+    guaranteed comparable with the existing rows.
+    """
+    fs = get_set(set_key)
+    req_id = new_id("calc")
+    spec = {
+        "request_id": req_id,
+        "created_utc": utc_now(),
+        "requested_by": requested_by,
+        "note": note,
+        "target_feature_set": set_key,
+        "target_fingerprint": fs.fingerprint(),
+        "protocol_to_reproduce": fs.meta.get("computation", {}),
+        "expected_descriptors": columns or fs.descriptor_columns,
+        "only_these_columns_are_missing": bool(columns),
+        "n_ligands": len(ligands),
+        "ligands": ligands,
+        "how_to_fulfil": [
+            "Run the protocol above for each SMILES in this file"
+            + (f", computing only: {', '.join(columns)}." if columns
+               else ", computing every descriptor listed above."),
+        ] + ([
+            f"Add the results as a new batch: "
+            f"python descriptors.py add {set_key} results.csv "
+            f"--note \"{req_id}\". Nothing already in the store is rewritten.",
+        ] if fs.layout == "append-only-batches" else [
+            f"Append one row per ligand to "
+            f"{fs.data_path.name if fs.data_path else 'descriptors.csv'}, "
+            f"keeping the same column names.",
+            "Bump 'version' in metadata.json and add a line to provenance.notes "
+            "describing this batch, so older models stay traceable to the old "
+            "version. (An append-only store does this for you - see "
+            "data/features/README.md.)",
+        ]),
+        "status": "pending",
+    }
+    path = REQUESTS_DIR / f"{req_id}.json"
+    path.write_text(json.dumps(to_jsonable(spec), indent=2))
+    return {"request_id": req_id, "path": str(path), "n_ligands": len(ligands)}
+
+
+def list_requests() -> list[dict]:
+    out = []
+    for p in sorted(REQUESTS_DIR.glob("calc-*.json"), reverse=True):
+        try:
+            d = json.loads(p.read_text())
+            out.append({k: d.get(k) for k in
+                        ("request_id", "created_utc", "target_feature_set",
+                         "n_ligands", "status", "note")} | {"path": str(p)})
+        except Exception:
+            continue
+    return out

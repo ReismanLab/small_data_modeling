@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ligand correlation workbench</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+<div id="root"><p class="boot">Loading the interface&hellip;</p></div>
+<script>
+// If a script fails to load or throws, say so on the page instead of leaving
+// the reader looking at "Loading the interface" forever.
+(function () {
+  function show(what) {
+    var root = document.getElementById("root");
+    if (!root || root.dataset.started === "1") return;
+    root.innerHTML = '<div style="padding:32px;font:15px system-ui;max-width:640px">'
+      + '<h2 style="margin:0 0 10px">The interface could not start</h2>'
+      + '<p style="color:#61708a">' + what + '</p>'
+      + '<p style="color:#61708a">If React or Babel could not be fetched, this page '
+      + 'needs internet access on first load. Everything else runs locally.</p></div>';
+  }
+  window.addEventListener("error", function (e) {
+    show((e.message || "A script failed to load.")
+      + (e.filename ? " (" + e.filename + ")" : ""));
+  }, true);
+  window.addEventListener("load", function () {
+    setTimeout(function () {
+      var root = document.getElementById("root");
+      // Only complain while the original placeholder is still the only thing on
+      // the page: if anything has rendered, the app started and this is not our
+      // business.
+      var stalled = root && root.querySelector("p.boot") && root.dataset.started !== "1";
+      if (!window.React || !window.ReactDOM) show("React did not load.");
+      else if (!window.Babel) show("Babel did not load, so app.jsx was never compiled.");
+      else if (stalled) show("app.jsx was fetched but never ran. If your browser "
+        + "blocks inline evaluation, babel-standalone cannot compile it.");
+    }, 3000);
+  });
+})();
+</script>
+<script type="text/babel" src="/static/app.jsx"></script>
+</body>
+</html>

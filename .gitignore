@@ -1,0 +1,25 @@
+# generated at run time
+.venv/
+__pycache__/
+*.pyc
+data/sessions/
+data/runs/
+data/cache/
+data/saved_models/
+data/calculation_requests/
+data/demo/
+data/features/*_demo/
+
+# keep the folder structure and the contract
+!data/features/README.md
+
+# ROBERT working output
+ROBERT/
+*_CURATE*.csv
+robert_train.csv
+robert_test.csv
+robert_stdout.txt
+
+# the SI PDF and any published data dropped in for validation
+*.pdf
+*_si_*.pdf

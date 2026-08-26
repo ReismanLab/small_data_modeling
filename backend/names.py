@@ -1,0 +1,204 @@
+"""Descriptor names: safe on the wire, interpretable on the screen.
+
+BUNNY's column names carry real information but also commas, parentheses and
+non-ASCII characters:
+
+    %Vbur_Ni_octant_–,+,–_min
+    Sterimol_B5_N2_Ni(Å)_morfeus_min
+    SASA_surface_area(Å²)_max
+
+A comma inside a CSV header is an invitation to silent corruption, and every
+tool in the chain normalises names slightly differently. So names are sanitised
+once, reversibly, at the point the descriptor matrix is built, and restored for
+anything a person reads.
+
+Sanitised rather than replaced by opaque identifiers, because ROBERT's PDF
+report is one of the deliverables and `d0042` would make it useless.
+
+The same naming regularity gives the swap groups for free. Four axes vary
+independently:
+
+    condensation   min | max | Boltz | low_E     how the conformer ensemble was summarised
+    site           N1 | N2 | C1 | C2 | Ni        which atom or bond
+    radius         2.0 … 5.0 Å                   sphere size for buried volume
+    complex        NiH2 | NiF2 | free ligand     which model complex (from the set prefix)
+
+Two descriptors are siblings along an axis when they agree on everything else.
+A descriptor therefore belongs to several groups at once, and the refinement
+step should consider the union - which is what `swap_groups` returns.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# Character substitutions, applied longest-first. Chosen to stay readable.
+SUBSTITUTIONS = [
+    ("Å", "A"), ("²", "2"), ("³", "3"), ("°", "deg"),
+    ("μ", "mu"), ("η", "eta"), ("ω", "omega"), ("Δ", "D"), ("‡", "x"),
+    ("–", "-"), ("—", "-"), ("−", "-"),          # en, em, minus
+    ("%", "pc"), ("+", "p"), ("*", "star"),
+    ("(", "_"), (")", "_"), ("[", "_"), ("]", "_"), ("{", "_"), ("}", "_"),
+    (",", "_"), (";", "_"), (":", "_"), ("/", "_"), ("\\", "_"),
+    ("'", ""), ('"', ""), ("`", ""), ("#", "n"), ("&", "and"),
+    (" ", "_"), ("\t", "_"), ("\n", "_"),
+]
+
+CONDENSATIONS = ("Boltz", "low_E", "LEC", "min", "max")
+SITES = ("N1", "N2", "C1", "C2", "Ni")
+RADIUS_RE = re.compile(r"(?<![0-9])([0-9]\.[05])(?:A|Å)?(?![0-9])")
+
+
+def sanitise_one(name: str) -> str:
+    """One name, ASCII-safe. Not guaranteed unique - use `NameMap` for that."""
+    out = str(name).strip()
+    for src, dst in SUBSTITUTIONS:
+        out = out.replace(src, dst)
+    out = re.sub(r"[^A-Za-z0-9_.\-]", "_", out)
+    out = re.sub(r"_+", "_", out).strip("_")
+    if not out:
+        out = "descriptor"
+    if out[0].isdigit():
+        out = "d_" + out
+    return out
+
+
+@dataclass
+class NameMap:
+    """Bidirectional, collision-free mapping between real and safe names."""
+
+    to_safe: dict[str, str]
+    to_original: dict[str, str]
+    collisions: list[dict]
+
+    @classmethod
+    def build(cls, names: list[str]) -> "NameMap":
+        to_safe: dict[str, str] = {}
+        to_original: dict[str, str] = {}
+        collisions: list[dict] = []
+        for name in names:
+            base = sanitise_one(name)
+            safe, n = base, 2
+            while safe in to_original and to_original[safe] != name:
+                # Two different real names collapsed to one safe name. Keep both
+                # distinguishable and say so, rather than silently merging.
+                safe = f"{base}__{n}"
+                n += 1
+            if safe != base:
+                collisions.append({"original": name, "would_be": base,
+                                   "used": safe})
+            to_safe[name] = safe
+            to_original[safe] = name
+        return cls(to_safe, to_original, collisions)
+
+    def safe(self, name: str) -> str:
+        return self.to_safe.get(name, sanitise_one(name))
+
+    def original(self, safe: str) -> str:
+        return self.to_original.get(safe, safe)
+
+    def restore(self, names) -> list[str]:
+        return [self.original(n) for n in names]
+
+    def dict(self) -> dict:
+        return {"n_names": len(self.to_safe),
+                "n_changed": sum(1 for k, v in self.to_safe.items() if k != v),
+                "collisions": self.collisions,
+                "map": self.to_safe}
+
+
+# --------------------------------------------------------------------------- #
+# axes
+# --------------------------------------------------------------------------- #
+def _strip_set_prefix(name: str) -> tuple[str | None, str]:
+    """'NiH2::%Vbur_Ni_3.5Å_min' -> ('NiH2', '%Vbur_Ni_3.5Å_min')."""
+    if "::" in name:
+        head, tail = name.split("::", 1)
+        return head, tail
+    return None, name
+
+
+def axes(name: str) -> dict:
+    """Decompose one descriptor name into its axis values plus a stem.
+
+    The stem is what remains once the varying tokens are removed; two
+    descriptors are siblings along an axis when their stems match.
+    """
+    complex_name, rest = _strip_set_prefix(name)
+    stem = rest
+
+    condensation = None
+    for token in CONDENSATIONS:                     # longest-first ordering
+        if stem.endswith("_" + token):
+            condensation = token
+            stem = stem[: -(len(token) + 1)]
+            break
+
+    radius = None
+    m = RADIUS_RE.search(stem)
+    if m:
+        radius = m.group(1)
+        stem = (stem[: m.start()] + "<r>" + stem[m.end():])
+
+    site = None
+    for token in SITES:
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", stem):
+            site = token
+            stem = re.sub(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+                          "<site>", stem, count=1)
+            break
+
+    stem = re.sub(r"_+", "_", stem).strip("_")
+    return {"name": name, "complex": complex_name, "condensation": condensation,
+            "radius": radius, "site": site, "stem": stem}
+
+
+AXIS_NAMES = ("condensation", "radius", "site", "complex")
+
+
+def swap_groups(names: list[str], axes_used=AXIS_NAMES) -> dict[str, list[str]]:
+    """descriptor -> every sibling along any axis, deduplicated.
+
+    Groups overlap by design: `%Vbur_Ni_3.5Å_min` is a sibling of the other
+    condensations, of the other radii, of the other sites, and of the same
+    quantity on another model complex. The refinement step gets the union.
+    """
+    parsed = {n: axes(n) for n in names}
+    buckets: dict[tuple, list[str]] = {}
+    for axis in axes_used:
+        for n, a in parsed.items():
+            if a.get(axis) is None:
+                continue
+            key = (axis,) + tuple(a[k] for k in AXIS_NAMES if k != axis) + (a["stem"],)
+            buckets.setdefault(key, []).append(n)
+
+    out: dict[str, set[str]] = {n: set() for n in names}
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        for m in members:
+            out[m].update(x for x in members if x != m)
+    return {n: sorted(v) for n, v in out.items() if v}
+
+
+def describe_groups(names: list[str]) -> dict:
+    """Human-readable summary of the axis structure, for the interface."""
+    parsed = [axes(n) for n in names]
+    counts = {}
+    for axis in AXIS_NAMES:
+        vals: dict[str, int] = {}
+        for a in parsed:
+            if a.get(axis) is not None:
+                vals[str(a[axis])] = vals.get(str(a[axis]), 0) + 1
+        counts[axis] = dict(sorted(vals.items(), key=lambda kv: -kv[1]))
+    groups = swap_groups(names)
+    sizes = [len(v) for v in groups.values()]
+    return {
+        "n_descriptors": len(names),
+        "axis_values": counts,
+        "n_with_siblings": len(groups),
+        "median_siblings": sorted(sizes)[len(sizes) // 2] if sizes else 0,
+        "max_siblings": max(sizes) if sizes else 0,
+        "n_unparsed": sum(1 for a in parsed
+                          if all(a.get(k) is None for k in AXIS_NAMES)),
+    }
