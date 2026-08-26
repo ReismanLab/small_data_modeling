@@ -26,7 +26,16 @@ def _cv() -> str:
 
 
 def cache_key(step: str, params: dict, inputs: dict) -> str:
-    return content_hash({"step": step, "code": _cv(), "params": params, "inputs": inputs})
+    """Content address for one step.
+
+    The chemistry toolkit version is part of the key, not just the code
+    version: ligand identity comes from RDKit canonical SMILES, so an RDKit
+    upgrade can change which descriptor row a ligand resolves to without any
+    source file changing. Without this, a stale cache would survive that.
+    """
+    from . import chem
+    return content_hash({"step": step, "code": _cv(), "chem": chem.fingerprint(),
+                         "params": params, "inputs": inputs})
 
 
 def _entry(key: str) -> Path:

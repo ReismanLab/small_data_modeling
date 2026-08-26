@@ -428,6 +428,7 @@ def coverage(ligands: list[str], set_keys: list[str]) -> dict:
     here the same way the pipeline will actually treat it - separately,
     because the fix is different.
     """
+    chem.require_matching("A coverage report")
     sets = [get_set(k) for k in set_keys]
     per_set = {}
     # per row, so this figure always equals the number of rows build_matrix keeps
@@ -476,6 +477,9 @@ def build_matrix(ligands: list[str], set_keys: list[str],
         raise ValueError("Choose at least one descriptor database before running.")
     if not ligands:
         raise ValueError("No ligands to look up.")
+    # Descriptor lookup is pure identity matching, so it must not proceed on
+    # text comparison: a mismatch would show up as a missing ligand.
+    chem.require_matching("Building a descriptor matrix")
     sets = [get_set(k) for k in set_keys]
     blocks = [fs.rows_for(ligands) for fs in sets]
     X = pd.concat(blocks, axis=1)

@@ -156,9 +156,14 @@ def validate(df: pd.DataFrame, mapping: dict) -> tuple[list[Issue], dict]:
 
     if not chem.rdkit_available():
         issues.append(Issue(
-            "RDKIT_MISSING", "warning",
-            "RDKit is not installed, so SMILES are matched as raw text.",
-            "Install RDKit (pip install rdkit) for canonical structure matching."))
+            "RDKIT_MISSING", "error",
+            "RDKit is not installed, so ligands cannot be identified. Every "
+            "ligand is keyed on its canonical SMILES, and without RDKit two "
+            "spellings of the same molecule — 'c1ccncc1' and 'C1=CC=CN=C1' — "
+            "do not match. Descriptor lookup would report ligands as absent "
+            "from the library when they are present.",
+            "Install it: pip install rdkit. Descriptor lookup and coverage "
+            "refuse to run until you do."))
 
     # -- ligand column ------------------------------------------------------ #
     if not lig:

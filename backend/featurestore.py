@@ -182,11 +182,19 @@ def load(root: Path, ligand_column: str | None = None,
     if problems:
         raise FileNotFoundError("; ".join(problems))
 
+    chem.require_matching("Reading a descriptor store")
+
     # The cache key includes each file's size and modification time, so a batch
     # edited in place misses the cache and gets caught by the hash check below
-    # rather than being served from a stale copy.
+    # rather than being served from a stale copy. It also includes the RDKit
+    # version, because the materialised table holds canonicalised `_key` values
+    # and RDKit's canonical output has changed between releases — a cached key
+    # built under one version could silently stop matching queries canonicalised
+    # under another.
     vh = version_hash(index)
-    cached = MATERIALISED / f"{root.name}-{vh}-{_disk_signature(root, index)}{batch_suffix()}"
+    rd = content_hash(chem.fingerprint())[:8]
+    cached = (MATERIALISED /
+              f"{root.name}-{vh}-{_disk_signature(root, index)}-rd{rd}{batch_suffix()}")
     if use_cache and cached.exists():
         try:
             return _read_table(cached)

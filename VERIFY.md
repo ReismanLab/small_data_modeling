@@ -166,3 +166,35 @@ Being specific rather than modest:
 - **`thermo.parse_ee`** accepts a comma decimal separator, which means `1,5`
   becomes `1.5` rather than being rejected. Deliberate, but if your data ever
   contains thousands separators it will silently mangle them.
+
+## 7. Ligand identity — the single point of failure
+
+Every ligand is keyed on its RDKit canonical SMILES. Descriptor lookup,
+coverage, replicate grouping, split grouping and enantiomer detection all depend
+on that one key, so it is worth attacking directly:
+
+```python
+from backend import chem
+chem.canonical_smiles("c1ccncc1") == chem.canonical_smiles("C1=CC=CN=C1")   # same pyridine
+chem.canonical_smiles("C[C@H](N)C(=O)O") != chem.canonical_smiles("C[C@@H](N)C(=O)O")  # stereo kept
+chem.fingerprint()          # which RDKit produced the keys
+```
+
+Take a dozen ligands from your screening set, write each one two different ways
+by hand, and confirm the keys agree. Then check the reverse: a pair you know to
+be different must not collide.
+
+**What canonicalisation does not unify:** tautomers, protonation state, and
+salts. A ligand recorded as its hydrochloride will not match the free base in
+BUNNY, and coverage will simply call it absent. `chem.fragment_report(smiles)`
+finds those, and `chem.largest_fragment` strips counterions — deliberately not
+automatic, since removing a fragment changes what the row means.
+
+Mutations for §2's table:
+
+| Change | File | Test that must fail |
+|---|---|---|
+| in `canonical_smiles`, `return s` instead of the RDKit round trip | `chem.py` | `test_no_silent_text_matching` |
+| in `canonical_smiles`, add `isomericSmiles=False` to `MolToSmiles` | `chem.py` | `test_canonicalisation_keeps_stereochemistry` |
+| delete the `require_matching` call in `build_matrix` | `features.py` | `test_identity_critical_paths_refuse_without_rdkit` |
+| drop `chem.fingerprint()` from `cache_key` | `cache.py` | `test_cache_key_tracks_the_rdkit_version` |

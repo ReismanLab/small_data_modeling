@@ -359,6 +359,100 @@ def test_handoff_writes_sanitised_csvs(tmp_path=None):
     assert "--auto_fill" in argv and "False" in argv
     assert "--csv_test" in argv
 
+# --------------------------------------------------------------------------- #
+# ligand identity — the key everything else depends on
+# --------------------------------------------------------------------------- #
+def test_no_silent_text_matching():
+    """The bug: without RDKit, canonical_smiles used to return the raw string,
+    so 'c1ccncc1' and 'C1=CC=CN=C1' would not match and the failure looked like
+    a missing ligand rather than a broken tool."""
+    import os
+    from backend import chem
+    was = os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+    chem.canonical_smiles.cache_clear()
+    try:
+        if chem.rdkit_available():
+            # the real check: two spellings of pyridine must agree
+            a = chem.canonical_smiles("c1ccncc1")
+            b = chem.canonical_smiles("C1=CC=CN=C1")
+            assert a is not None and a == b, (a, b)
+            assert not chem.is_degraded_key(a)
+        else:
+            assert chem.canonical_smiles("c1ccncc1") is None, \
+                "must return None rather than the raw string"
+    finally:
+        if was is not None:
+            os.environ[chem.TEXT_MATCHING_ENV] = was
+        chem.canonical_smiles.cache_clear()
+
+
+def test_canonicalisation_keeps_stereochemistry():
+    """Enantiomer detection depends on (R,R) and (S,S) staying distinct."""
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    a = chem.canonical_smiles("C[C@H](N)C(=O)O")
+    b = chem.canonical_smiles("C[C@@H](N)C(=O)O")
+    assert a and b and a != b
+
+
+def test_identity_critical_paths_refuse_without_rdkit():
+    import os
+    from backend import chem, features
+    if chem.rdkit_available():
+        return
+    was = os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+    try:
+        for fn in (lambda: features.build_matrix(["CCP"], ["bunny_nih2"], True),
+                   lambda: features.coverage(["CCP"], ["bunny_nih2"])):
+            try:
+                fn()
+            except RuntimeError as exc:
+                assert "RDKit" in str(exc)
+            else:
+                raise AssertionError("identity matching must refuse")
+    finally:
+        if was is not None:
+            os.environ[chem.TEXT_MATCHING_ENV] = was
+
+
+def test_degraded_keys_are_visibly_tagged():
+    import os
+    from backend import chem
+    if chem.rdkit_available():
+        return
+    os.environ[chem.TEXT_MATCHING_ENV] = "1"
+    chem.canonical_smiles.cache_clear()
+    try:
+        key = chem.canonical_smiles("c1ccncc1")
+        assert key == "text:c1ccncc1" and chem.is_degraded_key(key)
+    finally:
+        os.environ.pop(chem.TEXT_MATCHING_ENV, None)
+        chem.canonical_smiles.cache_clear()
+
+
+def test_cache_key_tracks_the_rdkit_version():
+    """A cached descriptor matrix holds canonicalised keys, so an RDKit upgrade
+    must invalidate it — RDKit's canonical output has changed between releases."""
+    from backend import cache
+    import backend.chem as chem_mod
+    before = cache.cache_key("step", {"a": 1}, {"b": 2})
+    real = chem_mod.RDKIT_VERSION
+    chem_mod.RDKIT_VERSION = "2099.03.1"
+    try:
+        after = cache.cache_key("step", {"a": 1}, {"b": 2})
+    finally:
+        chem_mod.RDKIT_VERSION = real
+    assert before != after
+
+
+def test_salts_are_diagnosed_not_silently_missed():
+    """A ligand recorded as its hydrochloride will not match the free base."""
+    from backend import chem
+    r = chem.fragment_report(["CCP.Cl", "c1ccncc1", "CC(=O)[O-].[Na+]"])
+    assert r["n_multi_fragment"] == 2
+    assert "counterion" in r["advice"]
+
 
 # --------------------------------------------------------------------------- #
 def main() -> int:
