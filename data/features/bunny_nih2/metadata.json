@@ -1,0 +1,117 @@
+{
+  "name": "bunny_nih2",
+  "label": "BUNNY — [L·Ni(H)2] square planar complex",
+  "version": "1.0-zenodo-19224101",
+  "description": "Descriptors of the N,N-bidentate ligand bound in a square planar [LNi(H)2] complex. This is the catalytically relevant geometry of the three BUNNY sets, and gave the best models for Case Study I (aryl iodide couplings): MAE 0.10 kcal/mol on the test set, against 0.19 for NiF2 and 0.17 for the free ligand (SI §6.1.4).",
+  "ligand_column": "ligand_smiles",
+
+  "computation": {
+    "method": "DFT",
+    "level_of_theory": "opt+freq B3LYP-D3(BJ)/LANL2TZ(Ni),6-31G(d)(other atoms); single points M06-D3/def2-TZVP",
+    "software": "Gaussian 16 rev C.01; NBO 7.0; MORFEUS; MacroModel (OPLS4); RDKit; Open Babel; Schrödinger Python API",
+    "geometry": "Square planar [LNi(H)2], optimised with an ultrafine integration grid and an effective core potential on Ni. Frequencies computed. Ligands or conformers whose calculations did not terminate normally after three attempts were removed from the library.",
+    "conformer_protocol": "Initial ligand geometry from SMILES via RDKit and Open Babel. Constrained as a four-coordinate [LCu(F)2] complex (copper chosen for force-field compatibility, not chemistry) with Ni–N and Ni–X bonds frozen; MacroModel/OPLS4 conformer search, gas phase, 5 kcal/mol window. Ensembles of 20 or fewer conformers were carried forward whole; larger ones were reduced by the Kelley-penalty method to a representative subset. The retained conformers were then rebuilt as square planar Ni complexes without altering the bidentate ligand geometry.",
+    "solvation": "none (gas phase throughout)",
+    "descriptor_engine": "MORFEUS (steric and geometric), NBO 7.0 (natural population analysis), Gaussian GIAO (NMR shielding), Gaussian population analysis (Hirshfeld, CM5)",
+    "benchmarking": "The optimisation level of theory was selected by comparing DFT Ni–N bond lengths and bite angles against Cambridge Structural Database crystal structures across eight functionals; B3LYP with LANL2TZ(Ni)/6-31G(d) gave the lowest average percent error. The single-point level of theory was not benchmarked (SI §4.2).",
+    "input_files": "See the Zenodo record; sample log files are in github.com/SigmanGroup/BNNY/property_collection"
+  },
+
+  "provenance": {
+    "computed_by": "Schleinitz, J.; Gutiérrez-Valencia, N. E.; Williams, W.; Wild, T. H.; Mantin, D.; Sigman, M. S.; Doyle, A. G.; Reisman, S. E.",
+    "computed_on": "2026-03-25 (Zenodo publication date; calculations predate it)",
+    "hpc": "not stated in the SI",
+    "source": "https://doi.org/10.5281/zenodo.19224101 (CC-BY-4.0), file Descriptor_libraries_BUNNY.zip, md5 0221413ab009b8dfd0c4949dab60f1a1",
+    "notes": "Ligands with conformers excluded because of failed calculations are listed in the documentation accompanying the Zenodo deposit. Descriptor values here are read, not recomputed, by this pipeline."
+  },
+
+  "donor_atom_convention": {
+    "why_it_matters": "For an unsymmetrical ligand, 'the charge on N1' means nothing until N1 is defined. Without a fixed convention the same column holds different quantities in different rows, and no downstream check can see it.",
+    "general_rule": "N1 and N2 are assigned by buried-volume hemispheres computed with Ni at the centre of a 5 Å sphere, where the northeast+northwest and southeast+southwest quadrants are summed to give hemispheres. N2 is oriented to the northern hemisphere and is the more sterically bulky position. If the two hemispheres are equivalent, the initial (random) assignment is kept. C1 is the carbon bonded to N1 and C2 the carbon bonded to N2; both are reassigned as needed to stay bonded to the correct nitrogen.",
+    "pyox_exception": "For pyridine-oxazoline ligands the steric assignment is inappropriate, because the two nitrogens differ substantially in electronics rather than sterics. There, N1 is the aromatic nitrogen and N2 the aliphatic nitrogen.",
+    "reference": "BUNNY SI §4.3.1, Figure S27"
+  },
+
+  "property_collection_scope": {
+    "atoms": "Descriptors are collected on the central chelate ring bound to Ni — the substructure common to every ligand class — specifically the five highlighted atoms of SI Figure S27.",
+    "chelate_ring_size": "BiOx, BiIm, bpy, PyOx and phenanthroline form a five-membered ring on binding; Box and others form a six-membered ring. The set of five atoms differs accordingly.",
+    "buried_volume_note": "Percent buried volume is calculated with the hydride ligands excluded, so it describes the ligand's own occupancy of the sphere."
+  },
+
+  "conformer_condensations": {
+    "Boltz": "Boltzmann-weighted average over the conformer ensemble at 298.15 K, using relative free energies corrected with the gas-phase single-point electronic energy. An estimate rather than exact where the ensemble was truncated.",
+    "max": "highest value across the ensemble",
+    "min": "lowest value across the ensemble",
+    "low_E": "value for the lowest-energy conformer (abbreviated LEC in SI Table S39)",
+    "note": "Every descriptor exists in all four condensations, so each appears four times in the table. This is the first of the four naming axes that backend/names.py uses to build swap groups."
+  },
+
+  "descriptor_groups": {
+    "_matching": "These are the property families of SI Tables S35–S38, listed by property stem rather than by exact column name. Exact column names carry site, radius and condensation suffixes and are reconciled against the delivered file on first load; unmatched names are reported, not silently dropped. The axis-based swap groups (condensation, radius, site, complex) are derived automatically from the real column names by backend/names.py.",
+    "electronic": [
+      "NBO_charge", "NMR_shift", "NMR_shift_anisotropic",
+      "Hirsh_charge", "Hirsh_CM5_charge", "Hirsh_atom_dipole"
+    ],
+    "geometric": [
+      "bond_distance", "bite_angle", "dihedral_angle"
+    ],
+    "steric": [
+      "SASA_surface_area", "SASA_sphericity", "%Vbur",
+      "Sterimol_L", "Sterimol_B1", "Sterimol_B5",
+      "Buried_Sterimol_L", "Buried_Sterimol_B1", "Buried_Sterimol_B5",
+      "%Vbur_octant", "%Vbur_quadrant"
+    ],
+    "global": [
+      "HOMO", "LUMO", "mu", "eta", "omega",
+      "polarizability_isotropic", "polarizability_anisotropic", "dipole"
+    ]
+  },
+
+  "units": {
+    "bite_angle": "degrees",
+    "dihedral_angle": "degrees",
+    "bond_distance": "angstrom",
+    "%Vbur": "percent",
+    "SASA_surface_area": "angstrom^2",
+    "Sterimol_L": "angstrom",
+    "Sterimol_B1": "angstrom",
+    "Sterimol_B5": "angstrom",
+    "HOMO": "eV or hartree — confirm against the delivered file",
+    "LUMO": "eV or hartree — confirm against the delivered file",
+    "dipole": "debye",
+    "NBO_charge": "e",
+    "NMR_shift": "ppm (shielding, not shift relative to a reference)",
+    "polarizability_isotropic": "atomic units"
+  },
+
+  "descriptor_sites": {
+    "atoms": ["N1", "N2", "C1", "C2", "Ni"],
+    "bonds": ["N1-C1", "N1-Ni", "N2-Ni", "N2-C2"],
+    "buried_volume_radii_angstrom": [2.0, 2.5, 3.0, 3.5, 4.0],
+    "buried_sterimol_radius_angstrom": 5.0
+  },
+
+  "ligand_classes": {
+    "note": "The experimental screening set of 31 ligands (SI §5). Used for the leave-one-class-out split in backend/splits.py.",
+    "bipyridine": "L1–L5",
+    "phenanthroline": "L6–L8",
+    "bioxazoline": "L9–L15",
+    "biimidazole": "L16–L17",
+    "pyridine-oxazoline / pyridine-imidazole": "L18–L23",
+    "bisoxazoline": "L24–L31",
+    "si_wording_caveat": "SI §5 names both L9–L15 and L24–L31 'bioxazoline'. From the chelate-ring discussion in §4.3.1 the second group is almost certainly bisoxazoline (Box, six-membered chelate) as against bioxazoline (BiOx, five-membered). Confirm before relying on the class labels."
+  },
+
+  "verify_against_data": [
+    "Which condensations are actually present. SI §4.3.3 says 'properties have only been collected for the two Ni-ligand complexes', implying all four condensations exist here — but §6.1.4 also reports free-ligand models, so the free-ligand set must have something. Check what each file really contains.",
+    "Reconcile descriptor_groups stems against the real column names, and report any column that matches no family.",
+    "Confirm the units of HOMO, LUMO, mu, eta and omega (eV or hartree).",
+    "Confirm the ligand class labels, in particular the bioxazoline / bisoxazoline wording above.",
+    "Check that %Vbur_octant and %Vbur_quadrant column names survive sanitisation — they contain commas and en-dashes, e.g. '%Vbur_Ni_octant_–,+,–_min'.",
+    "Count ligands and confirm the 31-ligand screening set is a subset."
+  ],
+
+  "citation": "Gutiérrez-Valencia, N. E.; Schleinitz, J.; Wild, T. H.; et al. BUNNY: An N,N-Bidentate Nitrogen Ligand Descriptor Library. ACS Catal. 2026. https://doi.org/10.1021/acscatal.6c02585 — dataset: https://doi.org/10.5281/zenodo.19224101 (CC-BY-4.0)",
+
+  "exclude_columns": []
+}

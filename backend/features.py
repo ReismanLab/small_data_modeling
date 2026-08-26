@@ -198,6 +198,10 @@ class FeatureSet:
         out: dict[str, list[str]] = {}
         listed: set[str] = set()
         for gname, members in (self.meta.get("descriptor_groups") or {}).items():
+            # Keys beginning with _ are documentation, not groups, and a string
+            # would otherwise be iterated character by character.
+            if gname.startswith("_") or not isinstance(members, (list, tuple)):
+                continue
             present = [m for m in members if m in cols]
             if present:
                 out[gname] = present
