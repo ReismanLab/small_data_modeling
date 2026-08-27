@@ -162,9 +162,26 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
         ax.scatter(p["train"]["y"], p["train"]["cv"], s=30, alpha=0.85,
                    label=f"cross-validated (R2 {m.get('cv_r2')})", color="#4a6fa5")
         if p.get("test"):
+            # Q2_ext, referenced to the TRAINING mean, is the statistic the model
+            # card and the pass/fail verdict use (validity.py). The plot used to
+            # show test["r2"] instead - referenced to the test set's own mean -
+            # so the same hold-out appeared with two different R2 values in two
+            # places. They diverge whenever the test mean differs from the
+            # training mean, which on a grouped split of 20-ish ligands is
+            # always, and only Q2_ext goes properly negative.
+            t = m.get("test") or {}
+            q2 = t.get("q2_external")
+            shown = q2 if q2 is not None else t.get("r2")
             ax.scatter(p["test"]["y"], p["test"]["predicted"], s=48, marker="^",
-                       label=f"hold-out (R2 {(m.get('test') or {}).get('r2')})",
+                       label=(f"hold-out (Q2ext {shown})" if q2 is not None
+                              else f"hold-out (R2 {shown})"),
                        color="#c0392b")
+            if q2 is not None and t.get("r2") is not None and \
+                    abs(q2 - t["r2"]) > 0.005:
+                # Both are legitimate; showing only one invites the question of
+                # why the numbers moved, so name the other rather than hide it.
+                ax.plot([], [], " ",
+                        label=f"  (vs test-mean R2 {t['r2']})")
         lo = min(min(p["train"]["y"]), min(p["train"]["cv"]))
         hi = max(max(p["train"]["y"]), max(p["train"]["cv"]))
         ax.plot([lo, hi], [lo, hi], "k--", lw=0.8)

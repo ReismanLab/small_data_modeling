@@ -160,7 +160,53 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         "table_hash": frame_hash(sub), "matrix_hash": frame_hash(Xd),
     })
 
+    # Refuse an unusable split before any model is fitted. `make_split` would
+    # catch it too, but only after the descriptor matrix and the first workflow's
+    # preprocessing had been built, so the failure arrived late and looked like a
+    # crash rather than a setting that needs filling in.
+    for wf in spec["workflows"]:
+        if wf["split"] != "leave_group_out":
+            continue
+        col = (wf.get("split_params") or {}).get("group_column") or ""
+        if col and col in sub.columns:
+            n_groups = sub[col].astype(str).nunique()
+            if n_groups < 2:
+                raise ValueError(
+                    f"Leave-one-group-out needs at least two groups, but "
+                    f"'{col}' has the same value in every row. Choose a different "
+                    f"column on the Workflows step.")
+            continue
+        usable = [c for c in sub.columns
+                  if c not in ("ligand_smiles", "ligand_input", "source_row",
+                               "n_replicates", outcome)
+                  and not pd.api.types.is_float_dtype(sub[c])
+                  and 2 <= sub[c].astype(str).nunique() < len(sub)]
+        raise ValueError(
+            (f"Leave-one-group-out needs a column to group by, and "
+             f"{'none was chosen' if not col else f'this table has no column {col!r}'}. "
+             ) + (f"Usable columns here: {', '.join(usable)}. Pick one on the "
+                  f"Workflows step."
+                  if usable else
+                  "No column in this table can group the rows: it needs one such "
+                  "as reaction, batch, paper or substrate, with at least two "
+                  "values and more than one row per value. Add one to your file "
+                  "and upload it again, or choose a different split."))
+
     groups = feat_record["descriptor_groups"]
+
+    # Ligand identity per row, for grouping the *inner* cross-validation. With
+    # replicates averaged this is one row per ligand and grouping changes
+    # nothing; with replicates kept, or two reactions pooled, it is the
+    # difference between a real cross-validated score and a partial memory test.
+    ligand_key = sub["ligand_smiles"].astype(str).to_numpy()
+    man.set("grouping", {
+        "n_rows": int(len(ligand_key)),
+        "n_ligands": int(len(set(ligand_key))),
+        "inner_cv_grouped_by_ligand": True,
+        "note": "feature selection and preprocessing are refitted inside each "
+                "cross-validation fold; the figure obtained by selecting once on "
+                "the whole training set is reported as cv_r2_selection_outside",
+    })
 
     # ---- 2. workflows ---------------------------------------------------- #
     total_units = sum(len(modeling.grid_for(m, len(y), None, folds))
@@ -169,6 +215,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     candidates: list[dict] = []
     wf_records: list[dict] = []
     xp_by_wf: dict[str, pd.DataFrame] = {}   # preprocessed matrix, reused later
+    groups_by_wf: dict[str, np.ndarray] = {}  # ligand key per training row
 
     for wi, wf in enumerate(spec["workflows"]):
         wf_id = f"wf{wi + 1}"
@@ -197,9 +244,15 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # feature selection (train only)
         with man.step("select_features", workflow=wf_id, method=wf["selection"],
                       params=wf.get("selection_params", {})) as st:
+            # One cap for the whole run, so every model in the leaderboard is
+            # comparable. None = the rows/3 default; see workflows.descriptor_cap.
             chosen, sel_record = workflows.select_features(
-                wf["selection"], wf.get("selection_params", {}), Xp.iloc[tr], y[tr])
-            st.outputs = {"n_selected": len(chosen), "selected": chosen}
+                wf["selection"], wf.get("selection_params", {}), Xp.iloc[tr], y[tr],
+                max_descriptors=spec.get("max_descriptors"))
+            st.outputs = {"n_selected": len(chosen), "selected": chosen,
+                          "max_descriptors": sel_record["max_descriptors"],
+                          "max_descriptors_reason":
+                              sel_record["max_descriptors_reason"]}
 
         wf_records.append({
             "workflow_id": wf_id, "label": label, "spec": wf,
@@ -211,16 +264,60 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         Xtr, ytr = Xp.iloc[tr][chosen], y[tr]
         Xte, yte = (Xp.iloc[te][chosen], y[te]) if len(te) else (None, None)
 
+        # ---- honest cross-validation ------------------------------------- #
+        # `chosen` above was selected using every training row, so it must not be
+        # the basis of the cross-validated score: the descriptors have already
+        # seen the rows each fold then holds out. `fold_prepare` refits the
+        # preprocessing *and* the selection on each fold's own training rows.
+        #
+        # Memoised on the fold, because the result depends only on the workflow
+        # and the fold - not on the model or its hyperparameters. Without that it
+        # would be recomputed for all 500-odd candidates instead of 5 times.
+        cv_groups = ligand_key[tr]
+        recipe = workflows.PREPROCESSING[wf["preprocessing"]]["steps"]
+        sel_method, sel_params = wf["selection"], wf.get("selection_params", {})
+        cap_req = spec.get("max_descriptors")
+        fold_cache: dict[tuple, tuple] = {}
+
+        def fold_prepare(a, b, _tr=tr, _recipe=recipe, _m=sel_method, _p=sel_params,
+                         _cap=cap_req, _cache=fold_cache):
+            key = tuple(a)
+            if key not in _cache:
+                rows = _tr[a]
+                fpre = workflows.Preprocessor(_recipe).fit(Xd.iloc[rows])
+                Zt = fpre.transform(Xd.iloc[rows])
+                cols, _ = workflows.select_features(_m, _p, Zt, y[rows],
+                                                   max_descriptors=_cap)
+                _cache[key] = (fpre, cols)
+            fpre, cols = _cache[key]
+            return (fpre.transform(Xd.iloc[_tr[a]])[cols].to_numpy(float),
+                    fpre.transform(Xd.iloc[_tr[b]])[cols].to_numpy(float))
+
+        # Some estimators are bounded by the width of the matrix they are handed -
+        # PLS refuses more components than descriptors. Each fold now selects its
+        # own, and a fold can choose fewer than the outer selection did, so the
+        # hyperparameter grid is trimmed to the narrowest fold rather than to
+        # `chosen`. Probing the folds up front is cheap: fold_prepare is memoised.
+        groups_by_wf[wf_id] = cv_groups
+        fold_widths = [fold_prepare(a, b)[0].shape[1]
+                       for a, b in modeling.cv_folds(len(ytr), folds, seed,
+                                                     cv_groups)[0]]
+        grid_width = min([len(chosen)] + fold_widths)
+
         # models
         for mkey in spec["models"]:
-            for hp in modeling.grid_for(mkey, len(ytr), len(chosen), folds):
+            for hp in modeling.grid_for(mkey, len(ytr), grid_width, folds):
                 inputs = {"Xtr": frame_hash(Xtr), "ytr": content_hash(ytr.tolist()),
                           "Xte": frame_hash(Xte) if Xte is not None else None,
                           "yte": content_hash(yte.tolist()) if yte is not None else None}
-                params = {"model": mkey, "hp": hp, "folds": folds, "seed": seed}
+                params = {"model": mkey, "hp": hp, "folds": folds, "seed": seed,
+                          # part of the cache key: the same model on the same data
+                          # scored under the old protocol is a different result
+                          "cv": "nested-grouped-v2"}
                 res, hit, key = cache.memo(
                     "evaluate_model", params, inputs,
-                    lambda: modeling.evaluate(mkey, hp, Xtr, ytr, Xte, yte, folds, seed),
+                    lambda: modeling.evaluate(mkey, hp, Xtr, ytr, Xte, yte, folds,
+                                              seed, cv_groups, fold_prepare),
                     spec["use_cache"])
                 done += 1
                 res = {**res, "workflow_id": wf_id, "workflow_label": label,
@@ -257,10 +354,20 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         if spec["refine"]:
             with man.step("refine_descriptors", candidate=cand["candidate_id"]) as st:
                 st.inputs = {"features": cand["features"], "cv_r2": cand.get("cv_r2")}
+                # Grouped folds, but NOT the per-fold selection refit: once the
+                # swap search has fixed a feature set using every training row,
+                # nesting the selection inside the folds would describe a
+                # different procedure. The refined score is therefore an optimum,
+                # and the honest procedure-level estimate stays available as
+                # cv_r2_nested_before_refinement.
                 out = refine.refine_model(
                     cand, Xp, y[tr], tr, te, y[te] if len(te) else None,
                     groups, folds, seed,
-                    max_rounds=int(spec.get("refine_rounds", 3)))
+                    max_rounds=int(spec.get("refine_rounds", 3)),
+                    groups_cv=groups_by_wf[cand["workflow_id"]])
+                if out.get("refinement", {}).get("n_swaps_accepted"):
+                    out["cv_r2_is_optimised"] = True
+                    out["cv_r2_nested_before_refinement"] = cand.get("cv_r2")
                 st.outputs = {"cv_r2": out.get("cv_r2"),
                               "n_swaps": out["refinement"].get("n_swaps_accepted", 0),
                               "features": out["features"]}
@@ -285,7 +392,9 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                 rand = validity.y_randomisation(
                     out["model"], out["hyperparameters"], Xp.iloc[tr], y[tr],
                     sel_method, sel_params,
-                    int(spec["n_permutations"]), folds, seed)
+                    int(spec["n_permutations"]), folds, seed,
+                    max_descriptors=spec.get("max_descriptors"),
+                    groups=ligand_key[tr])
                 st.outputs = {"p_value": rand["p_value"],
                               "null_mean": rand.get("null_mean"),
                               "n_permutations": rand.get("n_permutations"),
@@ -311,6 +420,9 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         "spec": spec,
         "outcome": outcome,
         "dataset": man.data["dataset"],
+        # how the cross-validation was grouped, so the interface can warn when
+        # rows outnumber ligands rather than leaving the reader to notice
+        "grouping": man.data.get("grouping"),
         "feature_provenance": feat_record,
         "workflows": wf_records,
         "n_candidates": len(candidates),

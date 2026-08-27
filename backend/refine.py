@@ -38,11 +38,19 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                  train_idx: np.ndarray, test_idx: np.ndarray,
                  yte: np.ndarray | None, descriptor_groups: dict[str, list[str]],
                  n_folds: int = 5, seed: int = 0, max_rounds: int = 3,
-                 min_gain: float = 0.005) -> dict:
+                 min_gain: float = 0.005, groups_cv=None, prepare=None) -> dict:
     """Greedily swap descriptors within their groups while CV R2 improves.
 
     `X_all` is the preprocessed matrix for every row, including descriptors that
     feature selection excluded - those are the swap candidates.
+
+    **`cv_r2_after` is an optimum, not an estimate of accuracy.** This function
+    searches descriptor combinations *by* cross-validated R2, so the winning
+    value is the maximum of many correlated estimates and is biased upward by
+    construction - nesting the cross-validation cannot fix a search that sits
+    outside it. Judge a refined model on the hold-out, and on the y-randomisation
+    p-value, never on `cv_r2_after`. The folds are grouped by ligand so the
+    comparison between candidate swaps is at least like for like.
     """
     model_key = result["model"]
     hp = result["hyperparameters"]
@@ -62,7 +70,7 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
 
     def cv_r2(cols: list[str]) -> float | None:
         A = A_full[:, [col_pos[c] for c in cols]]
-        oof = modeling.cv_predictions(model_key, hp, A, ytr, n_folds, seed)
+        oof = modeling.cv_predictions(model_key, hp, A, ytr, n_folds, seed, groups_cv)
         sst = float(((ytr - ytr.mean()) ** 2).sum())
         if sst < 1e-12:
             return None
@@ -101,6 +109,10 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
         "min_gain_required": min_gain,
         "cv_r2_before": result.get("cv_r2"),
         "cv_r2_after": best_r2,
+        "cv_r2_after_is_an_optimum": True,
+        "caveat": "cv_r2_after is the best of many descriptor combinations scored "
+                  "by cross-validation, so it is biased upward. Use the hold-out "
+                  "and the y-randomisation p-value to judge this model.",
         "groups_used": {f: groups.get(f, []) for f in result["features"]},
     }
 
@@ -109,7 +121,7 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
 
     Xte = X_all.iloc[test_idx][current] if len(test_idx) else None
     refined = modeling.evaluate(model_key, hp, Xtr_all[current], ytr,
-                               Xte, yte, n_folds, seed)
+                               Xte, yte, n_folds, seed, groups_cv, prepare)
     refined["refinement"] = refinement
     refined["refined_from"] = {"features": result["features"],
                               "cv_r2": result.get("cv_r2")}

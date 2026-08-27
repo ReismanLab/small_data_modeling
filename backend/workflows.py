@@ -66,6 +66,24 @@ def _bin_labels(y: np.ndarray, n_bins: int) -> np.ndarray:
     return np.searchsorted(qs, y, side="right")
 
 
+def ligand_groups(table: pd.DataFrame) -> dict[str, list[int]]:
+    """Row indices per ligand, keyed on the identity column.
+
+    Invariant 1 - a ligand moves as a unit - can only be honoured if every split
+    knows which rows belong to the same ligand. When replicates are averaged this
+    is one row per group and grouping is a no-op; when they are kept separately,
+    or two reactions are pooled, it is the difference between a real score and an
+    inflated one.
+    """
+    col = ("ligand_smiles" if "ligand_smiles" in table.columns
+           else "ligand_input" if "ligand_input" in table.columns
+           else table.columns[0])
+    out: dict[str, list[int]] = {}
+    for i, key in enumerate(table[col].astype(str)):
+        out.setdefault(key, []).append(i)
+    return out
+
+
 def make_split(strategy: str, params: dict, table: pd.DataFrame,
                X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
     """Return (train_idx, test_idx, record)."""
@@ -79,32 +97,59 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         train, test = idx, np.array([], dtype=int)
 
     elif strategy == "random":
-        perm = rng.permutation(idx)
-        cut = max(1, int(round(cfg["test_size"] * n)))
-        test, train = perm[:cut], perm[cut:]
-
-    elif strategy == "stratified_outcome":
-        labels = _bin_labels(y, int(cfg["n_bins"]))
+        # By ligand, not by row. Row-wise sampling puts the same ligand - with
+        # identical descriptors - on both sides whenever replicates are kept or
+        # two reactions are pooled, and inflates the hold-out score invisibly.
+        by_ligand = ligand_groups(table)
+        keys = list(rng.permutation(list(by_ligand)))
         target = max(1, int(round(cfg["test_size"] * n)))
         picked: list[int] = []
-        # one from each bin first, so every part of the range is represented,
-        # then round-robin until the requested hold-out size is reached
-        queues = [list(rng.permutation(idx[labels == lab])) for lab in np.unique(labels)]
+        for k in keys:
+            if len(picked) >= target or n - len(picked) - len(by_ligand[k]) < 5:
+                continue
+            picked.extend(by_ligand[k])
+        test = np.array(sorted(picked), dtype=int)
+        train = np.setdiff1d(idx, test)
+        record["n_ligands"] = len(by_ligand)
+        record["grouped_by_ligand"] = True
+
+    elif strategy == "stratified_outcome":
+        # Bin *ligands* by their mean outcome, then hold out whole ligands, so the
+        # hold-out still spans the range without splitting a ligand across it.
+        by_ligand = ligand_groups(table)
+        keys = list(by_ligand)
+        means = np.array([float(np.mean(y[by_ligand[k]])) for k in keys])
+        labels = _bin_labels(means, int(cfg["n_bins"]))
+        target = max(1, int(round(cfg["test_size"] * n)))
+        picked: list[int] = []
+        # one ligand from each bin first, so every part of the range is
+        # represented, then round-robin until the requested size is reached
+        queues = [list(rng.permutation(np.where(labels == lab)[0]))
+                  for lab in np.unique(labels)]
         while len(picked) < target and any(queues):
             for q in queues:
-                if q and len(picked) < target:
-                    picked.append(q.pop())
+                if not q or len(picked) >= target:
+                    continue
+                rows = by_ligand[keys[q.pop()]]
+                if n - len(picked) - len(rows) >= 5:
+                    picked.extend(rows)
         test = np.array(sorted(picked), dtype=int)
         train = np.setdiff1d(idx, test)
         record["bins"] = {int(l): int((labels == l).sum()) for l in np.unique(labels)}
         record["requested_test_size"] = cfg["test_size"]
+        record["n_ligands"] = len(by_ligand)
+        record["grouped_by_ligand"] = True
 
     elif strategy == "scaffold":
         scaffolds = [chem.murcko_scaffold(s) for s in table["ligand_smiles"]]
         groups: dict[str, list[int]] = {}
         for i, sc in enumerate(scaffolds):
             groups.setdefault(sc, []).append(i)
-        train, test, note = _group_holdout(groups, n, float(cfg["test_size"]), rng)
+        by_ligand = ligand_groups(table)
+        train, test, note = _group_holdout(groups, n, float(cfg["test_size"]), rng,
+                                          by_ligand)
+        record["n_ligands"] = len(by_ligand)
+        record["grouped_by_ligand"] = True
         record["n_scaffolds"] = len(groups)
         record["rdkit_used"] = chem.rdkit_available()
         record["largest_scaffold_share"] = round(
@@ -113,10 +158,22 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
             record["fallback"] = note
 
     elif strategy == "cluster":
-        labels = _kmeans(X, int(cfg["n_clusters"]), rng)
-        groups = {str(c): idx[labels == c].tolist() for c in np.unique(labels)}
-        train, test, note = _group_holdout(groups, n, float(cfg["test_size"]), rng)
+        # Cluster *ligands* on their mean descriptor vector, not rows. Clustering
+        # rows lets two rows of one ligand fall in different clusters, and the
+        # ligand then appears on both sides of the split - the descriptors are
+        # identical, so the hold-out is partly a memory test.
+        by_ligand = ligand_groups(table)
+        keys = list(by_ligand)
+        centres = np.vstack([X[by_ligand[k]].mean(axis=0) for k in keys])
+        labels = _kmeans(centres, int(cfg["n_clusters"]), rng)
+        groups = {str(c): [i for j, k in enumerate(keys) if labels[j] == c
+                           for i in by_ligand[k]]
+                  for c in np.unique(labels)}
+        train, test, note = _group_holdout(groups, n, float(cfg["test_size"]), rng,
+                                          by_ligand)
         record["cluster_sizes"] = {k: len(v) for k, v in groups.items()}
+        record["n_ligands"] = len(by_ligand)
+        record["grouped_by_ligand"] = True
         if note:
             record["fallback"] = note
 
@@ -132,6 +189,21 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         test = idx[vals == held]
         train = idx[vals != held]
         record["group_column"], record["held_out_value"] = col, held
+        by_ligand = ligand_groups(table)
+        shared = sorted(k for k, rows in by_ligand.items()
+                        if set(rows) & set(test.tolist()) and set(rows) & set(train.tolist()))
+        record["grouped_by_ligand"] = not shared
+        record["ligands_on_both_sides"] = shared
+        if shared:
+            # Deliberate for leave-one-reaction-out - the question is whether one
+            # reaction predicts another for the *same* ligand - but it is still a
+            # ligand seen in training, so it must not pass unremarked.
+            record["warning"] = (
+                f"{len(shared)} ligand(s) appear in both train and test because "
+                f"'{col}' varies within a ligand. That is the intended question "
+                f"for leave-one-reaction-out, but the hold-out is then not a test "
+                f"on unseen ligands and its score is not comparable with the "
+                f"other splits.")
 
     else:
         raise ValueError(f"Unknown split strategy '{strategy}'")
@@ -144,12 +216,16 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
 
 
 def _group_holdout(groups: dict[str, list[int]], n: int, test_size: float,
-                   rng) -> tuple[np.ndarray, np.ndarray, str | None]:
+                   rng, by_ligand: dict[str, list[int]] | None = None
+                   ) -> tuple[np.ndarray, np.ndarray, str | None]:
     """Hold out whole groups, smallest first, without emptying the training set.
 
     If the groups cannot give a usable split - one scaffold covering everything,
-    or RDKit missing so every ligand looks identical - fall back to a random
-    split and say so, rather than failing or returning something nonsensical.
+    or RDKit missing so every ligand looks identical - fall back and say so,
+    rather than failing or returning something nonsensical. The fallback is
+    **still grouped by ligand** when `by_ligand` is given: it used to be a
+    row-wise permutation, which quietly reintroduced the leak this function
+    exists to prevent, in exactly the case where grouping had already failed.
     """
     idx = np.arange(n)
     target = max(1, int(round(test_size * n)))
@@ -168,10 +244,24 @@ def _group_holdout(groups: dict[str, list[int]], n: int, test_size: float,
     test = np.array(sorted(chosen), dtype=int)
     train = np.setdiff1d(idx, test)
     if len(test) == 0 or len(train) < floor:
+        if by_ligand:
+            keys = list(rng.permutation(list(by_ligand)))
+            picked: list[int] = []
+            for k in keys:
+                rows = by_ligand[k]
+                if len(picked) >= target or n - len(picked) - len(rows) < floor:
+                    continue
+                picked += rows
+            if picked:
+                held = np.array(sorted(picked), dtype=int)
+                return (np.setdiff1d(idx, held), held,
+                        f"only {len(groups)} usable group(s) for {n} rows, so a "
+                        f"random split *by ligand* was used instead")
         perm = rng.permutation(idx)
         return (perm[target:], perm[:target],
-                f"only {len(groups)} usable group(s) for {n} ligands, so a random "
-                f"split was used instead")
+                f"only {len(groups)} usable group(s) for {n} rows, and no ligand "
+                f"grouping was available, so a row-wise random split was used - "
+                f"a ligand may appear on both sides")
     return train, test, None
 
 
@@ -362,13 +452,44 @@ SELECTORS: dict[str, dict] = {
 }
 
 
+# One descriptor per three training rows, the usual rule of thumb against fitting
+# noise. It used to live inside `_forward_bic`'s loop condition, where it silently
+# overrode every selector's own limit: with 17 training ligands the cap is 5, so
+# forward-BIC's max_features=6 and LASSO's 12 both became 5 and every model
+# looked like it had independently chosen 5 descriptors.
+ROWS_PER_DESCRIPTOR = 3
+
+
+def descriptor_cap(n_train: int, requested: int | None = None) -> tuple[int, str]:
+    """How many descriptors a model may use, and why - so the UI can say so.
+
+    `requested` overrides the rule of thumb. Overriding upwards is allowed
+    because on a wide, well-behaved dataset the rule is conservative, but it is
+    recorded and reported rather than applied quietly.
+    """
+    guard = max(1, n_train // ROWS_PER_DESCRIPTOR)
+    if requested is None:
+        return guard, (f"{guard} = {n_train} training rows / {ROWS_PER_DESCRIPTOR}, "
+                       f"the default guard against fitting noise")
+    requested = max(1, int(requested))
+    if requested <= guard:
+        return requested, f"{requested}, as requested (guard would allow {guard})"
+    return requested, (f"{requested}, as requested - ABOVE the {guard} that "
+                       f"{n_train} training rows would normally support, so treat "
+                       f"the fit statistics with suspicion")
+
+
 def select_features(method: str, params: dict, Xtr: pd.DataFrame,
-                    ytr: np.ndarray) -> tuple[list[str], dict]:
+                    ytr: np.ndarray,
+                    max_descriptors: int | None = None) -> tuple[list[str], dict]:
     """Return (chosen columns, record with the score of every candidate)."""
     cfg = {**SELECTORS[method]["params"], **(params or {})}
     cols = list(Xtr.columns)
     A = Xtr.to_numpy(float)
-    record: dict = {"method": method, "params": cfg, "n_candidates": len(cols)}
+    cap, cap_reason = descriptor_cap(len(ytr), max_descriptors)
+    record: dict = {"method": method, "params": cfg, "n_candidates": len(cols),
+                    "max_descriptors": cap, "max_descriptors_reason": cap_reason,
+                    "max_descriptors_requested": max_descriptors}
 
     if method == "none":
         chosen, scores = cols, {}
@@ -379,8 +500,8 @@ def select_features(method: str, params: dict, Xtr: pd.DataFrame,
         chosen = sorted(cols, key=lambda c: -scores[c])[:k]
 
     elif method == "forward_bic":
-        chosen, scores, record["path"] = _forward_bic(A, ytr, cols,
-                                                     int(cfg["max_features"]))
+        chosen, scores, record["path"] = _forward_bic(
+            A, ytr, cols, min(int(cfg["max_features"]), cap))
 
     elif method == "lasso":
         from sklearn.linear_model import LassoCV
@@ -408,6 +529,13 @@ def select_features(method: str, params: dict, Xtr: pd.DataFrame,
     else:
         raise ValueError(f"Unknown selection method '{method}'")
 
+    # Uniformly, so the number in the interface means the same thing whichever
+    # selector produced it. Previously only forward-BIC was capped.
+    if len(chosen) > cap:
+        ordered = sorted(chosen, key=lambda c: -abs(scores.get(c, 0.0)))
+        record["dropped_to_respect_cap"] = ordered[cap:]
+        chosen = ordered[:cap]
+    record["n_selected"] = len(chosen)
     record["scores"] = {c: round(float(v), 6) for c, v in
                         sorted(scores.items(), key=lambda kv: -abs(kv[1]))[:200]}
     record["selected"] = chosen
@@ -437,6 +565,8 @@ def _bic(sse: float, n: int, k: int) -> float:
 
 def _forward_bic(A: np.ndarray, y: np.ndarray, cols: list[str],
                  max_features: int) -> tuple[list[str], dict, list[dict]]:
+    """`max_features` is already capped by `descriptor_cap` - do not re-apply it
+    here, or the limit becomes invisible to the caller again."""
     n = len(y)
     chosen: list[int] = []
     best_bic = _bic(float(((y - y.mean()) ** 2).sum()), n, 0)
@@ -444,7 +574,7 @@ def _forward_bic(A: np.ndarray, y: np.ndarray, cols: list[str],
     scores: dict[str, float] = {}
     remaining = list(range(len(cols)))
 
-    while len(chosen) < min(max_features, len(cols), max(1, n // 3)):
+    while len(chosen) < min(max_features, len(cols)):
         trials = []
         for j in remaining:
             sse = _ols_sse(A[:, chosen + [j]], y)

@@ -132,16 +132,48 @@ def _fit_predict(est, Xtr, ytr, Xte):
     return est, p
 
 
-def cv_predictions(model_key: str, hp: dict, X: np.ndarray, y: np.ndarray,
-                   n_folds: int = 5, seed: int = 0) -> np.ndarray:
-    """Out-of-fold predictions for the whole training set."""
-    from sklearn.model_selection import KFold
+def cv_folds(n: int, n_folds: int, seed: int, groups=None):
+    """Fold indices. Grouped by ligand when groups are given.
 
-    n_folds = int(max(2, min(n_folds, len(y))))
-    kf = KFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    A row-wise KFold puts two rows of the same ligand - identical descriptors,
+    different measurement - in train and test of the same fold, so the model is
+    partly being asked to recall a value it has already seen. Invariant 1 applies
+    to the *inner* cross-validation just as much as to the hold-out split, and it
+    used to be honoured only for the latter.
+    """
+    from sklearn.model_selection import GroupKFold, KFold
+
+    n_folds = int(max(2, min(n_folds, n)))
+    if groups is not None:
+        g = np.asarray(groups)
+        n_groups = len(np.unique(g))
+        if n_groups >= 2:
+            k = int(min(n_folds, n_groups))
+            return list(GroupKFold(n_splits=k).split(np.arange(n), groups=g)), k, True
+    return list(KFold(n_splits=n_folds, shuffle=True,
+                      random_state=seed).split(np.arange(n))), n_folds, False
+
+
+def cv_predictions(model_key: str, hp: dict, X: np.ndarray, y: np.ndarray,
+                   n_folds: int = 5, seed: int = 0, groups=None,
+                   prepare=None) -> np.ndarray:
+    """Out-of-fold predictions for the whole training set.
+
+    `prepare(train_pos, test_pos) -> (A_train, A_test)` refits preprocessing and
+    feature selection on that fold's training rows only. Pass it, or the score is
+    optimistic by however much the supervised steps that built `X` saw of the rows
+    they are then tested on - on a real 13-row, 178-descriptor run that was worth
+    +0.10 R2, and it lifted the score of a *shuffled* outcome to a median of 0.66.
+    A fresh estimator is built inside the loop, so nothing is ever reused.
+    """
+    folds, _, _ = cv_folds(len(y), n_folds, seed, groups)
     oof = np.full(len(y), np.nan)
-    for tr, te in kf.split(X):
-        _, p = _fit_predict(build(model_key, hp, seed), X[tr], y[tr], X[te])
+    for tr, te in folds:
+        if prepare is None:
+            A, B = X[tr], X[te]
+        else:
+            A, B = prepare(tr, te)
+        _, p = _fit_predict(build(model_key, hp, seed), A, y[tr], B)
         oof[te] = p
     return oof
 
@@ -169,13 +201,28 @@ def importances(est, columns: list[str]) -> dict | None:
 
 def evaluate(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
              Xte: pd.DataFrame | None, yte: np.ndarray | None,
-             n_folds: int = 5, seed: int = 0) -> dict:
-    """Cross-validate on train, fit on train, score the hold-out once."""
+             n_folds: int = 5, seed: int = 0, groups=None, prepare=None) -> dict:
+    """Cross-validate on train, fit on train, score the hold-out once.
+
+    `groups` and `prepare` make the cross-validation honest: folds respect ligand
+    identity, and preprocessing plus feature selection are refitted inside each
+    fold. The headline `cv_r2` is that number. The old figure - selection fitted
+    once on the whole training set, outside the loop - is kept alongside as
+    `cv_r2_selection_outside` so a past run stays interpretable and the size of
+    the difference is visible rather than argued about.
+    """
     cols = list(Xtr.columns)
     A, Ate = Xtr.to_numpy(float), (Xte.to_numpy(float) if Xte is not None and len(Xte) else None)
 
-    oof = cv_predictions(model_key, hp, A, ytr, n_folds, seed)
+    oof = cv_predictions(model_key, hp, A, ytr, n_folds, seed, groups, prepare)
     cv = metrics.score(ytr, oof)
+    leaky = None
+    if prepare is not None:
+        # same folds, but on the matrix whose descriptors were chosen using every
+        # training row - the difference is the cost of that shortcut
+        oof_leaky = cv_predictions(model_key, hp, A, ytr, n_folds, seed, groups, None)
+        leaky = metrics.score(ytr, oof_leaky).get("r2")
+    _, n_used, grouped = cv_folds(len(ytr), n_folds, seed, groups)
 
     est = build(model_key, hp, seed)
     est.fit(A, ytr)
@@ -188,8 +235,10 @@ def evaluate(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
         "features": cols,
         "n_features": len(cols),
         "n_train": int(len(ytr)),
-        "cv": {"folds": int(max(2, min(n_folds, len(ytr)))), **cv},
+        "cv": {"folds": n_used, "grouped_by_ligand": grouped,
+               "selection_inside_folds": prepare is not None, **cv},
         "cv_r2": cv.get("r2"),
+        "cv_r2_selection_outside": leaky,
         "train": metrics.score(ytr, train_pred),
         "coefficients": coefficients(est, cols),
         "importances": importances(est, cols),

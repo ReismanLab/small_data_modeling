@@ -28,17 +28,25 @@ DEFAULT_THRESHOLDS = {
 def y_randomisation(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
                     selection: str, selection_params: dict,
                     n_permutations: int = 50, n_folds: int = 5,
-                    seed: int = 0) -> dict:
+                    seed: int = 0, max_descriptors: int | None = None,
+                    groups=None) -> dict:
     """Null distribution of CV R2 under a shuffled outcome.
 
-    Feature selection is repeated inside every permutation. That matters: if
-    selection is done once on the real y, the null is optimistic and the test
-    is worthless.
+    Feature selection is repeated inside every permutation, and `Xtr` is the full
+    preprocessed matrix rather than a pre-selected one. That matters: if selection
+    is done once on the real y, the null is optimistic and the test is worthless.
+
+    `groups` makes the folds respect ligand identity, exactly as the main path
+    does, so the observed value and the null are computed the same way. (The
+    preprocessing itself is still fitted on the whole training set here; it is
+    unsupervised - drop constant, drop correlated, z-score - so it cannot carry
+    the outcome across a fold boundary.)
     """
     rng = np.random.default_rng(seed)
-    observed_cols, _ = workflows.select_features(selection, selection_params, Xtr, ytr)
+    observed_cols, _ = workflows.select_features(selection, selection_params, Xtr, ytr,
+                                                max_descriptors=max_descriptors)
     A_obs = Xtr[observed_cols].to_numpy(float)
-    oof = modeling.cv_predictions(model_key, hp, A_obs, ytr, n_folds, seed)
+    oof = modeling.cv_predictions(model_key, hp, A_obs, ytr, n_folds, seed, groups)
     sst = float(((ytr - ytr.mean()) ** 2).sum())
     observed = 1.0 - float(((ytr - oof) ** 2).sum()) / sst if sst > 1e-12 else 0.0
 
@@ -46,9 +54,11 @@ def y_randomisation(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray
     for i in range(int(n_permutations)):
         yp = rng.permutation(ytr)
         try:
-            cols, _ = workflows.select_features(selection, selection_params, Xtr, yp)
+            cols, _ = workflows.select_features(selection, selection_params, Xtr, yp,
+                                                max_descriptors=max_descriptors)
             A = Xtr[cols].to_numpy(float)
-            o = modeling.cv_predictions(model_key, hp, A, yp, n_folds, seed + i + 1)
+            o = modeling.cv_predictions(model_key, hp, A, yp, n_folds, seed + i + 1,
+                                        groups)
             s = float(((yp - yp.mean()) ** 2).sum())
             null.append(1.0 - float(((yp - o) ** 2).sum()) / s if s > 1e-12 else 0.0)
         except Exception as exc:
