@@ -26,6 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from . import chem
+
 try:
     from rdkit import Chem, RDLogger
     RDLogger.DisableLog("rdApp.*")
@@ -33,10 +35,18 @@ try:
 except Exception:                                    # pragma: no cover
     RDKIT = False
 
-# Two aromatic rings joined by a single bond, both sides ortho-substituted:
+# Two aromatic rings joined by a single bond, ortho-substituted on both sides:
 # the classic atropisomer geometry. RDKit's perception of axial chirality is
 # weak, so molecules matching this get an abstention rather than a verdict.
-BIARYL_SMARTS = "[a;$(a(a)a)]-[a;$(a(a)a)]"
+#
+# The bond itself is only the start. An earlier version tested nothing but
+# `[a;$(a(a)a)]-[a;$(a(a)a)]`, which matches *every* biaryl single bond - every
+# aromatic ring atom has two aromatic neighbours - so plain 2,2'-bipyridine and
+# even biphenyl came back `undecidable`. Since bipyridine and biimidazole are two
+# of BUNNY's six ligand classes, that abstention swallowed a large part of the
+# library and made the achiral exclusion useless. The ortho test below is the
+# part that was missing.
+BIARYL_SMARTS = "[a]-[a]"
 
 ACHIRAL = "achiral"
 CHIRAL = "chiral"
@@ -67,15 +77,50 @@ def mirror_smiles(smiles: str) -> str | None:
     return Chem.MolToSmiles(flipped) if flipped is not None else None
 
 
+def _ortho_is_crowded(end, other_end) -> bool:
+    """Does either ortho position of this ring carry something bulkier than H?
+
+    `end` is one atom of the candidate biaryl axis, `other_end` the atom across
+    it. The ortho positions are `end`'s aromatic ring neighbours. A plain ring CH
+    has two heavy neighbours; anything with three carries a substituent, or is a
+    ring-fusion atom (the naphthalene case, which is what makes binaphthyls
+    atropisomeric). Counting heavy neighbours therefore covers both without
+    enumerating substituent types.
+    """
+    for ortho in end.GetNeighbors():
+        if ortho.GetIdx() == other_end.GetIdx() or not ortho.GetIsAromatic():
+            continue
+        heavy = sum(1 for nb in ortho.GetNeighbors() if nb.GetAtomicNum() > 1)
+        if heavy >= 3:
+            return True
+    return False
+
+
 @lru_cache(maxsize=100_000)
 def looks_atropisomeric(smiles: str) -> bool:
+    """True only for a biaryl axis with ortho bulk on *both* rings.
+
+    A false `undecidable` costs the user a prompt; a false `achiral` costs a
+    wrong model. So this stays deliberately generous - one ortho substituent per
+    ring is enough to abstain, where real atropisomerism usually needs three
+    across the axis - but not so generous that unsubstituted bipyridine trips it.
+    """
     if not RDKIT:
         return False
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return False
-    patt = Chem.MolFromSmarts(BIARYL_SMARTS)
-    return patt is not None and mol.HasSubstructMatch(patt)
+    for bond in mol.GetBonds():
+        # A single bond between two aromatic atoms. Ring-fusion bonds inside a
+        # phenanthroline are aromatic, not single, so they are excluded here.
+        if bond.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        a, b = bond.GetBeginAtom(), bond.GetEndAtom()
+        if not (a.GetIsAromatic() and b.GetIsAromatic()):
+            continue
+        if _ortho_is_crowded(a, b) and _ortho_is_crowded(b, a):
+            return True
+    return False
 
 
 @lru_cache(maxsize=100_000)
@@ -152,6 +197,9 @@ class Report:
     incomplete: dict[str, str] = field(default_factory=dict)
     pairs: list[Pair] = field(default_factory=list)
     rdkit: bool = RDKIT
+    # canonical key -> the string the user actually typed, so a message can
+    # quote their SMILES rather than our rewritten one.
+    originals: dict[str, str] = field(default_factory=dict)
 
     def dict(self) -> dict:
         return {
@@ -163,6 +211,7 @@ class Report:
             "n_pairs": len(self.pairs),
             "n_contradictory_pairs": sum(1 for p in self.pairs
                                          if p.status == "same_sign"),
+            "originals": self.originals,
         }
 
 
@@ -182,12 +231,24 @@ def analyse(ligands: list[str], outcomes: list[float | None],
     mirror_fn = mirror_fn or mirror_smiles
     classify_fn = classify_fn or classify
 
+    # Key on the canonical SMILES, not on the string as typed. `mirror_fn`
+    # returns a *canonical* SMILES, so keying on the raw text meant the mirror
+    # could never be found in `rows` unless the user's own SMILES happened to be
+    # canonical already - and a table with no pairs found is indistinguishable
+    # from a table with no pairs. That silently defeated the whole module: a
+    # same-sign enantiomer pair sailed through and `fold` folded it.
+    #
+    # Unparseable strings fall back to themselves, so callers that inject
+    # `mirror_fn`/`classify_fn` for testing can use plain labels.
     rows: dict[str, list[int]] = {}
+    originals: dict[str, str] = {}
     for i, lg in enumerate(ligands):
         if isinstance(lg, str) and lg:
-            rows.setdefault(lg, []).append(i)
+            key = chem.canonical_smiles(lg) or lg
+            rows.setdefault(key, []).append(i)
+            originals.setdefault(key, lg)
 
-    report = Report()
+    report = Report(originals=originals)
     for lg in rows:
         verdict, reason = classify_fn(lg)
         if verdict == ACHIRAL:

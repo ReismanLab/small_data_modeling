@@ -22,7 +22,25 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-R_KCAL = 1.987204259e-3      # kcal / (mol·K)
+# R in kcal/(mol·K), because ΔΔG‡ is reported in kcal/mol throughout - that is
+# the unit the chemistry is discussed in. The digits are not arbitrary:
+#
+#     R       = 8.314462618 J/(mol·K)   exact since the 2019 SI redefinition,
+#                                       which fixed k_B and N_A
+#     1 cal   = 4.184 J                 thermochemical calorie, exact
+#     R_KCAL  = 8.314462618 / 4184      = 1.9872042586e-3 kcal/(mol·K)
+#
+# Written as that division rather than as a transcribed decimal, so the digits
+# cannot drift from the two exact constants they come from.
+#
+# The BUNNY paper truncated R to four significant figures (0.001987), so its own
+# `ddg` column runs 1.03e-4 lower in relative terms than ours - at most 1.6e-4
+# kcal/mol over the Case Study I range, which is chemically irrelevant but larger
+# than a float tolerance. Table S15 quotes ΔΔG‡ to two decimals and so cannot
+# distinguish the two constants; `test_ddg_agrees_with_the_papers_own_ddg_column`
+# does, by checking that rescaling with their R reconciles the columns exactly.
+# M1c's coefficient comparison must allow for this offset.
+R_KCAL = 8.314462618 / 4184  # kcal / (mol·K)
 DEFAULT_TEMPERATURE_K = 298.15
 
 # |ee| at or above which the transform is refused outright, and the softer

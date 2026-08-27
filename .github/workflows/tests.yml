@@ -32,6 +32,10 @@ jobs:
         run: |
           python make_notebooks.py
           python examples/01_ee_and_ddg.py > /dev/null
+          # 02 is the only example that exercises the RDKit stereo paths, and
+          # it asserts its verdicts. It was omitted here, which is why two real
+          # bugs in stereo.py survived a green pipeline.
+          python examples/02_stereo_checks.py > /dev/null
           python examples/03_splits_and_noise.py > /dev/null
           python examples/04_mlr_and_baselines.py > /dev/null
 

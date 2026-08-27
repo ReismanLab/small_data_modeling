@@ -49,9 +49,22 @@ LIGANDS = {
     "biisoquinoline": "c1ccc2c(c1)ccnc2-c1nccc2ccccc12",
 }
 
+EXPECTED = {
+    "bpy": stereo.ACHIRAL, "4,4'-dMe-bpy": stereo.ACHIRAL,
+    "phenanthroline": stereo.ACHIRAL, "(S,S)-iPr-biox": stereo.CHIRAL,
+    "(R,R)-iPr-biox": stereo.CHIRAL, "(S)-tBu-PyOx": stereo.CHIRAL,
+    # 1,1'-biisoquinoline really is axially chiral: the ortho position of each
+    # ring is a ring-fusion carbon, so the abstention here is correct.
+    "biisoquinoline": stereo.UNDECIDABLE,
+}
+
 for name, smi in LIGANDS.items():
     verdict, reason = stereo.classify(smi)
     print(f"  {name:<18} {verdict:<12} {(reason or '')[:64]}")
+    assert verdict == EXPECTED[name], (
+        f"{name}: expected {EXPECTED[name]}, got {verdict}. An unsubstituted "
+        f"bipyridine coming back 'undecidable' means the biaryl ortho test has "
+        f"regressed to matching every biaryl bond.")
 
 # %% [markdown]
 # ## The mirror test, explicitly
@@ -96,6 +109,9 @@ ee = [71.0, -68.0, 55.0, 0.0]
 ddg = [thermo.ee_to_ddg(e).ddg_kcal for e in ee]
 
 report = stereo.analyse(smiles, ddg)
+assert report.pairs, (
+    "no enantiomer pair found in a dataset that contains one. `analyse` must "
+    "key rows on the canonical SMILES, since mirror_smiles returns one.")
 d = report.dict()
 print("achiral:", len(d["achiral"]), "| undecidable:", len(d["undecidable"]),
       "| pairs:", d["n_pairs"], "| contradictory:", d["n_contradictory_pairs"])
@@ -123,12 +139,15 @@ bad_ee = [71.0, 68.0, 55.0, 0.0]        # sign of the (S,S) entry is wrong
 bad_ddg = [thermo.ee_to_ddg(e).ddg_kcal for e in bad_ee]
 
 bad_report = stereo.analyse(smiles, bad_ddg)
+assert bad_report.pairs, "the corrupted pair was not even detected"
 p = bad_report.pairs[0]
 print("status:", p.status)
 print(p.message)
+assert p.status == "same_sign", f"a same-sign pair must block, got {p.status}"
 print()
 attempt = stereo.fold(smiles, bad_ddg, bad_report)
 print("fold refused:", not attempt["folded"], "|", attempt.get("reason"))
+assert not attempt["folded"], "fold must refuse a contradictory pair"
 
 # %% [markdown]
 # ## Magnitudes that disagree
@@ -140,7 +159,9 @@ print("fold refused:", not attempt["folded"], "|", attempt.get("reason"))
 # %%
 odd = stereo.analyse(smiles, [thermo.ee_to_ddg(e).ddg_kcal
                               for e in (71.0, -20.0, 55.0, 0.0)])
+assert odd.pairs, "the pair was not detected"
 print(odd.pairs[0].status, "|", odd.pairs[0].message[:170])
+assert odd.pairs[0].status == "magnitude"
 
 # %% [markdown]
 # ## Your turn
@@ -149,9 +170,10 @@ print(odd.pairs[0].status, "|", odd.pairs[0].message[:170])
 #
 # 1. Any ligand you know to be chiral coming back `achiral` is a bug.
 # 2. Any ligand called `undecidable` that is obviously fine — check whether the
-#    biaryl SMARTS is over-matching. It fires on any two ortho-substituted
-#    aromatic rings joined by a single bond, which includes plenty of
-#    non-atropisomeric bipyridines.
+#    biaryl test is over-matching. It abstains only when *both* rings of a
+#    biaryl axis carry ortho bulk (a substituent, or a ring-fusion atom as in a
+#    binaphthyl), so plain bipyridines should come back `achiral`. An earlier
+#    version tested only "is this a biaryl bond" and abstained on all of them.
 # 3. `unspecified_stereo` counting elements you consider fully specified.
 
 # %%

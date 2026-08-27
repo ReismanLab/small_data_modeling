@@ -33,9 +33,18 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
-from . import chem, featurestore
+from . import chem, featurestore, stereo
 from .paths import FEATURES_DIR, REQUESTS_DIR
 from .provenance import content_hash, file_hash, new_id, to_jsonable, utc_now
+
+# Descriptors that are NOT invariant under reflection, so they cannot be carried
+# across from a ligand's mirror image (see `FeatureSet.resolve`). Reflecting a
+# complex permutes the octant and quadrant labels: what BUNNY records as
+# `%Vbur_Ni_octant_+,+,+` for an (R,R) ligand is a *different* octant for the
+# (S,S) one. Which permutation depends on BUNNY's own axis convention (SI §4.3),
+# which is not derivable from a SMILES, so these are left blank rather than
+# guessed. 48 of bunny_nih2's 512 descriptors: 32 octant, 16 quadrant.
+HANDED_DESCRIPTOR = re.compile(r"octant|quadrant", re.IGNORECASE)
 
 DATA_FILENAMES = ("descriptors.parquet", "descriptors.csv", "descriptors.tsv",
                   "descriptors.xlsx")
@@ -366,6 +375,7 @@ class FeatureSet:
         recompute work you have already done.
         """
         rows = self.rows_for(keys)
+        via_mirror = rows.attrs.get("resolved_via_mirror", {})
         prefix = f"{self.key}::"
         absent, partial = [], {}
         blank_columns: dict[str, int] = {}
@@ -376,7 +386,9 @@ class FeatureSet:
         na = rows.isna().to_numpy()
         cols = [c[len(prefix):] for c in rows.columns]
         for i, lg in enumerate(keys):
-            if not self.has(lg):
+            # `has` is exact matching; a mirror-resolved ligand is not absent,
+            # and saying otherwise would contradict the row `rows_for` just built.
+            if not self.has(lg) and lg not in via_mirror:
                 if lg not in absent:
                     absent.append(lg)
                 unusable_rows[i] = True
@@ -395,18 +407,75 @@ class FeatureSet:
             "n_complete": sum(not u for u in unusable_rows),
             "blank_columns": dict(sorted(blank_columns.items(),
                                          key=lambda kv: -kv[1])),
+            # Never silent: folding is exact for reflection-invariant descriptors
+            # but it is still a substitution, and a report that hides it is worse
+            # than one that loses the ligand.
+            "resolved_via_mirror": via_mirror,
+            "n_resolved_via_mirror": len(via_mirror),
+            "handed_descriptors_blanked": (sorted(self.handed_columns())
+                                           if via_mirror else []),
         }
 
-    def rows_for(self, keys: Iterable[str]) -> pd.DataFrame:
-        """Descriptor rows in the given ligand order; missing ligands -> NaN row."""
+    def handed_columns(self) -> list[str]:
+        """Descriptors whose value depends on the ligand's handedness."""
+        return [c for c in self.descriptor_columns if HANDED_DESCRIPTOR.search(c)]
+
+    def resolve(self, keys: Iterable[str]) -> tuple[list[int], dict[str, str]]:
+        """Row index per key, plus the ligands that were found via their mirror.
+
+        BUNNY stores one enantiomer per constitution - 436 of its 440 chiral
+        entries have no mirror image in the library - because achiral scalar
+        descriptors are identical for both, so storing both would be redundant.
+        The experimental sheets, however, record the configuration that actually
+        went in the flask. Exact matching therefore reports a ligand as *absent*
+        when the library holds its mirror image, and on Case Study I that loses 4
+        of 17 ligands with no symptom beyond a smaller dataset.
+
+        So a miss falls back to the mirror image. For every descriptor that is
+        invariant under reflection this is exact rather than approximate. The
+        handedness-resolved ones are not, and `rows_for` blanks them.
+        """
+        _ = self.df
+        index = self._index or {}
+        idx, via_mirror = [], {}
+        for k in keys:
+            j = index.get(k, -1)
+            if j < 0 and k:
+                mirror = stereo.mirror_smiles(k)
+                if mirror and mirror != k and mirror in index:
+                    j = index[mirror]
+                    via_mirror[k] = mirror
+            idx.append(j)
+        return idx, via_mirror
+
+    def rows_for(self, keys: Iterable[str],
+                 fold_enantiomers: bool = True) -> pd.DataFrame:
+        """Descriptor rows in the given ligand order; missing ligands -> NaN row.
+
+        `fold_enantiomers` lets a ligand be served by its mirror image, which is
+        what makes the BUNNY libraries usable at all (see `resolve`). Set it False
+        to see coverage under exact matching only.
+        """
+        keys = list(keys)
         df, cols = self.df, self.descriptor_columns
-        idx = [self._index.get(k, -1) for k in keys]
+        if fold_enantiomers:
+            idx, via_mirror = self.resolve(keys)
+        else:
+            idx, via_mirror = [(self._index or {}).get(k, -1) for k in keys], {}
         out = pd.DataFrame(np.nan, index=range(len(idx)),
                            columns=[f"{self.key}::{c}" for c in cols])
         present = [(i, j) for i, j in enumerate(idx) if j >= 0]
         if present:
             src = df.loc[[j for _, j in present], cols].to_numpy(dtype=float)
             out.iloc[[i for i, _ in present], :] = src
+        # A mirror-resolved row cannot carry the handed descriptors, so they go
+        # back to NaN and the ordinary "missing descriptor" handling takes over -
+        # dropped by default, never quietly imputed.
+        handed = [f"{self.key}::{c}" for c in self.handed_columns()]
+        if via_mirror and handed:
+            rows = [i for i, k in enumerate(keys) if k in via_mirror]
+            out.loc[rows, handed] = np.nan
+        out.attrs["resolved_via_mirror"] = via_mirror
         return out
 
 
@@ -567,6 +636,9 @@ def coverage(ligands: list[str], set_keys: list[str],
             "label": fs.summary()["label"],
             "layout": fs.layout,
             "n_covered": c["n_complete"],
+            "n_resolved_via_mirror": c["n_resolved_via_mirror"],
+            "resolved_via_mirror": c["resolved_via_mirror"],
+            "n_handed_descriptors_blanked": len(c["handed_descriptors_blanked"]),
             "n_missing": len(missing),
             "n_absent": len(c["absent"]),
             "n_partial": len(c["partial"]),
@@ -624,6 +696,8 @@ def build_matrix(ligands: list[str], set_keys: list[str],
     ligands, unreadable_query = as_keys(ligands)
     sets = [get_set(k) for k in set_keys]
     blocks = [fs.rows_for(ligands) for fs in sets]
+    folded = {fs.key: b.attrs.get("resolved_via_mirror", {})
+              for fs, b in zip(sets, blocks)}
     X = pd.concat(blocks, axis=1)
     X.insert(0, "ligand_smiles", ligands)
 
@@ -636,6 +710,14 @@ def build_matrix(ligands: list[str], set_keys: list[str],
                            for fs in sets for i in fs.quality_issues()],
         "descriptor_groups": {f"{fs.key}::{g}": [f"{fs.key}::{c}" for c in cols]
                               for fs in sets for g, cols in fs.groups().items()},
+        # Which ligands were served by their mirror image, and which descriptors
+        # that cost them. Exact for reflection-invariant descriptors; the handed
+        # ones are blank, so they drop out through the normal missing-value path.
+        "resolved_via_mirror": {k: v for k, v in folded.items() if v},
+        "n_resolved_via_mirror": sum(len(v) for v in folded.values()),
+        "handed_descriptors_blanked": sorted(
+            {f"{fs.key}::{c}" for fs in sets if folded.get(fs.key)
+             for c in fs.handed_columns()}),
         "n_ligands_in": len(ligands),
         "n_incomplete": int(incomplete.sum()),
         "dropped_ligands": X.loc[incomplete, "ligand_smiles"].tolist() if drop_incomplete else [],
