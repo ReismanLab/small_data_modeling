@@ -15,6 +15,7 @@ python-multipart>=0.0.9
 
 # figures, storage, IO
 matplotlib>=3.10
+bokeh>=3.4              # the interactive parity/projection plots, ligand on hover
 joblib>=1.5
 openpyxl>=3.1
 pyarrow>=14.0

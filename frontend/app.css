@@ -136,3 +136,29 @@ details summary { cursor: pointer; font-size: 13px; color: var(--blue); }
 details { margin-top: 8px; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 12px; }
+
+/* Ligand structures. A picture beside every SMILES, because a wrong structure
+   is obvious drawn and invisible as text. */
+.sgrid {
+  display: grid; gap: 10px; margin-top: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+}
+.sgrid figure {
+  margin: 0; padding: 6px; border: 1px solid var(--line); border-radius: 8px;
+  background: #fff; text-align: center;
+}
+.sgrid figure.unreadable { border-color: var(--red); background: var(--red-soft); }
+.sgrid figure img { width: 100%; height: auto; display: block; }
+.sgrid figcaption {
+  font-size: 11px; color: var(--muted); margin-top: 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+img.structure {
+  border: 1px solid var(--line); border-radius: 6px; background: #fff;
+  vertical-align: middle;
+}
+/* SMILES in a table cell: long, and never the thing being compared. */
+table.grid td.smiles {
+  max-width: 300px; font-family: ui-monospace, monospace; font-size: 11px;
+  color: var(--muted); overflow-wrap: anywhere;
+}

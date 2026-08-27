@@ -32,6 +32,14 @@ PATTERNS = {
     "reference": [r"reference", r"\bref\b", r"experiment", r"\bexp\b", r"notebook",
                   r"\beln\b", r"\bentry\b", r"\bdoi\b", r"\bsource\b"],
     "notes": [r"note", r"comment", r"remark", r"observation"],
+    # Columns that label *which experiment* a row belongs to. Carried through so
+    # leave-one-group-out has something to group by: a `rxn` or `batch` column
+    # used to be dropped here, which made that split impossible to configure
+    # however the interface asked for it.
+    "group": [r"\brxn\b", r"reaction", r"batch", r"substrate", r"solvent",
+              r"\bcondition", r"\bplate\b", r"series", r"campaign", r"\bpaper\b",
+              r"\bset\b", r"\bclass\b", r"\btype\b", r"\bgroup\b",
+              r"\bligand[_ ]?class\b"],
 }
 OUTCOME_KINDS = ("ee", "yield")
 
@@ -60,22 +68,29 @@ def _match(name: str, kind: str) -> bool:
 # --------------------------------------------------------------------------- #
 # reading
 # --------------------------------------------------------------------------- #
-def read_table(path: str | Path, sheet: str | int | None = None) -> tuple[pd.DataFrame, dict]:
-    """Read csv/tsv/xlsx into a dataframe plus a small record of how."""
+def read_table(path: str | Path, sheet: str | int | None = None,
+               header: int = 0) -> tuple[pd.DataFrame, dict]:
+    """Read csv/tsv/xlsx into a dataframe plus a small record of how.
+
+    `header` is the 0-based row holding the column names. It is not always row 0:
+    the BUNNY case-study sheets carry a numeric index row there, and reading them
+    with the default turns every column name into an integer. Recorded in `info`
+    so a run can say which row it believed.
+    """
     path = Path(path)
     ext = path.suffix.lower()
-    info: dict = {"filename": path.name, "extension": ext}
+    info: dict = {"filename": path.name, "extension": ext, "header_row": header}
 
     if ext in (".xlsx", ".xlsm", ".xls"):
         book = pd.ExcelFile(path)
         info["sheets"] = list(book.sheet_names)
         chosen = sheet if sheet is not None else book.sheet_names[0]
-        df = book.parse(chosen)
+        df = book.parse(chosen, header=header)
         info["sheet_used"] = str(chosen)
         info["reader"] = "pandas.ExcelFile.parse"
     else:
         sep = "\t" if ext in (".tsv", ".tab") else None
-        df = pd.read_csv(path, sep=sep, engine="python")
+        df = pd.read_csv(path, sep=sep, engine="python", header=header)
         info["reader"] = "pandas.read_csv"
         info["separator"] = sep or "sniffed"
 
@@ -96,7 +111,7 @@ def _numeric_share(s: pd.Series) -> float:
 def detect_columns(df: pd.DataFrame) -> dict:
     """Guess the role of each column. Names first, then content as tie-breaker."""
     result: dict = {"ligand": None, "ee": None, "yield": None,
-                    "ligand_name": None, "reference": [], "notes": [],
+                    "ligand_name": None, "reference": [], "notes": [], "group": [],
                     "candidates": {}, "evidence": {}}
 
     # -- ligand column: prefer the one whose values actually parse as SMILES -- #
@@ -136,6 +151,21 @@ def detect_columns(df: pd.DataFrame) -> dict:
             result["reference"].append(col)
         elif _match(col, "notes"):
             result["notes"].append(col)
+        elif _match(col, "group"):
+            result["group"].append(col)
+
+    # Content, not just names: any remaining column that reads as a label rather
+    # than a measurement - a handful of repeated values, not numbers - is a
+    # plausible grouping variable, whatever it is called. Guessing vocabulary
+    # alone would miss `Ar`, `entry_type` or a column named after a substrate.
+    labelled = used | {result["ligand_name"]} | set(result["reference"]) \
+        | set(result["notes"]) | set(result["group"])
+    for col in df.columns:
+        if col in labelled or _numeric_share(df[col]) > 0.8:
+            continue
+        n_unique = df[col].astype(str).nunique(dropna=True)
+        if 2 <= n_unique < len(df):
+            result["group"].append(col)
 
     numeric_extra = [c for c in df.columns
                      if c not in used and _numeric_share(df[c]) > 0.8]
@@ -317,7 +347,8 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
     for kind in OUTCOME_KINDS:
         if mapping.get(kind):
             out[kind] = pd.to_numeric(df[mapping[kind]], errors="coerce")
-    for col in mapping.get("reference", []) + mapping.get("notes", []):
+    for col in (mapping.get("reference", []) + mapping.get("notes", [])
+                + mapping.get("group", [])):
         if col in df.columns:
             out[col] = df[col]
     for col in mapping.get("keep_numeric", []):

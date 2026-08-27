@@ -9,11 +9,12 @@ import traceback
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (cache, chem, features, featurestore, ingest, modeling, pipeline,
-               plots, runtime, sessions, store, validity, workflows)
+from . import (cache, chem, depict, export, features, featurestore, ingest,
+               modeling, pipeline, plots, runtime, sessions, store, validity,
+               workflows)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable
 
@@ -139,6 +140,41 @@ def get_session(session_id: str):
 # --------------------------------------------------------------------------- #
 # 2. feature databases
 # --------------------------------------------------------------------------- #
+@app.get("/api/depict")
+def depict_one(smiles: str, width: int = 260, height: int = 200,
+               highlight: str | None = None):
+    """One ligand as SVG. Always 200: an unreadable structure draws a note."""
+    return Response(depict.svg(smiles, width, height, highlight),
+                    media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/sessions/{session_id}/structures")
+def session_structures(session_id: str, width: int = 210, height: int = 165,
+                       limit: int = 400):
+    """Structures for the ligands in an uploaded table, in table order.
+
+    A table of SMILES cannot be checked by eye; a page of structures can. This
+    is where a stripped stereocentre or a pasted-in wrong ligand shows up.
+    """
+    s = _clean(session_id)
+    ligands = s["ligands"]
+    names = (s.get("ligand_names") or s.get("names")
+             or [None] * len(ligands))
+    return ok(depict.gallery(ligands, names, width, height, limit))
+
+
+@app.get("/api/sessions/{session_id}/group-columns")
+def session_group_columns(session_id: str):
+    """Columns usable for leave-one-group-out, with their values.
+
+    Without this the interface had no way to name the column, so choosing that
+    split sent an empty one and the run died partway through.
+    """
+    _clean(session_id)                     # 409 if the mapping is unconfirmed
+    return ok(sessions.group_column_candidates(session_id))
+
+
 @app.get("/api/features")
 def feature_catalog():
     return ok({"feature_sets": features.catalog(),
@@ -357,6 +393,13 @@ def plot(run_id: str, kind: str, candidate_id: str | None = None,
     return FileResponse(path, media_type="image/png")
 
 
+@app.get("/api/runs/{run_id}/interactive")
+def interactive_parity(run_id: str, candidate_id: str | None = None):
+    """Predicted vs measured, with the ligand on hover. See interactive.py."""
+    from . import interactive
+    return ok(interactive.parity(RUNS_DIR / _safe_id("run", run_id), candidate_id))
+
+
 @app.get("/api/runs/{run_id}/table")
 def run_table(run_id: str, which: str = "modelling_table"):
     if which not in ("modelling_table", "descriptor_matrix"):
@@ -411,6 +454,47 @@ def predict(folder: str, body: dict):
 # --------------------------------------------------------------------------- #
 # 6. cache
 # --------------------------------------------------------------------------- #
+@app.post("/api/models/{folder}/predict-export")
+def predict_export(folder: str, body: dict):
+    """The same prediction as /predict, as an .xlsx that explains itself."""
+    result = predict(folder, body)
+    # `ok()` returns the payload as the whole body, not nested under a key.
+    payload = json.loads(result.body) if hasattr(result, "body") else result
+    meta = store.get_saved(folder)
+    blob = export.predictions_workbook(
+        meta, payload, with_structures=bool(body.get("with_structures", True)))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{folder}_predictions") + ".xlsx"
+    return Response(
+        blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.post("/api/models/{folder}/projection")
+def model_projection(folder: str, body: dict):
+    """Ligand space in 2D: measured as opaque squares, candidates as circles.
+
+    Uses only the descriptors the model actually selected, so the picture is the
+    space the model sees rather than the whole library.
+    """
+    from . import interactive
+
+    meta = store.get_saved(folder)
+    feats = meta["features"]
+    measured_ligands = (meta["training_data"].get("measured_ligands")
+                        or meta["training_data"]["train_ligands"])
+    candidates = body.get("ligands")
+    if not candidates:
+        candidates = features.virtual_space(meta["feature_sets"],
+                                           measured_ligands)["candidates"]
+    Xm, _ = features.build_matrix(measured_ligands, meta["feature_sets"],
+                                  drop_incomplete=False)
+    Xc, _ = features.build_matrix(candidates, meta["feature_sets"],
+                                  drop_incomplete=False)
+    return ok(interactive.projection(Xm, Xc, feats,
+                                     outcome_label=meta.get("outcome", "outcome")))
+
+
 @app.get("/api/cache")
 def cache_stats():
     return ok(cache.stats())

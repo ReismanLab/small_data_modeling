@@ -42,7 +42,11 @@ def create(upload_path: Path, original_name: str, sheet: str | None = None) -> d
     mapping = {k: detected.get(k) for k in
                ("ligand", "ee", "yield", "ligand_name")} | \
               {"reference": detected.get("reference", []),
-               "notes": detected.get("notes", [])}
+               "notes": detected.get("notes", []),
+               # "group" belongs here too: without it the rxn/batch columns
+               # detection just found were thrown away at upload, so
+               # leave-one-group-out had nothing to offer however it was asked.
+               "group": detected.get("group", [])}
     issues, summary = ingest.validate(df, mapping)
 
     df.to_csv(d / "raw.csv", index=False)
@@ -94,6 +98,53 @@ def clean_table(session_id: str) -> pd.DataFrame:
     return pd.read_csv(p)
 
 
+# Bookkeeping columns the pipeline adds or consumes; never a grouping variable.
+_NOT_A_GROUP = {"ligand_smiles", "ligand_input", "source_row", "n_replicates"}
+
+
+def group_column_candidates(session_id: str) -> dict:
+    """Columns that could serve as the group for leave-one-group-out.
+
+    A usable group column has at least two distinct values and fewer than one per
+    row - a column with a unique value per row holds out a single row, and a
+    constant column holds out everything. Returns the values too, so the
+    interface can offer them instead of asking the user to type one.
+    """
+    table = clean_table(session_id)
+    outcomes = set(get(session_id).get("clean", {}).get("available_outcomes") or [])
+    candidates = []
+    for col in table.columns:
+        if col in _NOT_A_GROUP or col in outcomes:
+            continue
+        # A float column is a measurement, not a label: `yield` has two dozen
+        # distinct values and grouping by them means nothing.
+        if pd.api.types.is_float_dtype(table[col]):
+            continue
+        vals = table[col].dropna()
+        counts = vals.astype(str).value_counts()
+        if not (2 <= len(counts) < len(table)):
+            continue
+        candidates.append({
+            "column": col,
+            "n_groups": int(len(counts)),
+            "values": [{"value": str(v), "n_rows": int(c)}
+                       for v, c in counts.items()][:50],
+            "largest_value": str(counts.index[0]),
+        })
+    candidates.sort(key=lambda c: c["n_groups"])
+    return {
+        "candidates": candidates,
+        "n_rows": int(len(table)),
+        "columns_examined": [c for c in table.columns if c not in _NOT_A_GROUP],
+        "advice": ("" if candidates else
+                   "No column in this table can group the rows. Leave-one-group-out "
+                   "needs a column such as reaction, batch, paper or substrate, with "
+                   "at least two values and more than one row per value. Add one to "
+                   "your file and upload it again - columns that are neither the "
+                   "ligand nor an outcome are carried through untouched."),
+    }
+
+
 def set_mapping(session_id: str, mapping: dict,
                 replicate_policy: str = "mean") -> dict:
     """Apply a user-corrected mapping, re-validate, and build the tidy table."""
@@ -107,7 +158,10 @@ def set_mapping(session_id: str, mapping: dict,
     for key in ("ligand", "ee", "yield", "ligand_name"):
         if key in mapping:
             merged[key] = mapping[key] or None
-    for key in ("reference", "notes", "keep_numeric"):
+    # "group" is here so a detected rxn/batch column survives a user-confirmed
+    # mapping. It was omitted, so confirming the mapping silently discarded the
+    # only columns leave-one-group-out could have used.
+    for key in ("reference", "notes", "keep_numeric", "group"):
         if key in mapping and mapping[key] is not None:
             merged[key] = list(mapping[key])
         merged.setdefault(key, [])

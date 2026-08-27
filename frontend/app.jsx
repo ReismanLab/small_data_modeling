@@ -21,6 +21,110 @@ const post = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || 
 const num = (v, d = 3) => (v === null || v === undefined ? "-" : Number(v).toFixed(d));
 
 /* --------------------------------------------------------------- widgets --- */
+
+/* A structure beside its SMILES. A pasted-in wrong ligand or a stereocentre
+   that got stripped is obvious in a picture and invisible in text, which is the
+   whole reason these appear next to every ligand list. */
+function Structure({ smiles, width = 150, height = 115, highlight }) {
+  if (!smiles) return <span className="muted">-</span>;
+  const q = new URLSearchParams({ smiles, width, height });
+  if (highlight) q.set("highlight", highlight);
+  return <img className="structure" alt={smiles} title={smiles}
+    width={width} height={height} src={`/api/depict?${q.toString()}`} />;
+}
+
+function StructureGrid({ items, note }) {
+  if (!items) return null;
+  return (
+    <>
+      {note && <p className="muted">{note}</p>}
+      <div className="sgrid">
+        {items.map((it, i) => (
+          <figure key={i} className={it.canonical ? "" : "unreadable"}>
+            <img src={`data:image/svg+xml;utf8,${encodeURIComponent(it.svg)}`}
+              alt={it.smiles} />
+            <figcaption title={it.smiles}>
+              {it.label || it.smiles}
+              {!it.canonical && <span className="tag fail">unreadable</span>}
+            </figcaption>
+          </figure>))}
+      </div>
+    </>
+  );
+}
+
+/* Bokeh ships a <script> plus a target <div>. React will not execute a script
+   that arrives through innerHTML, so the script element is rebuilt for real -
+   and Bokeh's own JS is fetched once per page, not once per plot. */
+let bokehReady = null;
+function loadBokeh(resources) {
+  if (bokehReady) return bokehReady;
+
+  /* Strictly one after another, in the order Bokeh lists them. The core bundle
+     comes first and the plugins (bokeh-gl, bokeh-widgets, bokeh-tables) register
+     themselves against it, so loading them in parallel fails with
+     "Cannot find Bokeh 3.9.2. You have to load it prior to loading plugins." */
+  const one = (src) => new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src; el.crossOrigin = "anonymous";
+    el.onload = resolve;
+    el.onerror = () => reject(new Error(
+      "Bokeh could not be fetched from the CDN. The interactive plots need "
+      + "internet access on first load; the static plots do not."));
+    document.head.appendChild(el);
+  });
+
+  bokehReady = (async () => {
+    if (window.Bokeh) return;
+    if (!resources.js.length) throw new Error("Bokeh reported no scripts to load");
+    for (const src of resources.js) await one(src);
+  })().catch(e => { bokehReady = null; throw e; });   // let a retry try again
+  return bokehReady;
+}
+
+function BokehBox({ path, body, caption, reloadKey }) {
+  const [state, setState] = useState({ loading: true });
+  const host = useRef(null);
+
+  useEffect(() => {
+    let dead = false;
+    setState({ loading: true });
+    (body ? post(path, body) : api(path))
+      .then(async d => {
+        await loadBokeh(d.resources);
+        if (!dead) setState({ payload: d });
+      })
+      .catch(e => { if (!dead) setState({ error: e.message }); });
+    return () => { dead = true; };
+  }, [path, reloadKey, JSON.stringify(body || {})]);
+
+  useEffect(() => {
+    const d = state.payload;
+    if (!d || !host.current) return;
+    host.current.innerHTML = d.div;
+    const sc = document.createElement("script");
+    sc.type = "text/javascript";
+    sc.text = d.script.replace(/<\/?script[^>]*>/g, "");
+    host.current.appendChild(sc);
+  }, [state.payload]);
+
+  if (state.error) return <div className="issue warning"><b>{state.error}</b></div>;
+  if (state.loading) return <p className="muted">Building the interactive plot...</p>;
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div ref={host} />
+      {caption && <div className="muted" style={{ marginTop: 4 }}>{caption}</div>}
+      {state.payload && state.payload.variance_explained &&
+        <div className="muted">
+          Projection fitted on the {state.payload.n_measured} measured ligands only,
+          using {state.payload.descriptors.length} descriptor(s) from the model;
+          the {state.payload.n_candidates} library candidates are pushed through it.
+          A candidate far from the squares is a ligand the model must extrapolate to.
+        </div>}
+    </div>
+  );
+}
+
 function Err({ e, onClose }) {
   if (!e) return null;
   return <div className="err"><b>Something went wrong.</b> {String(e)}
@@ -72,6 +176,47 @@ function Table({ columns, rows, limit = 12 }) {
 }
 
 /* ---------------------------------------------------------- step 1: data --- */
+/* (a) The uploaded table, drawn. This is the cheapest check in the app: the
+   ligand you meant to type is either on the screen or it is not. */
+function SessionStructures({ session, setError }) {
+  const [gal, setGal] = useState(null);
+  const [open, setOpen] = useState(false);
+  const id = session && session.session_id;
+
+  useEffect(() => { setGal(null); setOpen(false); }, [id]);
+  const show = async () => {
+    setOpen(true);
+    if (!gal) {
+      try { setGal(await api(`/api/sessions/${id}/structures?limit=400`)); }
+      catch (e) { setError(e.message); setOpen(false); }
+    }
+  };
+  if (!id) return null;
+  return (
+    <div className="card">
+      <div className="spread">
+        <h2>Structures</h2>
+        {!open && <button className="ghost" onClick={show}>Draw the ligands</button>}
+      </div>
+      <p className="hint">Every ligand in the table, drawn from its SMILES with
+        (R)/(S) labels. Check these before anything else: the sign of ee depends on
+        the configuration, so a stereocentre lost in transcription changes the
+        answer rather than breaking the run.</p>
+      {open && !gal && <p className="muted">Drawing...</p>}
+      {gal && <>
+        {gal.n_unreadable > 0 && <div className="issue warning">
+          <b>{gal.n_unreadable} structure(s) could not be drawn.</b>
+          <div className="fix">They are outlined in red below. An unreadable
+            structure has no descriptors either, so those rows will be dropped.</div>
+        </div>}
+        {gal.truncated && <p className="muted">Showing the first {gal.n_shown} of
+          {" "}{gal.n_total} ligands.</p>}
+        <StructureGrid items={gal.items} />
+      </>}
+    </div>
+  );
+}
+
 function StepData({ session, setSession, setError }) {
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -198,6 +343,8 @@ function StepData({ session, setSession, setError }) {
             The red items stop the pipeline. Fix them in your file and upload it again.
           </p>}
       </div>
+
+      <SessionStructures session={session} setError={setError} />
     </>
   );
 }
@@ -557,6 +704,69 @@ function defaultsFrom(catalog) {
   };
 }
 
+/* Leave-one-group-out needs to be told which column holds the group. There was
+   no way to say so, so the split was always sent with an empty column and the run
+   died partway through with "needs an existing group_column". */
+function GroupColumnPicker({ session, spec, setSpec }) {
+  const [info, setInfo] = useState(null);
+  const [err, setErr] = useState(null);
+  const id = session && session.session_id;
+  const chosen = spec.leave_group_out || {};
+
+  useEffect(() => {
+    if (!id) return;
+    api(`/api/sessions/${id}/group-columns`)
+      .then(setInfo).catch(e => setErr(e.message));
+  }, [id]);
+
+  const set = (patch) => setSpec({ ...spec,
+    leave_group_out: { ...chosen, ...patch } });
+
+  if (err) return <div className="issue warning"><b>{err}</b></div>;
+  if (!info) return <p className="muted" style={{ marginLeft: 30 }}>Looking for
+    columns that could group the rows...</p>;
+
+  if (!info.candidates.length) return (
+    <div className="issue warning" style={{ marginLeft: 30 }}>
+      <b>This table has no column that can group the rows.</b>
+      <div className="fix">{info.advice} Columns examined:{" "}
+        {info.columns_examined.join(", ") || "none"}. Until then, untick this
+        split - leaving it ticked will stop the run.</div>
+    </div>);
+
+  const col = info.candidates.find(c => c.column === chosen.group_column);
+  return (
+    <div className="row" style={{ marginLeft: 30, marginBottom: 10 }}>
+      <div><label className="field">Group by column</label>
+        <select value={chosen.group_column || ""}
+                onChange={e => set({ group_column: e.target.value,
+                                     held_out_value: "" })}>
+          <option value="">choose a column...</option>
+          {info.candidates.map(c => (
+            <option key={c.column} value={c.column}>
+              {c.column} ({c.n_groups} groups)</option>))}
+        </select>
+      </div>
+      <div><label className="field">Hold out which value</label>
+        <select value={chosen.held_out_value || ""}
+                onChange={e => set({ held_out_value: e.target.value })}
+                disabled={!col}>
+          <option value="">largest group{col ? ` (${col.largest_value})` : ""}</option>
+          {(col ? col.values : []).map(v => (
+            <option key={v.value} value={v.value}>
+              {v.value} - {v.n_rows} row{v.n_rows === 1 ? "" : "s"}</option>))}
+        </select>
+      </div>
+      <p className="hint" style={{ flex: 1, minWidth: 240 }}>
+        Every row with that value is held out. If the column varies within a
+        ligand - a ligand run in two reactions - that ligand appears on both
+        sides. That is the intended question for leave-one-reaction-out, and the
+        run records it, but the score is then not a test on unseen ligands.
+      </p>
+    </div>
+  );
+}
+
 function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
 
@@ -567,6 +777,10 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
   };
   const combos = spec.splits.length * spec.preprocessing.length * spec.selection.length;
   const outcomes = (session.clean && session.clean.available_outcomes) || [];
+  // Do not let the run start at all if leave-one-group-out has no column: it
+  // would fail at the split, after the descriptor matrix had been built.
+  const lgoIncomplete = spec.splits.includes("leave_group_out") &&
+    !((spec.leave_group_out || {}).group_column || "");
 
   if (outcomes.length === 0) return (
     <div className="card">
@@ -623,8 +837,12 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
       <div className="card">
         <h3>Train / test splitting</h3>
         {catalog.splits.map(s => (
-          <Pick key={s.key} on={spec.splits.includes(s.key)} label={s.label}
-                desc={s.description} onClick={() => toggleList("splits", s.key)} />
+          <React.Fragment key={s.key}>
+            <Pick on={spec.splits.includes(s.key)} label={s.label}
+                  desc={s.description} onClick={() => toggleList("splits", s.key)} />
+            {s.key === "leave_group_out" && spec.splits.includes(s.key) &&
+              <GroupColumnPicker session={session} spec={spec} setSpec={setSpec} />}
+          </React.Fragment>
         ))}
       </div>
 
@@ -682,6 +900,22 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
               onChange={e => setSpec({ ...spec, thresholds: { ...spec.thresholds,
                 min_cv_r2: +e.target.value } })} /></div>
         </div>}
+        <div className="row" style={{ marginTop: 10 }}>
+          <div><label className="field">Descriptors per model, at most</label>
+            <input type="number" min="1" max="40" placeholder="auto"
+              value={spec.max_descriptors ?? ""}
+              onChange={e => setSpec({ ...spec,
+                max_descriptors: e.target.value === "" ? null : +e.target.value })} />
+          </div>
+          <p className="hint" style={{ flex: 1, minWidth: 260 }}>
+            Leave blank for one descriptor per three training rows - the default
+            guard against fitting noise. That guard is why every model tends to
+            report the same number of descriptors: with 17 training ligands the
+            limit is 5, and it overrides each selector&rsquo;s own setting. Raising
+            it is allowed and recorded, but the fit statistics get less trustworthy
+            as you do.
+          </p>
+        </div>
         <Pick on={spec.use_cache}
           onClick={() => setSpec({ ...spec, use_cache: !spec.use_cache })}
           label="Reuse cached results"
@@ -692,11 +926,16 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
       <div className="card">
         <div className="spread">
           <div className="muted">
+            {lgoIncomplete && <div className="issue warning" style={{ marginBottom: 8 }}>
+              <b>Leave a group out has no column chosen.</b>
+              <div className="fix">Pick one above, or untick that split.</div>
+            </div>}
             {combos} workflow{combos === 1 ? "" : "s"} x {spec.models.length} model
             famil{spec.models.length === 1 ? "y" : "ies"} will be searched.
           </div>
           <button className="primary" onClick={goNext}
-            disabled={!combos || !spec.models.length || !outcomes.includes(spec.outcome)}>
+            disabled={!combos || !spec.models.length ||
+                      !outcomes.includes(spec.outcome) || lgoIncomplete}>
             Estimate the time
           </button>
         </div>
@@ -711,7 +950,12 @@ function expandWorkflows(spec) {
   for (const s of spec.splits)
     for (const p of spec.preprocessing)
       for (const f of spec.selection)
-        out.push({ split: s, split_params: {}, preprocessing: p,
+        out.push({ split: s,
+                   // per-split settings, not a shared blank: leave_group_out
+                   // cannot run without being told its column
+                   split_params: s === "leave_group_out"
+                     ? { ...(spec.leave_group_out || {}) } : {},
+                   preprocessing: p,
                    selection: f, selection_params: {} });
   return out;
 }
@@ -724,6 +968,7 @@ function toRunSpec(spec, featureSets, drop) {
     refine: spec.refine, validate: spec.validate,
     n_validated: spec.n_validated, n_permutations: spec.n_permutations,
     thresholds: spec.thresholds, use_cache: spec.use_cache,
+    max_descriptors: spec.max_descriptors ?? null,
   };
 }
 
@@ -835,9 +1080,14 @@ function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
 function ModelCard({ res, model, runId, onSaved, setError }) {
   const [open, setOpen] = useState(model.rank === 1);
   const [plot, setPlot] = useState("parity");
+  const [interactive, setInteractive] = useState(false);
   const [name, setName] = useState("");
   const v = model.validity;
   const eq = model.coefficients;
+  // the selection record for the workflow this candidate came from, so the card
+  // can explain its own descriptor count rather than leaving it a mystery
+  const sel = ((res.workflows || []).find(w => w.workflow_id === model.workflow_id)
+               || {}).selection;
 
   const save = async () => {
     try {
@@ -867,11 +1117,44 @@ function ModelCard({ res, model, runId, onSaved, setError }) {
       </div>
 
       <div className="metrics">
-        <div className="metric"><b>{num(model.cv_r2, 2)}</b>
-          <span>cross-validated R2</span></div>
+        {/* Lead with the honest number. Where descriptor swapping fired, the
+            model's own cv_r2 is the maximum of the swaps it tried, so the
+            procedure-level estimate from before refinement is the one to read. */}
+        <div className="metric">
+          <b>{num(model.cv_r2_nested_before_refinement ?? model.cv_r2, 2)}</b>
+          <span title="Out-of-fold R2 with folds grouped by ligand and the
+preprocessing and descriptor selection refitted inside every fold. Choosing
+descriptors once on the whole training set and then cross-validating those same
+rows scored a pure-noise outcome at about +0.5, so that shortcut is gone.">
+            cross-validated R2 (nested)</span></div>
+        {model.cv_r2_is_optimised &&
+          <div className="metric"><b>{num(model.cv_r2, 2)}</b>
+            <span title="After descriptor swapping. The swap search picks the best
+of many combinations by this very score, from outside the cross-validation loop,
+so it is an optimum rather than an estimate of accuracy.">
+              after swaps (optimised)</span></div>}
+        {model.cv_r2_selection_outside !== null &&
+         model.cv_r2_selection_outside !== undefined &&
+          <div className="metric">
+            <b>{num(model.cv_r2_selection_outside, 2)}</b>
+            <span title="The same folds, but scored on descriptors chosen using
+every training row - what this app reported before, and what most published CV
+numbers are. Kept so older runs stay comparable; the gap is the cost of the
+shortcut.">CV R2 if selection sat outside</span></div>}
         <div className="metric">
           <b>{num(model.test ? (model.test.q2_external ?? model.test.r2) : null, 2)}</b>
-          <span>hold-out R2</span></div>
+          <span title="R2 on the held-out ligands referenced to the TRAINING mean
+(external Q2). This is the statistic the verdict uses.">hold-out Q2 (vs training mean)</span></div>
+        {/* Both, side by side, because on real data they have differed by 0.63 -
+            one saying the model explains 40% of the variance and the other that it
+            is worse than predicting the average. Showing one and plotting the other
+            is how that went unnoticed. This is also the one comparable with a
+            published R2_test, since sklearn's r2_score references the test mean. */}
+        <div className="metric">
+          <b>{num(model.test ? model.test.r2 : null, 2)}</b>
+          <span title="R2 on the held-out ligands referenced to the TEST SET's own
+mean - what sklearn's r2_score reports, so this is the number comparable with a
+published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test mean)</span></div>
         <div className="metric"><b>{num(model.cv && model.cv.rmse, 1)}</b>
           <span>CV RMSE</span></div>
         <div className="metric">
@@ -881,11 +1164,54 @@ function ModelCard({ res, model, runId, onSaved, setError }) {
           <span>ligands per descriptor</span></div>
       </div>
       <p className="hint">{v.summary}</p>
+      {model.cv_r2_is_optimised &&
+        <div className="issue info">
+          <b>Descriptor swapping raised this model&rsquo;s CV R2 from
+            {" "}{num(model.cv_r2_nested_before_refinement, 3)} to
+            {" "}{num(model.cv_r2, 3)}.</b>
+          <div className="fix">That search chooses among descriptor combinations
+            using cross-validated R2, from outside the cross-validation loop, so
+            the higher figure is an optimum and not an estimate of accuracy.
+            Nesting the folds cannot fix a search that sits outside them. Judge
+            this model on the hold-out and the y-randomisation p-value.</div>
+        </div>}
+      {model.cv && model.cv.grouped_by_ligand === false && res.grouping &&
+       res.grouping.n_ligands < res.grouping.n_rows &&
+        <div className="issue warning">
+          <b>The cross-validation folds are not grouped by ligand.</b>
+          <div className="fix">This dataset has {res.grouping.n_rows} rows for
+            {" "}{res.grouping.n_ligands} ligands, so a fold can hold out one row
+            of a ligand while training on another - identical descriptors, so the
+            model is partly recalling an answer. Average the replicates, or report
+            this score as optimistic.</div>
+        </div>}
+      {model.test && model.test.q2_external !== null &&
+       model.test.q2_external !== undefined && model.test.r2 !== null &&
+       Math.abs(model.test.q2_external - model.test.r2) > 0.1 &&
+        <div className="issue warning">
+          <b>The two hold-out figures disagree by
+            {" "}{num(Math.abs(model.test.q2_external - model.test.r2), 2)}.</b>
+          <div className="fix">Both are legitimate and both are shown above.
+            Q2 is referenced to the training mean and is what the verdict uses;
+            R2 is referenced to the held-out set&rsquo;s own mean, which is what
+            <code>r2_score</code> reports and therefore what a published
+            R2_test is. A gap this size means the held-out ligands are not
+            centred like the training set - usually too few of them, or a split
+            that put the extremes on one side. Judge the model on the harsher
+            number.</div>
+        </div>}
 
       {open && <>
         <h3>Descriptors used</h3>
         <div>{model.features.map(f =>
           <span className="tag" key={f}>{f.split("::").pop()}</span>)}</div>
+        {sel && sel.max_descriptors !== undefined &&
+          <p className="hint">{model.n_features} of at most {sel.max_descriptors}
+            {" "}allowed - {sel.max_descriptors_reason}.
+            {(sel.dropped_to_respect_cap || []).length > 0 &&
+              ` ${sel.dropped_to_respect_cap.length} descriptor(s) the selector
+                would have kept were dropped to respect it.`}
+            {" "}Change it on the Workflows step.</p>}
         {equation && <pre className="eq">{equation}</pre>}
         {model.importances && <pre className="eq">{Object.entries(model.importances)
           .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
@@ -922,8 +1248,16 @@ function ModelCard({ res, model, runId, onSaved, setError }) {
             <option value="descriptor_correlation">descriptor correlation</option>
             <option value="refinement_trials">descriptor swaps</option>
           </select>
+          {plot === "parity" &&
+            <Pick on={interactive} onClick={() => setInteractive(!interactive)}
+              label="Interactive"
+              desc="Hover a point to see which ligand it is, with its structure.
+                    Click a legend entry to hide that set." />}
         </div>
-        <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />
+        {plot === "parity" && interactive
+          ? <BokehBox path={`/api/runs/${runId}/interactive?candidate_id=${model.candidate_id}`}
+              caption="Hover for the ligand and its structure; the legend toggles each set." />
+          : <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />}
 
         <h3>Keep this model</h3>
         <div className="row">
@@ -1039,6 +1373,9 @@ function Library({ setError, openRun }) {
   const [models, setModels] = useState([]);
   const [cacheInfo, setCacheInfo] = useState(null);
   const [pred, setPred] = useState(null);
+  const [screened, setScreened] = useState(null);
+  const [projecting, setProjecting] = useState(null);
+  const [drawn, setDrawn] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
@@ -1049,10 +1386,31 @@ function Library({ setError, openRun }) {
   useEffect(() => { load(); }, []);
 
   const screen = async (folder) => {
-    setBusy(true); setPred(null);
+    setBusy(true); setPred(null); setProjecting(null); setScreened(folder);
     try { setPred(await post(`/api/models/${folder}/predict`,
       { use_virtual_space: true })); }
     catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  /* The workbook is a file, not JSON, so it cannot go through api(). */
+  const download = async (folder) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/models/${folder}/predict-export`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ use_virtual_space: true, with_structures: true }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${folder}_predictions.xlsx`;
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(a.href);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
 
   return (
@@ -1116,15 +1474,34 @@ function Library({ setError, openRun }) {
                 {" "}{d.current_version} now</b>
               <div className="fix">{d.message}</div>
             </div>))}
+          <div className="row" style={{ margin: "10px 0" }}>
+            <button className="ghost" onClick={() => setDrawn(!drawn)}>
+              {drawn ? "Hide the structures" : "Draw the structures"}</button>
+            <button className="ghost" disabled={busy}
+              onClick={() => download(screened)}>
+              Download as Excel, with its provenance</button>
+            <button className="ghost"
+              onClick={() => setProjecting(projecting ? null : screened)}>
+              {projecting ? "Hide the ligand space" : "Project the ligand space in 2D"}
+            </button>
+          </div>
+          <p className="hint">The workbook carries four sheets: the predictions with
+            each structure drawn, a <i>how_it_was_made</i> sheet naming the model, the
+            split, the descriptor databases and their versions, the fitted equation,
+            and the descriptor values themselves. It is meant to still make sense to
+            someone reading it a year from now without this app.</p>
           <div className="scroll">
             <table className="grid">
-              <thead><tr><th>#</th><th>ligand</th><th>predicted {pred.model.outcome}</th>
+              <thead><tr><th>#</th>{drawn && <th>structure</th>}<th>ligand</th>
+                <th>predicted {pred.model.outcome}</th>
                 <th>uncertainty</th><th>inside the training range</th>
                 <th>already tested</th></tr></thead>
               <tbody>{pred.predictions.slice(0, 100).map((p, i) => (
                 <tr key={p.ligand_smiles}>
                   <td>{i + 1}</td>
-                  <td>{p.ligand_smiles}</td>
+                  {drawn && <td><Structure smiles={p.ligand_smiles}
+                    width={150} height={110} /></td>}
+                  <td className="smiles">{p.ligand_smiles}</td>
                   <td>{num(p.prediction, 1)}</td>
                   <td>{p.uncertainty === null ? "-" : num(p.uncertainty, 1)}</td>
                   <td>{p.within_training_range ? "yes"
@@ -1136,6 +1513,15 @@ function Library({ setError, openRun }) {
                 </tr>))}</tbody>
             </table>
           </div>
+          {pred.predictions.length > 100 &&
+            <p className="muted">Showing the first 100 of
+              {" "}{pred.predictions.length}. The Excel download has all of them.</p>}
+          {projecting && <>
+            <h3>The ligand space this model sees</h3>
+            <BokehBox path={`/api/models/${projecting}/projection`} body={{}}
+              caption="Opaque squares are the ligands you have measured; lighter
+                       circles are library ligands you could measure next." />
+          </>}
         </>}
       </div>
 
@@ -1167,6 +1553,8 @@ function App() {
     outcome: "ee", splits: [], preprocessing: [], selection: [],
     models: [], cv_folds: 5, seed: 0, n_best: 10, refine: true, validate: true,
     n_validated: 5, n_permutations: 50, use_cache: true,
+    max_descriptors: null,
+    leave_group_out: { group_column: "", held_out_value: "" },
     thresholds: { min_cv_r2: 0.4, min_test_r2: 0.3, max_p_value: 0.05,
                   min_samples_per_feature: 5 },
   });
