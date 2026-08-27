@@ -66,34 +66,127 @@ def _match(name: str, kind: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# where is the header?
+# --------------------------------------------------------------------------- #
+HEADER_SEARCH_ROWS = 8      # how far down the sheet to look for the names
+HEADER_PROBE_ROWS = 40      # how much of the data to judge a candidate on
+
+
+def _blank(v) -> bool:
+    return v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() == ""
+
+
+def _looks_like_names(row: pd.Series) -> bool:
+    """A row of column names is mostly filled in and does not repeat itself."""
+    cells = row.tolist()
+    filled = [str(c).strip() for c in cells if not _blank(c)]
+    if len(filled) < 2 or len(filled) < 0.5 * len(cells):
+        return False
+    return len(set(filled)) >= 0.9 * len(filled)
+
+
+def _is_number(v) -> bool:
+    return not _blank(v) and pd.notna(pd.to_numeric(pd.Series([v]),
+                                                    errors="coerce").iloc[0])
+
+
+def _header_likeness(probe: pd.DataFrame, row: int) -> int:
+    """How many columns look like "a name sitting above numbers" at this row.
+
+    This is what tells a real header from a row above it, and it deliberately
+    does not simply count numeric columns: any test of the data *below* a
+    candidate can only improve as the candidate moves down, so it would happily
+    slide past the real header. A name above a number is a property of the
+    boundary, so it peaks exactly at the header and falls away on either side.
+
+    A sheet with no numeric column at all scores 0 everywhere; the caller then
+    keeps the first plausible row, which is right.
+    """
+    if row + 1 >= len(probe):
+        return 0
+    above, below = probe.iloc[row], probe.iloc[row + 1]
+    return sum(1 for col in probe.columns
+               if not _blank(above[col]) and not _is_number(above[col])
+               and _is_number(below[col]))
+
+
+def detect_header_row(probe: pd.DataFrame,
+                      search: int = HEADER_SEARCH_ROWS) -> tuple[int, str]:
+    """Which row of a header-less read holds the column names, and why.
+
+    Row 0 is not always right: the BUNNY case-study sheets carry a numeric index
+    row above the names, and a title row above a table is just as common. Reading
+    such a sheet with the default gives columns called '0', '7', '11' and a first
+    data row of literal strings — the ligand column then holds the word
+    "ligand_smiles", ee is not detected at all, and the user is left picking
+    columns by number.
+
+    Returns the 0-based row and a sentence naming the evidence, because a guess
+    the user cannot see is a guess they cannot correct.
+    """
+    rows = min(search, len(probe))
+    plausible = [i for i in range(rows) if _looks_like_names(probe.iloc[i])]
+    if not plausible:
+        return 0, (f"no row in the first {rows} looks like a row of column "
+                   f"names, so row 1 of the sheet was assumed")
+
+    first = plausible[0]
+    scores = {i: _header_likeness(probe, i) for i in plausible}
+    # Ties go to the earliest row: every row skipped is a row of data lost, so
+    # the header is assumed to be as high as the evidence allows.
+    best = max(plausible, key=lambda i: (scores[i], -i))
+    n_cols = int(probe.shape[1])
+    if best == first:
+        return best, f"row {best + 1} of the sheet holds the column names"
+    return best, (
+        f"row {best + 1} of the sheet holds the column names, not row "
+        f"{first + 1}: at row {best + 1}, {scores[best]} of {n_cols} columns are "
+        f"a name sitting above a column of numbers, against {scores[first]} at "
+        f"row {first + 1} — so the rows above are an index or title row")
+
+
+# --------------------------------------------------------------------------- #
 # reading
 # --------------------------------------------------------------------------- #
 def read_table(path: str | Path, sheet: str | int | None = None,
-               header: int = 0) -> tuple[pd.DataFrame, dict]:
+               header: int | str = "auto") -> tuple[pd.DataFrame, dict]:
     """Read csv/tsv/xlsx into a dataframe plus a small record of how.
 
-    `header` is the 0-based row holding the column names. It is not always row 0:
-    the BUNNY case-study sheets carry a numeric index row there, and reading them
-    with the default turns every column name into an integer. Recorded in `info`
-    so a run can say which row it believed.
+    `header` is the 0-based row holding the column names, or "auto" to work it
+    out (see `detect_header_row`). Whichever it was, `info` records the row, the
+    source ("detected" or "given") and the reason, so a run can say which row it
+    believed and the user can override it.
     """
     path = Path(path)
     ext = path.suffix.lower()
-    info: dict = {"filename": path.name, "extension": ext, "header_row": header}
+    probe_rows = HEADER_SEARCH_ROWS + HEADER_PROBE_ROWS
+    given = header != "auto"
+    reason = f"row {int(header) + 1} of the sheet, as you asked" if given else ""
+    info: dict = {"filename": path.name, "extension": ext}
 
     if ext in (".xlsx", ".xlsm", ".xls"):
         book = pd.ExcelFile(path)
         info["sheets"] = list(book.sheet_names)
         chosen = sheet if sheet is not None else book.sheet_names[0]
-        df = book.parse(chosen, header=header)
+        if not given:
+            header, reason = detect_header_row(
+                book.parse(chosen, header=None, nrows=probe_rows))
+        df = book.parse(chosen, header=int(header))
         info["sheet_used"] = str(chosen)
         info["reader"] = "pandas.ExcelFile.parse"
     else:
         sep = "\t" if ext in (".tsv", ".tab") else None
-        df = pd.read_csv(path, sep=sep, engine="python", header=header)
+        if not given:
+            header, reason = detect_header_row(
+                pd.read_csv(path, sep=sep, engine="python", header=None,
+                            nrows=probe_rows, dtype=object))
+        df = pd.read_csv(path, sep=sep, engine="python", header=int(header))
         info["reader"] = "pandas.read_csv"
         info["separator"] = sep or "sniffed"
 
+    info["header_row"] = int(header)
+    info["header_row_source"] = "given" if given else "detected"
+    info["header_row_reason"] = reason
     df.columns = [str(c).strip() for c in df.columns]
     df = df.dropna(axis=1, how="all").dropna(axis=0, how="all").reset_index(drop=True)
     info["n_rows"], info["n_columns"] = int(df.shape[0]), int(df.shape[1])

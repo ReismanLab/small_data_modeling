@@ -1134,6 +1134,123 @@ def test_leave_group_out_refuses_early_and_names_the_columns():
 
 
 # --------------------------------------------------------------------------- #
+# where the column names are
+# --------------------------------------------------------------------------- #
+def _write_rows(rows: list[list], tmp: Path) -> Path:
+    """A csv written row by row, so a header can be put anywhere - or nowhere."""
+    tmp.write_text("\n".join(",".join("" if v is None else str(v) for v in r)
+                              for r in rows) + "\n", encoding="utf-8")
+    return tmp
+
+
+def test_a_numeric_index_row_above_the_header_is_found(tmp_path=None):
+    """The BUNNY case-study sheets carry a numeric index row above the names.
+    Read at row 0 the columns are called '0', '7', '11', the first data row is
+    the names themselves, and the ligand column holds the word "ligand_smiles" -
+    so ee is not detected at all and the user has to guess a column by number.
+    That is exactly how this was reported."""
+    from backend import ingest
+    tmp = Path(tmp_path or Path(__file__).parent) / "_index_row.csv"
+    _write_rows([
+        [0, 1, 2, 3],
+        ["ligand_smiles", "yield", "ee", "ligand_class"],
+        ["CCO", 25, -61, "biim"],
+        ["CCN", 80, 44, "biox"],
+        ["CCC", 55, 12, "biox"],
+    ], tmp)
+    try:
+        df, info = ingest.read_table(tmp)
+        assert info["header_row"] == 1, info["header_row_reason"]
+        assert info["header_row_source"] == "detected"
+        assert list(df.columns) == ["ligand_smiles", "yield", "ee", "ligand_class"]
+        assert len(df) == 3, "the index row must not survive as data"
+        detected = ingest.detect_columns(df)
+        assert detected["ligand"] == "ligand_smiles"
+        assert detected["ee"] == "ee" and detected["yield"] == "yield"
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_an_ordinary_header_on_row_0_is_left_alone(tmp_path=None):
+    """The detection must not wander: moving the header down costs a row of real
+    data, so only a decisive gain counts. Most files are ordinary."""
+    from backend import ingest
+    tmp = Path(tmp_path or Path(__file__).parent) / "_plain.csv"
+    _write_rows([
+        ["ligand", "ee", "yield", "notes"],
+        ["CCO", 45, 80, "fine"],
+        ["CCN", -12, 60, None],
+        ["CCC", 3, 55, "slow"],
+    ], tmp)
+    try:
+        df, info = ingest.read_table(tmp)
+        assert info["header_row"] == 0, info["header_row_reason"]
+        assert list(df.columns) == ["ligand", "ee", "yield", "notes"]
+        assert len(df) == 3
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_a_text_entry_in_the_first_data_row_does_not_move_the_header(tmp_path=None):
+    """The obvious way to find the header — count how many columns below a
+    candidate are purely numeric — slides straight past it, because removing rows
+    can only make a column look cleaner. One ">99" in the first data row is
+    enough: the naive score then prefers row 1, which throws that row away and
+    names the columns 'CCO', '>99', '80'. The boundary test does not move."""
+    from backend import ingest
+    tmp = Path(tmp_path or Path(__file__).parent) / "_mixed_first_row.csv"
+    _write_rows([
+        ["ligand", "ee", "yield"],
+        ["CCO", ">99", 80],
+        ["CCN", -12, 60],
+        ["CCC", 3, 55],
+    ], tmp)
+    try:
+        df, info = ingest.read_table(tmp)
+        assert info["header_row"] == 0, info["header_row_reason"]
+        assert len(df) == 3, "the row holding '>99' must not be eaten as a header"
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_a_title_row_above_the_table_is_skipped(tmp_path=None):
+    """A one-cell title and a blank line above the names is the other common
+    shape. Neither row looks like column names, so neither is used as one."""
+    from backend import ingest
+    tmp = Path(tmp_path or Path(__file__).parent) / "_title.csv"
+    _write_rows([
+        ["Screening results, Table S15", None, None],
+        [None, None, None],
+        ["ligand", "ee", "yield"],
+        ["CCO", 45, 80],
+        ["CCN", -12, 60],
+    ], tmp)
+    try:
+        df, info = ingest.read_table(tmp)
+        assert info["header_row"] == 2, info["header_row_reason"]
+        assert list(df.columns) == ["ligand", "ee", "yield"]
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_an_explicit_header_row_is_obeyed_and_recorded(tmp_path=None):
+    """Detection can be wrong, so it has to be overridable - and the override
+    has to be visible, or the user cannot tell which row was believed."""
+    from backend import ingest
+    tmp = Path(tmp_path or Path(__file__).parent) / "_given.csv"
+    _write_rows([
+        ["ligand", "ee", "yield"],
+        ["CCO", 45, 80],
+        ["CCN", -12, 60],
+    ], tmp)
+    try:
+        _df, info = ingest.read_table(tmp, header=1)
+        assert info["header_row"] == 1 and info["header_row_source"] == "given"
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

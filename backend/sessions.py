@@ -28,16 +28,15 @@ def _dir(session_id: str) -> Path:
     return d
 
 
-def create(upload_path: Path, original_name: str, sheet: str | None = None) -> dict:
-    sid = new_id("ds")
-    d = SESSIONS_DIR / sid
-    (d / "upload").mkdir(parents=True, exist_ok=True)
-    # never trust a filename from a browser: strip any directory part
-    original_name = Path(str(original_name)).name or "uploaded_table.csv"
-    stored = d / "upload" / original_name
-    shutil.copy2(upload_path, stored)
+def _read_and_detect(d: Path, stored: Path, sheet: str | None,
+                     header_row: int | None) -> dict:
+    """Read the stored upload, detect the columns, and write raw.csv.
 
-    df, info = ingest.read_table(stored, sheet)
+    Shared by `create` and `reread` so that changing the sheet or the header row
+    goes through exactly the same detection as the first read.
+    """
+    df, info = ingest.read_table(
+        stored, sheet, header="auto" if header_row is None else int(header_row))
     detected = ingest.detect_columns(df)
     mapping = {k: detected.get(k) for k in
                ("ligand", "ee", "yield", "ligand_name")} | \
@@ -48,13 +47,9 @@ def create(upload_path: Path, original_name: str, sheet: str | None = None) -> d
                # leave-one-group-out had nothing to offer however it was asked.
                "group": detected.get("group", [])}
     issues, summary = ingest.validate(df, mapping)
-
     df.to_csv(d / "raw.csv", index=False)
-    state = {
-        "session_id": sid,
-        "created_utc": utc_now(),
-        "file": {**info, "original_name": original_name,
-                 "stored_at": str(stored), "sha256_16": file_hash(stored)},
+    return {
+        "file_info": info,
         "table_hash": frame_hash(df),
         "detected": detected,
         "mapping": mapping,
@@ -62,9 +57,65 @@ def create(upload_path: Path, original_name: str, sheet: str | None = None) -> d
         "issues": [i.dict() for i in issues],
         "summary": summary,
         "preview": _preview(df),
-        "history": [{"utc": utc_now(), "action": "upload",
-                     "detail": {"file": original_name, "rows": info["n_rows"]}}],
     }
+
+
+def create(upload_path: Path, original_name: str, sheet: str | None = None,
+           header_row: int | None = None) -> dict:
+    sid = new_id("ds")
+    d = SESSIONS_DIR / sid
+    (d / "upload").mkdir(parents=True, exist_ok=True)
+    # never trust a filename from a browser: strip any directory part
+    original_name = Path(str(original_name)).name or "uploaded_table.csv"
+    stored = d / "upload" / original_name
+    shutil.copy2(upload_path, stored)
+
+    read = _read_and_detect(d, stored, sheet, header_row)
+    info = read.pop("file_info")
+    state = {
+        "session_id": sid,
+        "created_utc": utc_now(),
+        "file": {**info, "original_name": original_name,
+                 "stored_at": str(stored), "sha256_16": file_hash(stored)},
+        **read,
+        "history": [{"utc": utc_now(), "action": "upload",
+                     "detail": {"file": original_name, "rows": info["n_rows"],
+                                "header_row": info["header_row"],
+                                "sheet": info.get("sheet_used")}}],
+    }
+    _write(d, state)
+    return state
+
+
+def reread(session_id: str, sheet: str | None = None,
+           header_row: int | None = None) -> dict:
+    """Read the same file again from a different sheet or header row.
+
+    Header detection can be wrong, and a workbook with twelve sheets rarely wants
+    the first one. Everything downstream of the read is discarded rather than
+    kept: a confirmed mapping names columns that may no longer exist, and a tidy
+    table built from the wrong header row is worse than none.
+    """
+    d = _dir(session_id)
+    state = get(session_id)
+    stored = Path(state["file"]["stored_at"])
+    if not stored.exists():
+        raise FileNotFoundError(
+            f"The uploaded copy of '{state['file']['original_name']}' is no "
+            f"longer on disk. Upload the file again.")
+
+    read = _read_and_detect(d, stored, sheet, header_row)
+    info = read.pop("file_info")
+    state["file"] = {**state["file"], **info}
+    state.update(**read)
+    for key in ("clean", "blocking_issues", "can_proceed", "mode",
+                "replicate_policy"):
+        state.pop(key, None)
+    (d / "clean.csv").unlink(missing_ok=True)
+    state["history"].append({"utc": utc_now(), "action": "reread", "detail": {
+        "sheet": info.get("sheet_used"), "header_row": info["header_row"],
+        "header_row_source": info["header_row_source"],
+        "rows": info["n_rows"], "columns": info["n_columns"]}})
     _write(d, state)
     return state
 

@@ -349,9 +349,25 @@ coefficients, and RFECV/SelectKBest defaults have moved between releases:
 python -c "import sys, sklearn, pandas; print(sys.version.split()[0], sklearn.__version__, pandas.__version__)"
 ```
 
-Then `PLAN.md` milestone M1a. Note before starting it: the case-study sheets do
-**not** have their header in row 0 (`CS1_BnCl_ddg` has a numeric index row
-there), 392 of their column names are non-ASCII, some carry trailing whitespace,
-and each row has both `experimental_smiles` and `computational_smiles` —
-reconciling those two is deliberately **not** an app step, it is done externally,
-so the ligand column is always named explicitly.
+Then `PLAN.md` milestone M1a. Note before starting it: 392 of the case-study
+column names are non-ASCII, some carry trailing whitespace, and each row has both
+`experimental_smiles` and `computational_smiles` — reconciling those two is
+deliberately **not** an app step, it is done externally, so the ligand column is
+always named explicitly.
+
+**The header row is detected, not assumed** (`ingest.detect_header_row`). Most of
+the case-study sheets carry a numeric index row above the names, so a plain
+`header=0` read gives columns called `0`…`15`, `x1`…, a first data row of the
+names themselves, and no detectable ee column — the user is then left choosing
+columns by number, which is how this was reported. The test is a property of the
+*boundary*: how many columns hold a non-numeric name directly above a number.
+Anything measured on the data below a candidate can only improve as the candidate
+moves down, so it slides straight past the real header; this peaks at it. Ties go
+to the earliest row, since every row skipped is a row of data lost. Verified over
+all 22 sheets of the two case-study workbooks: row 1 wherever there is an index
+row, row 0 for `univariate` and the two `CS2_*_yield` sheets that genuinely have
+names in row 0. The choice, its reason and its source (`detected`/`given`) travel
+in `info` and are shown in the interface with a number box to override them —
+`POST /api/sessions/{id}/reread` re-reads the stored upload at another row or
+sheet and discards the tidy table, because a mapping naming columns from the
+wrong header row is worse than none.

@@ -178,41 +178,106 @@ function Table({ columns, rows, limit = 12 }) {
 /* ---------------------------------------------------------- step 1: data --- */
 /* (a) The uploaded table, drawn. This is the cheapest check in the app: the
    ligand you meant to type is either on the screen or it is not. */
-function SessionStructures({ session, setError }) {
+function SessionStructures({ session, column, setError }) {
   const [gal, setGal] = useState(null);
   const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   const id = session && session.session_id;
+  const hash = session && session.table_hash;
+  const confirmed = !!(session && session.clean);
 
-  useEffect(() => { setGal(null); setOpen(false); }, [id]);
+  /* A new file, a re-read at a different header row, or a different ligand
+     column all invalidate what is on screen. */
+  useEffect(() => { setGal(null); setOpen(false); }, [id, hash, column, confirmed]);
+
   const show = async () => {
-    setOpen(true);
-    if (!gal) {
-      try { setGal(await api(`/api/sessions/${id}/structures?limit=400`)); }
-      catch (e) { setError(e.message); setOpen(false); }
-    }
+    setOpen(true); setBusy(true);
+    /* Before the mapping is confirmed there is no tidy table, so draw the column
+       that is selected right now - which is exactly when a wrong header row or a
+       wrong column shows itself. */
+    const q = confirmed ? "" : `&column=${encodeURIComponent(column || "")}`;
+    try { setGal(await api(`/api/sessions/${id}/structures?limit=400${q}`)); }
+    catch (e) { setError(e.message); setOpen(false); }
+    finally { setBusy(false); }
   };
   if (!id) return null;
   return (
     <div className="card">
       <div className="spread">
         <h2>Structures</h2>
-        {!open && <button className="ghost" onClick={show}>Draw the ligands</button>}
+        {!open && <button className="ghost" onClick={show}
+          disabled={!confirmed && !column}>Draw the ligands</button>}
       </div>
       <p className="hint">Every ligand in the table, drawn from its SMILES with
         (R)/(S) labels. Check these before anything else: the sign of ee depends on
         the configuration, so a stereocentre lost in transcription changes the
         answer rather than breaking the run.</p>
-      {open && !gal && <p className="muted">Drawing...</p>}
+      {!confirmed && !column &&
+        <p className="muted">Choose the ligand column above first.</p>}
+      {open && busy && <p className="muted">Drawing...</p>}
       {gal && <>
+        {gal.source && <p className="muted">Drawn from {gal.source}.</p>}
         {gal.n_unreadable > 0 && <div className="issue warning">
-          <b>{gal.n_unreadable} structure(s) could not be drawn.</b>
+          <b>{gal.n_unreadable} of {gal.n_shown} structure(s) could not be drawn.</b>
           <div className="fix">They are outlined in red below. An unreadable
-            structure has no descriptors either, so those rows will be dropped.</div>
+            structure has no descriptors either, so those rows will be dropped.
+            {!gal.confirmed_mapping && gal.n_unreadable === gal.n_shown &&
+              " None of them read as a structure at all, which usually means this" +
+              " is the wrong column - or that the column names were taken from" +
+              " the wrong row of the sheet."}</div>
         </div>}
         {gal.truncated && <p className="muted">Showing the first {gal.n_shown} of
           {" "}{gal.n_total} ligands.</p>}
         <StructureGrid items={gal.items} />
       </>}
+    </div>
+  );
+}
+
+/* (b) Which row holds the column names, and which sheet. Detected, but shown and
+   overridable: a workbook of twelve sheets with a numeric index row above the
+   names is normal, and a wrong guess here makes every later step nonsense. */
+function ReadOptions({ session, setSession, setError }) {
+  const f = session.file || {};
+  const [sheet, setSheet] = useState(f.sheet_used || "");
+  const [row, setRow] = useState(String((f.header_row || 0) + 1));
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setSheet(f.sheet_used || ""); setRow(String((f.header_row || 0) + 1));
+  }, [session.session_id, f.sheet_used, f.header_row]);
+
+  const sheets = f.sheets || [];
+  const changed = (sheet || "") !== (f.sheet_used || "")
+    || Number(row) !== (f.header_row || 0) + 1;
+
+  const reread = async () => {
+    setBusy(true); setError(null);
+    try {
+      setSession(await post(`/api/sessions/${session.session_id}/reread`,
+        { sheet: sheet || null, header_row: Math.max(0, Number(row) - 1) }));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="row" style={{ marginTop: 12, alignItems: "flex-end", gap: 14 }}>
+      {sheets.length > 1 && <div>
+        <label className="field">Sheet</label>
+        <select value={sheet} onChange={e => setSheet(e.target.value)}>
+          {sheets.map(v => <option key={v} value={v}>{v}</option>)}
+        </select>
+      </div>}
+      <div>
+        <label className="field">Column names are in row</label>
+        <input type="number" min="1" style={{ width: 90 }} value={row}
+          onChange={e => setRow(e.target.value)} />
+      </div>
+      <button className="ghost" onClick={reread} disabled={busy || !changed}>
+        {busy ? "Reading..." : "Re-read the file"}</button>
+      <span className="muted" style={{ flex: 1 }}>
+        {f.header_row_source === "detected" ? "Detected: " : ""}
+        {f.header_row_reason || `row ${(f.header_row || 0) + 1}`}.
+        {changed && " Re-read to apply the change - the column mapping is redone."}
+      </span>
     </div>
   );
 }
@@ -223,6 +288,14 @@ function StepData({ session, setSession, setError }) {
   const [map, setMap] = useState(session ? { ...session.mapping } : null);
   const [policy, setPolicy] = useState("mean");
   const fileRef = useRef();
+
+  /* Re-reading the file at a different header row re-detects the columns, so the
+     dropdowns must follow the new detection rather than keep names that may no
+     longer exist. Keyed on the table hash: that is what changed. */
+  const hash = session && session.table_hash;
+  useEffect(() => {
+    if (session) setMap({ ...session.mapping });
+  }, [session && session.session_id, hash]);
 
   const upload = async (file) => {
     setBusy(true); setError(null);
@@ -282,12 +355,14 @@ function StepData({ session, setSession, setError }) {
             <h2>{session.file.original_name}</h2>
             <p className="hint">{session.file.n_rows} rows, {session.file.n_columns} columns
               {session.file.sheet_used ? ` - sheet "${session.file.sheet_used}"` : ""}
+              {` - names from row ${(session.file.header_row || 0) + 1}`}
               {" - fingerprint "}{session.file.sha256_16}</p>
           </div>
           <button className="ghost" onClick={() => { setMap(null); setSession(null); }}>
             Use a different file
           </button>
         </div>
+        <ReadOptions session={session} setSession={setSession} setError={setError} />
         <Table columns={session.preview.columns} rows={session.preview.rows} />
       </div>
 
@@ -344,7 +419,8 @@ function StepData({ session, setSession, setError }) {
           </p>}
       </div>
 
-      <SessionStructures session={session} setError={setError} />
+      <SessionStructures session={session} column={map && map.ligand}
+                         setError={setError} />
     </>
   );
 }

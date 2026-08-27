@@ -8,7 +8,8 @@ import threading
 import traceback
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import pandas as pd
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -109,16 +110,31 @@ def status():
 # 1. upload and column mapping
 # --------------------------------------------------------------------------- #
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
+async def upload(file: UploadFile = File(...), sheet: str | None = Form(None),
+                 header_row: int | None = Form(None)):
+    """Read an uploaded table. `sheet` and `header_row` are usually left alone.
+
+    Both can be corrected afterwards through /reread, which is the same code
+    path — no need to re-upload the file to try a different sheet.
+    """
     suffix = Path(file.filename or "data.csv").suffix or ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(await file.read())
         tmp_path = Path(tmp.name)
     try:
-        state = sessions.create(tmp_path, file.filename or f"data{suffix}")
+        state = sessions.create(tmp_path, file.filename or f"data{suffix}",
+                                sheet or None, header_row)
     finally:
         tmp_path.unlink(missing_ok=True)
     return ok(state)
+
+
+@app.post("/api/sessions/{session_id}/reread")
+def reread_session(session_id: str, body: dict):
+    """Re-read the stored file from another sheet, or another header row."""
+    row = body.get("header_row")
+    return ok(sessions.reread(session_id, body.get("sheet") or None,
+                              None if row in (None, "") else int(row)))
 
 
 @app.post("/api/sessions/{session_id}/mapping")
@@ -149,19 +165,53 @@ def depict_one(smiles: str, width: int = 260, height: int = 200,
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _labels(series) -> list[str | None]:
+    """A column as strings, with blanks kept blank rather than becoming "nan"."""
+    return [None if pd.isna(v) else str(v) for v in series.tolist()]
+
+
 @app.get("/api/sessions/{session_id}/structures")
 def session_structures(session_id: str, width: int = 210, height: int = 165,
-                       limit: int = 400):
+                       limit: int = 400, column: str | None = None):
     """Structures for the ligands in an uploaded table, in table order.
 
     A table of SMILES cannot be checked by eye; a page of structures can. This
-    is where a stripped stereocentre or a pasted-in wrong ligand shows up.
+    is where a stripped stereocentre, a wrong header row or a pasted-in wrong
+    ligand shows up — all of which are reasons to look *before* confirming the
+    mapping, so this deliberately does not require a confirmed one. Pass
+    `column` to draw whichever column is selected in the interface right now.
     """
-    s = _clean(session_id)
-    ligands = s["ligands"]
-    names = (s.get("ligand_names") or s.get("names")
-             or [None] * len(ligands))
-    return ok(depict.gallery(ligands, names, width, height, limit))
+    state = sessions.get(session_id)
+    clean = state.get("clean")
+    mapping = state.get("mapping") or {}
+    col = column or mapping.get("ligand")
+
+    if clean and not column:
+        table = sessions.clean_table(session_id)
+        ligands = table["ligand_smiles"].tolist()
+        names = (_labels(table["ligand_name"])
+                 if "ligand_name" in table.columns else [None] * len(ligands))
+        source = "the confirmed table, one row per ligand"
+    elif col:
+        table = sessions.raw_table(session_id)
+        if col not in table.columns:
+            raise HTTPException(400, (
+                f"'{col}' is not a column in this file, which has "
+                f"{len(table.columns)} columns. Choose the one holding the "
+                f"ligand SMILES."))
+        ligands = _labels(table[col])
+        name_col = mapping.get("ligand_name")
+        names = (_labels(table[name_col]) if name_col in table.columns
+                 else [None] * len(ligands))
+        source = f"column '{col}' of the file as uploaded, one row per experiment"
+    else:
+        raise HTTPException(400, (
+            "No ligand column has been chosen yet, so there is nothing to draw. "
+            "Pick the column of ligand SMILES under 'Which column is which'."))
+
+    return ok({**depict.gallery(ligands, names, width, height, limit),
+               "column": col, "source": source,
+               "confirmed_mapping": bool(clean)})
 
 
 @app.get("/api/sessions/{session_id}/group-columns")

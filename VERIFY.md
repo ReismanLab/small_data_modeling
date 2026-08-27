@@ -89,6 +89,8 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `Scaler.fit`, fit on all rows not train | `sparse_mlr.py` | `test_scaler_is_fitted_on_training_rows_only` |
 | in `prepare`, remove the `gaps.sum()` check | `robert_io.py` | `test_handoff_refuses_missing_descriptors` |
 | `FIXED_ARGS["auto_fill"]` → `True` | `robert_io.py` | `test_handoff_writes_sanitised_csvs` |
+| in `read_table`, default `header="auto"` → `0` | `ingest.py` | `test_a_numeric_index_row_above_the_header_is_found` |
+| in `_header_likeness`, score the rows below instead of the boundary | `ingest.py` | `test_a_text_entry_in_the_first_data_row_does_not_move_the_header` |
 
 `git checkout -- backend/` puts everything back.
 

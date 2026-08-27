@@ -205,8 +205,9 @@ paper's ligand counts, and the descriptor block has no gaps before any handoff
 - **The header row is not row 0, and it varies by sheet.** `CS1_BnCl_ddg` has a
   numeric index row at 0 and its real header at 1, so a plain read yields integer
   column names `0..533`; the fluoride file's `univariate` sheet reads correctly
-  with `header=0`. So the reader detects the header row, prints which one it
-  chose, and takes a `--header-row` override.
+  with `header=0`. **Done:** `ingest.detect_header_row` decides, records the
+  reason it decided, and takes an override — from the interface as well as from
+  `--header-row`. Correct on all 22 sheets of the two workbooks.
 - **392 non-ASCII column names** on that sheet alone (`μ_Boltz`, `μ_min`, …), and
   some carry trailing whitespace (`'substrate2_smiles '`, `'product smiles '`).
   R11 gets a real workout.
