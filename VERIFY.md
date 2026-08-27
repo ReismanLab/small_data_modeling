@@ -102,6 +102,11 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `leave_one_out`, key on the row index instead of `groups` | `cobra.py` | `test_cobra_leaves_out_a_ligand_not_a_row` |
 | in `extrapolate`, hold out a random few instead of `argsort(y)[-k:]` | `cobra.py` | `test_cobra_extrapolation_holds_out_the_best_not_a_random_few` |
 | in `y_scrambling`, permute a descriptor column instead of `y` | `cobra.py` | `test_cobra_y_scrambling_permutes_the_outcome_and_nothing_else` |
+| in `cv_folds`, skip the balanced branch (back to bare `GroupKFold`) | `modeling.py` | `test_the_inner_cv_is_grouped_balanced_and_depends_on_the_seed` |
+| in `cv_folds`, rotate the deal instead of shuffling inside blocks | `modeling.py` | `test_a_repeated_cv_reports_its_own_spread` |
+| in `choose_cv`, always return 5-fold | `modeling.py` | `test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip` |
+| in `y_equidistant`, permute the ligands instead of ordering by outcome | `workflows.py` | `test_the_y_equidistant_split_is_not_the_binned_one` |
+| in `refine_model`, set `min_gain = 0.005` | `refine.py` | `test_refinement_will_not_accept_a_gain_smaller_than_its_own_noise` |
 
 `git checkout -- backend/` puts everything back.
 

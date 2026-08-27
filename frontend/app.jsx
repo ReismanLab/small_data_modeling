@@ -1098,9 +1098,16 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext })
             </select>
           </div>
           <div>
-            <label className="field">Cross-validation folds</label>
-            <input type="number" min="2" max="20" value={spec.cv_folds}
-              onChange={e => setSpec({ ...spec, cv_folds: +e.target.value })} />
+            <label className="field">Train / validation split</label>
+            <select value={spec.cv_folds === null ? "" : String(spec.cv_folds)}
+                    onChange={e => setSpec({ ...spec,
+                      cv_folds: e.target.value === "" ? null : +e.target.value })}>
+              <option value="">choose from the dataset size</option>
+              <option value="0">leave one ligand out</option>
+              <option value="3">3-fold</option>
+              <option value="5">5-fold</option>
+              <option value="10">10-fold</option>
+            </select>
           </div>
           <div>
             <label className="field">Models to keep</label>
@@ -1121,6 +1128,17 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext })
               onChange={e => setSpec({ ...spec, seed: +e.target.value })} />
           </div>
         </div>
+        <p className="hint" style={{ marginTop: 10 }}>
+          The <b>train / validation</b> split is the inner loop - it scores
+          candidate models and picks the descriptors. It is grouped by ligand and
+          balanced on the outcome, and it is <b>not tuned</b>: choosing the fold
+          assignment that scores best is how an optimistic number is made. Below
+          26 ligands it uses <b>leave one ligand out</b>, because on 13 ligands the
+          choice of 5-fold assignment moved CV R&sup2; from &minus;0.53 to +0.69 -
+          more than the signal - while leave-one-out is unique and reproduces
+          exactly. Above that it uses 5-fold averaged over 5 assignments, with the
+          spread reported beside the mean.
+        </p>
       </div>
 
       <div className="card">
@@ -1310,7 +1328,8 @@ function toRunSpec(spec, featureSets, drop) {
   return {
     outcome: spec.outcome, feature_sets: featureSets, drop_incomplete: drop,
     workflows: expandWorkflows(spec), models: spec.models,
-    cv_folds: spec.cv_folds, seed: spec.seed, n_best: spec.n_best,
+    cv_folds: spec.cv_folds, cv_repeats: null, seed: spec.seed,
+    n_best: spec.n_best,
     refine: spec.refine, validate: spec.validate,
     n_best_scope: spec.n_best_scope,
     prefilter: spec.prefilter || null,
@@ -1402,10 +1421,15 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
               ({est.n_fits.refinement.toLocaleString()} fits) -{" "}
               {est.n_fits.n_models_kept} kept model(s) x{" "}
               {est.n_fits.swap_trials_per_model.toLocaleString()} swaps x{" "}
-              {est.n_fits.cv_folds} folds</dd>
+              {est.n_fits.fits_per_cross_validation} fits per CV</dd>
             <dt>y-randomisation</dt>
             <dd>{est.breakdown.validation_s}s
               ({est.n_fits.permutations.toLocaleString()} fits)</dd>
+            <dt>train / validation</dt>
+            <dd>{est.n_fits.leave_one_ligand_out
+              ? `leave one ligand out - ${est.n_fits.cv_folds} fits per model`
+              : `${est.n_fits.cv_folds}-fold x ${est.n_fits.cv_repeats} assignment(s)` +
+                ` = ${est.n_fits.fits_per_cross_validation} fits per model`}</dd>
             <dt>cores assumed</dt><dd>{est.assumed_parallelism} of {est.cpu_count}</dd>
             {Object.entries(est.seconds_per_fit).map(([k, v]) =>
               <React.Fragment key={k}><dt>{k}</dt><dd>{v}s per fit</dd></React.Fragment>)}
@@ -1530,6 +1554,24 @@ function CobraPanel({ c }) {
   );
 }
 
+/* What the inner loop actually did. Shown once at the top of the results rather
+   than per model, because it is a property of the run. */
+function CrossValidationNote({ res }) {
+  const cv = res.cross_validation;
+  if (!cv) return null;
+  return (
+    <div className="issue info">
+      <b>Train / validation: {cv.leave_one_ligand_out
+        ? `leave one ligand out (${cv.folds} folds)`
+        : `${cv.folds}-fold` + (cv.repeats > 1
+            ? `, averaged over ${cv.repeats} fold assignments` : "")}.</b>
+      <div className="fix">{cv.reason} The protocol was chosen once from the
+        dataset size and not tuned - picking the split that scores best is how an
+        optimistic number is made, so it is deliberately not an option.</div>
+    </div>
+  );
+}
+
 function ModelCard({ res, model, runId, onSaved, setError }) {
   const [open, setOpen] = useState(model.rank === 1);
   const [plot, setPlot] = useState("parity");
@@ -1580,6 +1622,18 @@ preprocessing and descriptor selection refitted inside every fold. Choosing
 descriptors once on the whole training set and then cross-validating those same
 rows scored a pure-noise outcome at about +0.5, so that shortcut is gone.">
             cross-validated R2 (nested)</span></div>
+        {(model.cv || {}).n_repeats > 1 && model.cv_r2_std > 0 &&
+          <div className="metric"><b>&plusmn;{num(model.cv_r2_std, 2)}</b>
+            <span title="Standard deviation of the cross-validated R2 across fold
+assignments. The assignment is arbitrary, so this is the uncertainty the headline
+number carries before anything about the model is considered.">
+              over {model.cv.n_repeats} fold assignments</span></div>}
+        {(model.cv || {}).folds >= model.n_train &&
+          <div className="metric"><b>LOO</b>
+            <span title="Leave one ligand out: every ligand is predicted once by a
+model that never saw it. There is no fold assignment to choose, so this number
+reproduces exactly and carries no arbitrary component.">
+              one ligand at a time</span></div>}
         {model.cv_r2_is_optimised &&
           <div className="metric"><b>{num(model.cv_r2, 2)}</b>
             <span title="After descriptor swapping. The swap search picks the best
@@ -1770,6 +1824,7 @@ function StepResults({ runId, setError }) {
                   ? "They were left out of this run entirely."
                   : "They were kept, with their gaps filled by the training-set median."}</div>
               </div>}
+            <CrossValidationNote res={res} />
           </div>
           <a className="ghost" style={{ textDecoration: "none", padding: "7px 14px" }}
              href={`/api/runs/${runId}/manifest`} target="_blank">Full provenance record</a>
@@ -2021,7 +2076,7 @@ function App() {
   const [runId, setRunId] = useState(null);
   const [spec, setSpec] = useState({
     outcome: "ee", splits: [], preprocessing: [], selection: [],
-    models: [], cv_folds: 5, seed: 0, n_best: 10, n_best_scope: "per_workflow",
+    models: [], cv_folds: null, seed: 0, n_best: 10, n_best_scope: "per_workflow",
     manual_features: [], prefilter: null, refine: true,
     swap_source: "correlated_twins", refine_rounds: 3,
     cobra: true, cobra_cycles: 200, validate: true,

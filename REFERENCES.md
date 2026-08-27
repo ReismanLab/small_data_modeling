@@ -116,7 +116,8 @@ those numbers; it does not compute them.
 | ΔΔG‡ from ee, with error propagation | `thermo.py` | standard; constants checked against BUNNY SI Table S15 |
 | Mirror-image test for achirality and enantiomer pairs | `stereo.py` | this project |
 | Pooled within-group variance, χ² interval, R²_max ceiling | `replicates.py` | standard statistics; the application to descriptor modelling is this project's |
-| y-equidistant split | `splits.py` | BUNNY SI §6.1.2 |
+| y-equidistant split | `workflows.py` (wired in), `splits.py` (standalone) | BUNNY SI §6.1.2 |
+| Outcome-balanced, ligand-grouped, repeated inner cross-validation; automatic leave-one-ligand-out below 26 ligands | `modeling.py` | this project, from the measurements in CLAUDE.md |
 | Kennard–Stone selection | `splits.py` | Kennard, R. W.; Stone, L. A. *Technometrics* **1969**, *11*, 137–148 |
 | Leave-one-class / leave-one-substituent out, grouped by ligand | `splits.py` | BUNNY SI §6.4 |
 | Pooled Q² over held-out folds | `splits.py` | BUNNY SI §6.4 |

@@ -79,25 +79,38 @@ def swap_trials(spec: dict, descriptor_groups: dict | None,
 def count_fits(spec: dict, n_train_guess: int,
                descriptor_groups: dict | None = None,
                n_features_guess: int | None = None,
-               twin_counts: list[int] | None = None) -> dict:
-    folds = int(spec.get("cv_folds", 5))
+               twin_counts: list[int] | None = None,
+               n_ligands: int | None = None) -> dict:
+    # The protocol is resolved the same way the run resolves it, or the estimate
+    # describes a different computation: leave-one-ligand-out on 13 ligands is 13
+    # fits once, where 5-fold averaged over 5 assignments is 25.
+    folds, repeats, cv_reason = modeling.choose_cv(
+        n_ligands or n_train_guess, spec.get("cv_folds"))
+    if spec.get("cv_repeats") not in (None, "", "auto"):
+        repeats = max(1, int(spec["cv_repeats"]))
+    per_cv = folds * repeats
+
     n_wf = max(1, len(spec.get("workflows") or []))
     per_model = {}
     for m in spec.get("models") or modeling.default_models():
         settings = len(modeling.grid_for(m, n_train_guess, None, folds))
-        per_model[m] = settings * (folds + 1) * n_wf
+        per_model[m] = settings * (per_cv + 1) * n_wf
 
     search = sum(per_model.values())
     kept = n_kept(spec)
     n_feat = n_features_guess or max(1, n_train_guess // 3)
     trials = swap_trials(spec, descriptor_groups, n_feat, twin_counts)
-    refine = trials * folds * kept if spec.get("refine", True) else 0
-    perms = int(spec.get("n_permutations", 50)) * folds * \
+    refine = trials * per_cv * kept if spec.get("refine", True) else 0
+    perms = int(spec.get("n_permutations", 50)) * per_cv * \
         min(kept, int(spec.get("n_validated", 5))) if spec.get("validate", True) else 0
 
     return {"search": search, "refinement": refine, "permutations": perms,
             "total": search + refine + perms, "per_model": per_model,
-            "n_workflows": n_wf, "cv_folds": folds, "n_models_kept": kept,
+            "n_workflows": n_wf, "cv_folds": folds, "cv_repeats": repeats,
+            "fits_per_cross_validation": per_cv,
+            "cv_reason": cv_reason,
+            "leave_one_ligand_out": folds >= (n_ligands or n_train_guess),
+            "n_models_kept": kept,
             "swap_trials_per_model": trials,
             "swap_source": str(spec.get("swap_source") or "correlated_twins"),
             "swap_trials_if_descriptor_group": swap_trials(
@@ -137,19 +150,20 @@ def measure_unit_cost(models: list[str], X: np.ndarray, y: np.ndarray,
 
 def estimate(spec: dict, X, y, descriptor_groups: dict | None = None,
              n_features_guess: int | None = None,
-             twin_counts: list[int] | None = None) -> dict:
+             twin_counts: list[int] | None = None,
+             n_ligands: int | None = None) -> dict:
     """Full estimate with a per-family breakdown."""
     models = spec.get("models") or modeling.default_models()
     A = np.asarray(X, float)
     counts = count_fits(spec, len(y), descriptor_groups, n_features_guess,
-                        twin_counts)
+                        twin_counts, n_ligands)
     # Every fit in the run happens on the *selected* descriptors, not on the whole
     # library, so timing one on 512 columns overstates the tree and kernel
     # families badly. Time it on the width a model will actually have.
     n_feat = min(int(counts["n_descriptors_per_model_assumed"]), A.shape[1]) \
         if A.ndim > 1 and A.shape[1] else 1
     unit = measure_unit_cost(models, A[:, :n_feat] if A.ndim > 1 else A,
-                             np.asarray(y, float), int(spec.get("cv_folds", 5)))
+                             np.asarray(y, float), int(counts["cv_folds"]))
 
     avg_unit = float(np.mean(list(unit.values()))) if unit else 0.05
     search_s = sum(counts["per_model"].get(m, 0) * unit.get(m, avg_unit) for m in models)

@@ -460,7 +460,8 @@ def estimate(session_id: str, body: dict):
     n_feat = workflows.descriptor_cap(len(y), spec.get("max_descriptors"))[0]
     twin_counts = _twin_counts(X.drop(columns=["ligand_smiles"]), spec)
     est = runtime.estimate(spec, Xd, y, record.get("descriptor_groups"),
-                           n_feat, twin_counts)
+                           n_feat, twin_counts,
+                           n_ligands=int(sub["ligand_smiles"].nunique()))
     dropping = spec.get("drop_incomplete", True)
     return ok({**est, "n_ligands_used": int(len(y)),
                "n_descriptors": int(Xd.shape[1]),

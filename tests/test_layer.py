@@ -1258,6 +1258,157 @@ def test_the_swap_trial_count_is_measured_not_guessed():
 
 
 # --------------------------------------------------------------------------- #
+# the train / validation split
+# --------------------------------------------------------------------------- #
+def test_the_y_equidistant_split_is_not_the_binned_one():
+    """These were being conflated. `stratified_outcome` bins ligands and samples
+    at random inside each bin - approximately even coverage, a different answer
+    per seed. `y_equidistant` is BUNNY SI 6.1.2: order by outcome and take every
+    k-th, which is exactly even and moves only by a starting offset. If they ever
+    become the same function, the paper's split has been silently replaced."""
+    from backend import workflows
+    n = 20
+    y = np.linspace(-90.0, 10.0, n)
+    table = pd.DataFrame({"ligand_smiles": [f"C{i}" for i in range(n)], "ee": y})
+    X = np.random.default_rng(0).normal(size=(n, 4))
+
+    _tr, te, rec = workflows.make_split("y_equidistant", {"test_size": 0.25},
+                                        table, X, y)
+    held = np.sort(y[te])
+    gaps = np.diff(held)
+    assert len(held) >= 3
+    # evenly spaced: every gap the same, to within one step of the ordering
+    assert gaps.std() < 0.02 * (y.max() - y.min()), gaps
+    assert rec["grouped_by_ligand"] is True
+    assert rec["step"] >= 2
+
+    # and it covers the range, not one end of it
+    assert held[0] < np.median(y) < held[-1]
+
+    # the binned one is a different, seed-dependent partition
+    seen = set()
+    for seed in range(6):
+        _t, te2, _r = workflows.make_split(
+            "stratified_outcome", {"test_size": 0.25, "seed": seed}, table, X, y)
+        seen.add(tuple(sorted(te2.tolist())))
+    assert len(seen) > 1, "the binned split must move with the seed"
+
+
+def test_the_inner_cv_is_grouped_balanced_and_depends_on_the_seed():
+    """Three separate defects in one line of code. GroupKFold was constructed with
+    no shuffle and no random_state, so the fold assignment fell out of the row
+    order of the spreadsheet, the seed had no effect on it at all - making the
+    variability invisible as well as unaddressed - and nothing balanced the
+    outcome across folds."""
+    from backend import modeling
+    n = 20
+    y = np.linspace(0.0, 19.0, n)
+    g = np.array([f"L{i}" for i in range(n)])
+
+    parts = set()
+    for seed in range(6):
+        folds, k, grouped = modeling.cv_folds(n, 5, seed, g, y)
+        assert grouped is True and k == 5
+        # grouped: no ligand on both sides of any fold
+        for tr, te in folds:
+            assert not (set(g[tr]) & set(g[te]))
+        # balanced: every fold spans the range, not one end of it
+        for _tr, te in folds:
+            assert y[te].min() < np.median(y) < y[te].max(), y[te]
+        parts.add(frozenset(frozenset(te.tolist()) for _tr, te in folds))
+    assert len(parts) >= 5, (
+        f"only {len(parts)} distinct partitions over 6 seeds: the fold assignment "
+        f"must depend on the seed, or its contribution to the score is invisible")
+
+
+def test_a_repeated_cv_reports_its_own_spread():
+    """One fold assignment is not an estimate. On 13 ligands with selection
+    refitted per fold, CV R2 ran from -0.53 to +0.69 across assignments, so a
+    headline without a spread beside it overstates what was measured."""
+    from backend import modeling
+    rng = np.random.default_rng(4)
+    n = 24
+    X = rng.normal(size=(n, 3))
+    y = 2.0 * X[:, 0] + rng.normal(scale=1.5, size=n)
+    g = np.array([f"L{i}" for i in range(n)])
+
+    one = modeling.cv_scores("ridge", {"alpha": 1.0}, X, y, 5, 0, g, None, 1)
+    many = modeling.cv_scores("ridge", {"alpha": 1.0}, X, y, 5, 0, g, None, 8)
+    assert one["n_repeats"] == 1 and many["n_repeats"] == 8
+    assert len(set(many["r2_per_repeat"])) > 1, (
+        "the repeats must differ, or averaging over them does nothing - the first "
+        "attempt rotated the deal, which leaves the partition identical")
+    assert many["r2_std"] > 0
+    assert many["r2_min"] <= many["r2"] <= many["r2_max"]
+
+
+def test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip():
+    """The protocol is chosen from the dataset size and then left alone - tuning it
+    to maximise the score is how an optimistic estimate is made. Under 26 ligands
+    k-fold's arbitrary assignment was worth more than the whole signal, and
+    leave-one-out has no such choice: it reproduced to four decimals across every
+    seed. It is also cheaper than repeating 5-fold five times."""
+    from backend import modeling
+    folds, repeats, why = modeling.choose_cv(13, None)
+    assert folds == 13 and repeats == 1, (folds, repeats)
+    assert "leave-one-ligand-out" in why
+
+    folds, repeats, why = modeling.choose_cv(60, None)
+    assert folds == 5 and repeats > 1, (folds, repeats)
+
+    # an explicit request is honoured, and still averaged over assignments
+    folds, repeats, _ = modeling.choose_cv(13, 5)
+    assert folds == 5 and repeats > 1
+
+    # and leave-one-out really is deterministic: identical folds for any seed
+    n = 12
+    y = np.linspace(0, 11, n)
+    g = np.array([f"L{i}" for i in range(n)])
+    ref = None
+    for seed in range(4):
+        f, k, _gr = modeling.cv_folds(n, n, seed, g, y)
+        got = sorted(tuple(sorted(te.tolist())) for _tr, te in f)
+        assert k == n
+        if ref is None:
+            ref = got
+        assert got == ref, "leave-one-out must not depend on the seed"
+
+
+def test_refinement_will_not_accept_a_gain_smaller_than_its_own_noise():
+    """`min_gain` was a flat 0.005 while the criterion's own sd across fold
+    assignments was around 0.17 - thirty times larger - so a swap could be
+    accepted for nothing at all. The threshold has to be derived from the measured
+    noise, and reported."""
+    from backend import refine, modeling
+    rng = np.random.default_rng(9)
+    n, reps = 14, 3
+    cols = [f"d{i}" for i in range(6)]
+    X = pd.DataFrame(rng.normal(size=(n, 6)), columns=cols)
+    # a deliberately noisy problem, so the criterion's own sd is well above the
+    # old flat threshold and the difference is visible
+    y = 2.0 * X["d0"].to_numpy() + rng.normal(scale=6.0, size=n)
+    g = np.array([f"L{i}" for i in range(n)])
+    start = modeling.evaluate("ridge", {"alpha": 1.0}, X[["d1"]], y, None, None,
+                              5, 0, g, None, n_repeats=reps)
+    out = refine.refine_model(start, X, y, np.arange(n), np.array([], int), None,
+                              {"set::g": cols}, 5, 0, max_rounds=1,
+                              groups_cv=g, swap_source="descriptor_group",
+                              twin_of={}, n_repeats=reps)
+    r = out["refinement"]
+    assert r["criterion_n_repeats"] == reps
+    assert r["criterion_noise_std"] > 0.02, r["criterion_noise_std"]
+    # the threshold must be the standard error of the criterion, not a constant
+    expected = r["criterion_noise_std"] / max(3, reps) ** 0.5
+    assert r["min_gain_required"] > 0.005, (
+        f"min_gain {r['min_gain_required']} is the old flat constant even though "
+        f"the criterion's sd is {r['criterion_noise_std']} - a swap could be "
+        f"accepted for a gain far below the noise in its own measurement")
+    assert abs(r["min_gain_required"] - expected) < 0.02, (r["min_gain_required"],
+                                                           expected)
+    assert "sd" in r["min_gain_reason"]
+
+
+# --------------------------------------------------------------------------- #
 # the first pass over the descriptor table
 # --------------------------------------------------------------------------- #
 def _corr_frame(n: int = 24) -> pd.DataFrame:

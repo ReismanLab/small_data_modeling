@@ -157,6 +157,59 @@ though it had independently chosen 5 descriptors. It is overridable per run
 (`spec["max_descriptors"]`, blank in the interface = the default), and raising it
 above the guard is recorded and flagged rather than applied quietly.
 
+**The hold-out split and the train/validation split are different objects, and
+the second was the neglected one.** The hold-out is the outer split, configured
+per workflow, grouped by ligand. The train/validation split is the *inner* loop:
+it scores every candidate, picks the descriptors, and drives the swap search.
+`GroupKFold(n_splits=k)` was constructed with **no `shuffle` and no
+`random_state`**, so:
+
+- the fold assignment fell out of the **row order of the spreadsheet**;
+- the seed had no effect on it at all, which made the variability invisible as
+  well as unaddressed;
+- nothing balanced the outcome across folds, so a fold could hold only low-ee
+  ligands and its model be fitted on a truncated range.
+
+Measured on 13 real ligands with selection refitted per fold, CV R² ran from
+**−0.53 to +0.69** over fold assignments — spread 1.22, sd 0.17, i.e. more than
+the signal. Three things follow.
+
+- **Balancing the folds on the outcome does not fix it.** Measured over 60
+  assignments: unbalanced 0.487 ± **0.172**, balanced 0.468 ± **0.219** —
+  marginally *worse*, about 3 standard errors, so not noise. Forcing an extreme
+  ligand into every fold puts a hard case in every fold. Balancing is kept
+  (`cv_folds` balances by default) because it makes each fold's score
+  interpretable and stops a fold being fitted on a truncated range, **not**
+  because it stabilises anything. Do not claim otherwise.
+- **Averaging over repeats helps, sub-√n.** The repeats share the data, so the
+  mean of 5 still varied by 0.155 sd over 40 independent tries against the 0.098
+  that √5 would predict.
+- **Leave-one-ligand-out has no arbitrary choice at all** — +0.5411 for every
+  seed, exactly — and on 13 ligands costs 13 fits against 25 for five repeats of
+  5-fold, so it is stabler *and* cheaper. `modeling.choose_cv` therefore selects
+  it below `LOO_MAX_LIGANDS = 25`, records the reason, and 5-fold × 5 repeats
+  above that.
+
+**The inner protocol is chosen once from the ligand count and then left alone.**
+It is deliberately not tunable, and `spec["cv_folds"]` is an override rather than
+a knob to optimise: choosing the fold assignment that scores best is exactly how
+an optimistic estimate is manufactured. `results["cross_validation"]` records
+folds, repeats, the reason, and `tuned: false`.
+
+**Consequence for refinement:** `min_gain` was a flat 0.005 while the criterion's
+own sd across fold assignments was ~0.17 — thirty times larger — so swaps were
+being accepted for nothing. It is now the standard error of the criterion over
+`n_repeats` assignments, measured on the starting model and reported as
+`criterion_noise_std` and `min_gain_reason`.
+
+**`stratified_outcome` is not the paper's y-equidistant split, and both now
+exist.** `y_equidistant` (default, BUNNY SI §6.1.2) orders ligands by outcome and
+takes every k-th, so coverage of the range is exactly even and the seed only
+shifts the starting offset. `stratified_outcome` bins ligands and samples at
+random inside each bin: approximately even coverage, a different partition for
+every seed. They were being conflated in conversation; the code now labels the
+binned one "Binned by outcome, random within each bin" and points at the other.
+
 **Cross-validation is nested, and it has to be.** Feature selection and
 preprocessing are refitted inside every fold (`pipeline.fold_prepare` →
 `modeling.cv_predictions(prepare=...)`), and the folds are grouped by ligand

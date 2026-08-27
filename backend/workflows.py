@@ -24,11 +24,27 @@ SPLITS: dict[str, dict] = {
         "default": True,
         "params": {"test_size": 0.2, "seed": 0},
     },
-    "stratified_outcome": {
-        "label": "Stratified by outcome",
-        "description": "Hold-out matched on the outcome distribution, so low and "
-                       "high performers appear in both sets.",
+    "y_equidistant": {
+        "label": "Spread evenly over the outcome range (y-equidistant)",
+        "description": "The BUNNY default (SI 6.1.2). Ligands are ordered by "
+                       "outcome and every k-th one held out, so the test set "
+                       "covers low, middle and high selectivity exactly evenly. "
+                       "Deterministic - the seed only shifts where the count "
+                       "starts.",
         "default": True,
+        "params": {"test_size": 0.2, "seed": 0},
+    },
+    # Kept because past runs name it, and because it is a reasonable split - but
+    # it is *not* the paper's. It bins ligands and then picks at random inside
+    # each bin, so coverage of the range is approximate and the result moves with
+    # the seed. y_equidistant orders and counts, which is exact.
+    "stratified_outcome": {
+        "label": "Binned by outcome, random within each bin",
+        "description": "Bins ligands by outcome and samples inside each bin, so "
+                       "low and high performers appear in both sets - but not at "
+                       "even intervals. Prefer y-equidistant, which is the "
+                       "published procedure.",
+        "default": False,
         "params": {"test_size": 0.2, "seed": 0, "n_bins": 4},
     },
     "scaffold": {
@@ -112,6 +128,45 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         train = np.setdiff1d(idx, test)
         record["n_ligands"] = len(by_ligand)
         record["grouped_by_ligand"] = True
+
+    elif strategy == "y_equidistant":
+        # BUNNY SI 6.1.2, on ligands rather than rows: order by outcome, then
+        # take every k-th. This is the paper's procedure and it is *not* the same
+        # as binning and sampling - ordering and counting gives exactly even
+        # coverage of the range, where binning gives approximately even coverage
+        # and a different answer for every seed.
+        by_ligand = ligand_groups(table)
+        keys = list(by_ligand)
+        means = np.array([float(np.mean(y[by_ligand[k]])) for k in keys])
+        order = [keys[i] for i in np.argsort(means, kind="stable")]
+        target = max(1, int(round(cfg["test_size"] * n)))
+        n_test_ligands = max(1, int(round(cfg["test_size"] * len(order))))
+        step = max(1, len(order) // n_test_ligands)
+        # the seed shifts the starting offset only; the spacing is fixed
+        start = int(np.random.default_rng(int(cfg.get("seed", 0)))
+                    .integers(step)) if step > 1 else 0
+        picked: list[int] = []
+        taken: list[str] = []
+        for lig in order[start::step]:
+            rows = by_ligand[lig]
+            if len(picked) >= target or n - len(picked) - len(rows) < 5:
+                continue
+            picked.extend(rows)
+            taken.append(lig)
+        test = np.array(sorted(picked), dtype=int)
+        train = np.setdiff1d(idx, test)
+        record["step"] = step
+        record["start_offset"] = start
+        record["n_test_ligands"] = len(taken)
+        record["requested_test_size"] = cfg["test_size"]
+        record["n_ligands"] = len(by_ligand)
+        record["grouped_by_ligand"] = True
+        held = np.array([float(np.mean(y[by_ligand[l]])) for l in taken])
+        if len(held):
+            record["held_out_outcome_range"] = [round(float(held.min()), 4),
+                                                round(float(held.max()), 4)]
+            record["full_outcome_range"] = [round(float(means.min()), 4),
+                                            round(float(means.max()), 4)]
 
     elif strategy == "stratified_outcome":
         # Bin *ligands* by their mean outcome, then hold out whole ligands, so the
@@ -742,6 +797,6 @@ def default_workflows() -> list[dict]:
     return [
         {"split": "random", "split_params": {}, "preprocessing": "standard",
          "selection": "forward_bic", "selection_params": {}},
-        {"split": "stratified_outcome", "split_params": {}, "preprocessing": "standard",
+        {"split": "y_equidistant", "split_params": {}, "preprocessing": "standard",
          "selection": "correlation_top_k", "selection_params": {}},
     ]

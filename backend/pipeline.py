@@ -32,7 +32,15 @@ DEFAULT_SPEC = {
     "drop_incomplete": True,
     "workflows": None,          # None -> workflows.default_workflows()
     "models": None,             # None -> modeling.default_models()
-    "cv_folds": 5,
+    # None / "auto" lets modeling.choose_cv decide from the ligand count: below 26
+    # ligands the fold assignment matters more than the signal, so it uses
+    # leave-one-ligand-out, which is unique and has nothing to average over.
+    "cv_folds": None,
+    # The train/validation split is repeated over several fold assignments and
+    # averaged. It is deliberately NOT tuned: choosing the assignment that scores
+    # best is how an optimistic estimate is made, and on 13 ligands the choice was
+    # worth 1.2 of R2. Repeats remove the arbitrary choice and report the spread.
+    "cv_repeats": None,
     "seed": 0,
     "n_best": 10,
     # "per_workflow" keeps the best n of each split/preprocessing/selection
@@ -131,7 +139,10 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
 
 def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     outcome = spec["outcome"]
-    seed, folds = int(spec["seed"]), int(spec["cv_folds"])
+    seed = int(spec["seed"])
+    # folds and repeats are settled once the ligand count is known, a few lines
+    # below - the choice depends on it and nothing else.
+    folds, repeats, cv_reason = 5, 1, ""
 
     # ---- 1. descriptor matrix -------------------------------------------- #
     prog("features", 0, 1, "Assembling descriptors")
@@ -245,10 +256,23 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # nothing; with replicates kept, or two reactions pooled, it is the
     # difference between a real cross-validated score and a partial memory test.
     ligand_key = sub["ligand_smiles"].astype(str).to_numpy()
+    n_ligands = len(set(ligand_key))
+    folds, repeats, cv_reason = modeling.choose_cv(
+        n_ligands, spec.get("cv_folds"))
+    if spec.get("cv_repeats") not in (None, "", "auto"):
+        repeats = max(1, int(spec["cv_repeats"]))
     man.set("grouping", {
         "n_rows": int(len(ligand_key)),
         "n_ligands": int(len(set(ligand_key))),
         "inner_cv_grouped_by_ligand": True,
+        "inner_cv_folds": folds,
+        "inner_cv_repeats": repeats,
+        "inner_cv_balanced_on_outcome": True,
+        "inner_cv_leave_one_ligand_out": folds >= n_ligands,
+        "inner_cv_reason": cv_reason,
+        # The protocol is chosen once from the dataset size and then left alone.
+        # Tuning it to maximise the score would make the score meaningless.
+        "inner_cv_tuned": False,
         "note": "feature selection and preprocessing are refitted inside each "
                 "cross-validation fold; the figure obtained by selecting once on "
                 "the whole training set is reported as cv_r2_selection_outside",
@@ -366,7 +390,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         groups_by_wf[wf_id] = cv_groups
         fold_widths = [fold_prepare(a, b)[0].shape[1]
                        for a, b in modeling.cv_folds(len(ytr), folds, seed,
-                                                     cv_groups)[0]]
+                                                     cv_groups, ytr)[0]]
         grid_width = min([len(chosen)] + fold_widths)
 
         # models
@@ -376,13 +400,15 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                           "Xte": frame_hash(Xte) if Xte is not None else None,
                           "yte": content_hash(yte.tolist()) if yte is not None else None}
                 params = {"model": mkey, "hp": hp, "folds": folds, "seed": seed,
+                          "repeats": repeats,
                           # part of the cache key: the same model on the same data
                           # scored under the old protocol is a different result
-                          "cv": "nested-grouped-v2"}
+                          "cv": "nested-grouped-balanced-repeated-v3"}
                 res, hit, key = cache.memo(
                     "evaluate_model", params, inputs,
                     lambda: modeling.evaluate(mkey, hp, Xtr, ytr, Xte, yte, folds,
-                                              seed, cv_groups, fold_prepare),
+                                              seed, cv_groups, fold_prepare,
+                                              n_repeats=repeats),
                     spec["use_cache"])
                 done += 1
                 res = {**res, "workflow_id": wf_id, "workflow_label": label,
@@ -463,6 +489,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                     groups, folds, seed,
                     max_rounds=int(spec.get("refine_rounds", 3)),
                     groups_cv=groups_by_wf[cand["workflow_id"]],
+                    n_repeats=repeats,
                     swap_source=str(spec.get("swap_source")
                                     or "correlated_twins"),
                     twin_of=twins_by_wf[cand["workflow_id"]])
@@ -536,6 +563,10 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # ---- 6. write results ------------------------------------------------- #
     results = {
         "run_id": run_id,
+        "cross_validation": {"folds": folds, "repeats": repeats,
+                             "reason": cv_reason,
+                             "leave_one_ligand_out": folds >= n_ligands,
+                             "tuned": False},
         "session_id": session_id,
         "created_utc": utc_now(),
         "spec": spec,

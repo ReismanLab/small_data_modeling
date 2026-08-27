@@ -113,9 +113,10 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                  train_idx: np.ndarray, test_idx: np.ndarray,
                  yte: np.ndarray | None, descriptor_groups: dict[str, list[str]],
                  n_folds: int = 5, seed: int = 0, max_rounds: int = 3,
-                 min_gain: float = 0.005, groups_cv=None, prepare=None,
+                 min_gain: float | None = None, groups_cv=None, prepare=None,
                  swap_source: str = "correlated_twins",
-                 twin_of: dict[str, str] | None = None) -> dict:
+                 twin_of: dict[str, str] | None = None,
+                 n_repeats: int = 1) -> dict:
     """Greedily swap descriptors within their groups while CV R2 improves.
 
     `X_all` is the preprocessed matrix for every row, including descriptors that
@@ -153,12 +154,29 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
     groups, source_record = alternatives(current)
 
     def cv_r2(cols: list[str]) -> float | None:
+        """The swap criterion, on the same repeated protocol as the leaderboard.
+
+        One fold assignment is not a usable criterion here: on 13 ligands its
+        own noise is about 0.17 of R2, so a swap accepted for a gain of 0.005 was
+        being accepted for nothing. Averaging over `n_repeats` assignments divides
+        that noise by sqrt(n) and `min_gain` is set from the measured spread.
+        """
         A = A_full[:, [col_pos[c] for c in cols]]
-        oof = modeling.cv_predictions(model_key, hp, A, ytr, n_folds, seed, groups_cv)
-        sst = float(((ytr - ytr.mean()) ** 2).sum())
-        if sst < 1e-12:
-            return None
-        return round(1.0 - float(((ytr - oof) ** 2).sum()) / sst, 4)
+        rep = modeling.cv_scores(model_key, hp, A, ytr, n_folds, seed, groups_cv,
+                                 None, n_repeats)
+        return None if rep.get("r2") is None else round(float(rep["r2"]), 4)
+
+    # How noisy is the criterion? Measure it on the starting model, then require a
+    # gain larger than that noise. A flat 0.005 was smaller than it by 30x.
+    baseline = modeling.cv_scores(model_key, hp,
+                                  A_full[:, [col_pos[c] for c in current]],
+                                  ytr, n_folds, seed, groups_cv, None,
+                                  max(3, n_repeats))
+    noise = float(baseline.get("r2_std") or 0.0)
+    if min_gain is None:
+        # one standard error of the mean over repeats, floored so that a
+        # suspiciously quiet criterion cannot wave everything through
+        min_gain = max(0.005, noise / max(1, n_repeats) ** 0.5)
 
     for rnd in range(max_rounds):
         improved = False
@@ -192,7 +210,13 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
         "swaps": history,
         "trials": sorted([t for t in trials if t["cv_r2"] is not None],
                          key=lambda t: -t["cv_r2"])[:50],
-        "min_gain_required": min_gain,
+        "min_gain_required": round(float(min_gain), 4),
+        "criterion_noise_std": round(noise, 4),
+        "criterion_n_repeats": n_repeats,
+        "min_gain_reason": (
+            f"{min_gain:.4f} = the standard error of the criterion over "
+            f"{n_repeats} fold assignments (sd {noise:.3f}). A swap has to beat "
+            f"the noise in its own measurement, and the old flat 0.005 did not."),
         "cv_r2_before": result.get("cv_r2"),
         "cv_r2_after": best_r2,
         "cv_r2_after_is_an_optimum": True,
@@ -207,8 +231,12 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
         return {**result, "refinement": refinement}
 
     Xte = X_all.iloc[test_idx][current] if len(test_idx) else None
+    # n_repeats matters here: without it the refined model is re-scored on a
+    # single fold assignment and the repeated figure the leaderboard reported is
+    # silently replaced by a noisier one.
     refined = modeling.evaluate(model_key, hp, Xtr_all[current], ytr,
-                               Xte, yte, n_folds, seed, groups_cv, prepare)
+                               Xte, yte, n_folds, seed, groups_cv, prepare,
+                               n_repeats=n_repeats)
     refined["refinement"] = refinement
     refined["refined_from"] = {"features": result["features"],
                               "cv_r2": result.get("cv_r2")}
