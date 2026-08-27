@@ -180,8 +180,91 @@ group column varies within a ligand — that is the point of
 leave-one-reaction-out — but it now records `grouped_by_ligand: false` and warns
 that the score is not comparable with the other splits.
 
-**Almost all of a run's time is descriptor swapping, and it is set by the group
-sizes.** `refine.refine_model` tries every *other* member of a descriptor's group
+**Descriptor swapping draws on the near-duplicates preprocessing pruned, not on
+the declared group** (`spec["swap_source"]`, default `correlated_twins`). The
+substitution that means something is the twin that was discarded *for being a
+twin*: it measures the same property the model already found useful, so the
+question is "which reading of this fits better", not "does any other descriptor
+fit better". `Preprocessor.record["twin_of"]` maps each dropped column to the
+keeper it duplicated most closely, and `prefilter` records the same thing;
+`pipeline` merges both maps, since whichever pass prunes at the tighter threshold
+is the one holding the twins. Measured on `CS1_combined_ddg_yield_cut`, four
+descriptors selected by correlation:
+
+| recipe | kept | candidates by group | by twin |
+|---|---|---|---|
+| `standard` (r > 0.95) | 189/512 | 84 | **38** |
+| `strict_pruning` (r > 0.85) | 89/512 | 139 | **51** |
+| `minimal` (no pruning) | 512/512 | 316 | **0** |
+
+Once a real model settled it was **8 against 237** per round, a 30x cut, and the
+twin search reached a *better* refined CV R² (0.611 against 0.538) in 2 trials
+rather than 6. Note the last row and the trap it names: a recipe that prunes
+nothing leaves no twin to recover, and with no first pass either the search
+correctly finds nothing — `refine.swap_candidates` returns a `note` saying so
+rather than looking like a model that could not be improved. A swapped-in twin is
+not in the preprocessed matrix, so `pipeline` builds an augmented one via
+`Preprocessor.transform_extra` (training-row statistics, so no leak) and
+**everything downstream of refinement must index that matrix, not `Xp`** — the
+COBRA battery, y-randomisation and `store.save` all take a refined feature list.
+`store` also has to reapply the first pass and re-augment, or a saved model is not
+the model that was scored.
+
+**A first pass over the descriptor table** (`prefilter.py`, `spec["prefilter"]`,
+off by default) runs before any split: near-zero variance, then correlation, both
+unsupervised. Two things about it are easy to get wrong.
+
+- **"Zero variance" and "close to zero variance" need different rules, and
+  neither subsumes the other.** Variance on a *min-max scaled* column is the
+  unit-free test (a z-score sets every variance to 1, so it could never drop
+  anything; a raw variance drops a good charge descriptor in electrons and keeps a
+  constant measured in thousands) — but min-max scaling **normalises flatness
+  away**: 1e-9 of noise around 5000 stretches across the whole [0, 1] and comes
+  out with variance 0.048, indistinguishable from a real descriptor. So the scaled
+  variance detects a *spike* and says nothing about magnitude, and a separate
+  relative-range rule detects magnitude and says nothing about shape. Both, or one
+  of the two failures goes straight through. **The output is unscaled** — scaling
+  belongs to the per-fold preprocessing, which is unchanged.
+- **It is fitted on every row, which is a real if mild cost.** Neither filter sees
+  the outcome, so neither can manufacture a correlation — the same argument that
+  already licenses the unsupervised preprocessing inside
+  `validity.y_randomisation`. But the descriptor values of the rows you will hold
+  out do influence which columns exist. `prefilter.apply(fit_rows=...)` restricts
+  it; every run records which rows it used.
+
+The correlation threshold is worth choosing rather than inheriting: on BUNNY the
+count falls **512 → 125 → 64 → 38 → 13** as |r| tightens from 1.0 to 0.5, so 0.95
+"because that is the convention" is picking a descriptor count blind. The
+interface plots that curve (`prefilter.curve`, 0.03 s over 512 descriptors) with
+the current threshold marked.
+
+**The COBRA battery** (`cobra.py`, `spec["cobra"]`, on by default for the
+validated models; Cao & Cavallo, *Cell Rep. Phys. Sci.* 2024, 5, 102348, MIT,
+reimplemented not vendored) adds five tests, two of which exist nowhere else here:
+
+- **Extrapolation to the best few** — hold out the *top* ligands by measured
+  outcome, not a random few. On a real Case Study I model with LOO Q² 0.65 this
+  predicted the single best ligand at −0.1 against a measured 12.0, below its own
+  training maximum of 3.5. A random hold-out cannot ask this question, and it is
+  the question a catalyst optimisation asks.
+- **Simulated optimisation campaign** — bags of three, predict, "measure", add to
+  the training set, retrain; scored as a classifier against `cutoff × best
+  measured so far`. Precision is the number a screening budget is spent on and it
+  is not monotone in R²: that model reached precision 1.00 with recall 0.18
+  against a 11% base rate.
+- Plus leave-one-**ligand**-out Q², COBRA's **scaled** R² form of y-scrambling
+  (null/observed, reported as max and mean rather than only a p-value), and
+  bootstrap stability of predictions *and* of coefficients — the second can be
+  large while the first is small, which is exactly when an equation should not be
+  read as a physical claim.
+
+COBRA also records the Pearson correlation between each shuffled outcome and the
+real one, which is worth keeping: on 10–13 rows, one of 200 "shuffles" landed at
+r = 0.90 with the real y. That draw is not evidence of anything, and without the
+record it is invisible.
+
+**Almost all of a run's time is descriptor swapping, and how much is set by where
+the swaps come from.** `refine.refine_model` tries every *other* member of a descriptor's group
 in its place, per descriptor, for up to `refine_rounds` (3) rounds. BUNNY's steric
 group holds 348 of its 512 descriptors, so one steric descriptor in a model costs
 347 cross-validations per round. Measured on a real run (24 workflows × 6 models,
@@ -194,8 +277,10 @@ decides whether refinement takes minutes or hours. Second is y-randomisation:
 ~690 ms per permutation with a random forest, i.e. **11 min per model at
 `n_permutations` = 1000**. The model search itself is noise by comparison.
 
-`runtime.swap_trials` now counts this from the actual group sizes instead of the
-flat guess of 25 it used to make — the old estimate was out by a factor of ~50,
+`runtime.swap_trials` now counts this from the actual source — group sizes for
+the wide search, the measured correlation structure for the default one, which
+`main._twin_counts` measures in 0.03 s — instead of the flat guess of 25 it used
+to make — the old estimate was out by a factor of ~50,
 which is how a run advertised as minutes ran for hours. `measure_unit_cost` also
 charged the first family measured for importing scikit-learn (~0.9 s), which made
 OLS look three thousand times more expensive than ridge and scaled the whole

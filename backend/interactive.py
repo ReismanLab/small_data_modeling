@@ -5,12 +5,14 @@ The static PNGs in `plots.py` answer "is the model any good". They cannot answer
 parity plot - and the answer changes what gets made next. Bokeh gives a hover
 tooltip carrying the ligand's name, its SMILES and its structure.
 
-Two plots:
+Three plots:
 
-    parity      measured vs predicted, one glyph per row, hover -> the ligand
-    projection  the descriptor space of the selected model in 2D, with the
-                ligands already measured drawn as opaque squares and the library
-                candidates as lighter circles
+    parity           measured vs predicted, one glyph per row, hover -> the ligand
+    projection       the descriptor space of the selected model in 2D, with the
+                     ligands already measured drawn as opaque squares and the
+                     library candidates as lighter circles
+    prefilter_curve  how many descriptors survive at each correlation threshold,
+                     which is the only way to choose that threshold honestly
 
 Both are emitted as self-contained HTML fragments (`bokeh.embed.components`), so
 the frontend drops them into a div without a build step.
@@ -233,4 +235,43 @@ def projection(measured: pd.DataFrame, candidates: pd.DataFrame,
             "n_measured": len(meas_lig), "n_candidates": len(cand_lig),
             "variance_explained": [round(float(v), 1) for v in var[:2]],
             "fitted_on": "measured ligands only",
+            "resources": resources()}
+
+
+def prefilter_curve(curve: dict, chosen: float | None = None) -> dict:
+    """Descriptors kept against how much independence each one is required to have.
+
+    The x axis is 1 - threshold, as asked: at the left a descriptor may be almost
+    a copy of one already kept, at the right it must be nearly its own variable.
+    The curve is the only honest way to pick that number - on BUNNY it falls from
+    512 to 125 to 38 over a span of 0.2, so a threshold chosen by convention is
+    choosing a descriptor count without knowing it.
+    """
+    pts = curve["points"]
+    src = ColumnDataSource(dict(
+        independence=[p["independence"] for p in pts],
+        threshold=[p["threshold"] for p in pts],
+        n_kept=[p["n_kept"] for p in pts],
+        n_dropped=[p["n_dropped"] for p in pts],
+    ))
+    fig = figure(height=300, sizing_mode="stretch_width", tools=TOOLS,
+                 x_axis_label="independence required  (1 - |r| threshold)",
+                 y_axis_label="descriptors kept",
+                 title=f"{curve['n_in']} descriptors over {curve['n_rows']} ligands")
+    fig.line("independence", "n_kept", source=src, line_width=2, color="#4a6fa5")
+    fig.scatter("independence", "n_kept", source=src, size=8, color="#4a6fa5",
+                fill_alpha=0.9)
+    fig.add_tools(HoverTool(tooltips="""
+        <div style="font:12px system-ui">
+          <div><b>@n_kept</b> descriptors kept</div>
+          <div>|r| threshold @threshold{0.000}</div>
+          <div>@n_dropped dropped as duplicates</div>
+        </div>"""))
+    if chosen is not None:
+        fig.add_layout(Span(location=1.0 - float(chosen), dimension="height",
+                            line_color="#c0392b", line_dash="dashed",
+                            line_width=2))
+    fig.toolbar.logo = None
+    script, div = components(fig)
+    return {"script": script, "div": div, "curve": curve,
             "resources": resources()}

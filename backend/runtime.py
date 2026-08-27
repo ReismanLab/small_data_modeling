@@ -28,7 +28,8 @@ def n_kept(spec: dict) -> int:
 
 
 def swap_trials(spec: dict, descriptor_groups: dict | None,
-                n_features_guess: int) -> int:
+                n_features_guess: int,
+                twin_counts: list[int] | None = None) -> int:
     """Swap trials per refined model — counted, not guessed.
 
     `refine.refine_model` tries every other member of a descriptor's group in its
@@ -43,22 +44,42 @@ def swap_trials(spec: dict, descriptor_groups: dict | None,
     this is an upper bound; with few accepted swaps it is close to the truth.
     """
     rounds = max(1, int(spec.get("refine_rounds", 3)))
-    if not descriptor_groups:
+    source = str(spec.get("swap_source") or "correlated_twins")
+    k = max(1, int(n_features_guess))
+
+    # By pruned near-duplicate: the count is a property of the correlation
+    # structure, not of the declared groups, so the caller measures it and passes
+    # the per-keeper counts. Pessimistic in the same way - assume the model's
+    # descriptors are the ones with the most discarded twins.
+    by_twin = 0
+    if twin_counts:
+        top = sorted(twin_counts, reverse=True)
+        by_twin = rounds * sum(top[min(i, len(top) - 1)] for i in range(k))
+
+    by_group = 0
+    if descriptor_groups:
+        sizes = sorted((len(v) for g, v in descriptor_groups.items()
+                        if str(g).split("::")[-1] != "ungrouped"), reverse=True)
+        if sizes:
+            # The model's descriptors are unknown before the run; assume they land
+            # in the largest groups, which is what selection by correlation tends
+            # to do when one group holds two thirds of the library.
+            by_group = rounds * sum(max(0, sizes[min(i, len(sizes) - 1)] - 1)
+                                    for i in range(k))
+    elif not twin_counts:
         return int(spec.get("refine_trials_estimate", 25)) * rounds
-    sizes = sorted((len(v) for k, v in descriptor_groups.items()
-                    if str(k).split("::")[-1] != "ungrouped"), reverse=True)
-    if not sizes:
-        return 0
-    # The model's descriptors are unknown before the run; assume they land in the
-    # largest groups, which is what selection by correlation tends to do when one
-    # group holds two thirds of the library.
-    take = [sizes[min(i, len(sizes) - 1)] for i in range(max(1, n_features_guess))]
-    return int(rounds * sum(max(0, n - 1) for n in take))
+
+    if source == "descriptor_group":
+        return int(by_group)
+    if source == "both":
+        return int(by_twin + by_group)
+    return int(by_twin)
 
 
 def count_fits(spec: dict, n_train_guess: int,
                descriptor_groups: dict | None = None,
-               n_features_guess: int | None = None) -> dict:
+               n_features_guess: int | None = None,
+               twin_counts: list[int] | None = None) -> dict:
     folds = int(spec.get("cv_folds", 5))
     n_wf = max(1, len(spec.get("workflows") or []))
     per_model = {}
@@ -69,7 +90,7 @@ def count_fits(spec: dict, n_train_guess: int,
     search = sum(per_model.values())
     kept = n_kept(spec)
     n_feat = n_features_guess or max(1, n_train_guess // 3)
-    trials = swap_trials(spec, descriptor_groups, n_feat)
+    trials = swap_trials(spec, descriptor_groups, n_feat, twin_counts)
     refine = trials * folds * kept if spec.get("refine", True) else 0
     perms = int(spec.get("n_permutations", 50)) * folds * \
         min(kept, int(spec.get("n_validated", 5))) if spec.get("validate", True) else 0
@@ -78,6 +99,10 @@ def count_fits(spec: dict, n_train_guess: int,
             "total": search + refine + perms, "per_model": per_model,
             "n_workflows": n_wf, "cv_folds": folds, "n_models_kept": kept,
             "swap_trials_per_model": trials,
+            "swap_source": str(spec.get("swap_source") or "correlated_twins"),
+            "swap_trials_if_descriptor_group": swap_trials(
+                {**spec, "swap_source": "descriptor_group"},
+                descriptor_groups, n_feat, twin_counts),
             "n_descriptors_per_model_assumed": n_feat}
 
 
@@ -111,11 +136,13 @@ def measure_unit_cost(models: list[str], X: np.ndarray, y: np.ndarray,
 
 
 def estimate(spec: dict, X, y, descriptor_groups: dict | None = None,
-             n_features_guess: int | None = None) -> dict:
+             n_features_guess: int | None = None,
+             twin_counts: list[int] | None = None) -> dict:
     """Full estimate with a per-family breakdown."""
     models = spec.get("models") or modeling.default_models()
     A = np.asarray(X, float)
-    counts = count_fits(spec, len(y), descriptor_groups, n_features_guess)
+    counts = count_fits(spec, len(y), descriptor_groups, n_features_guess,
+                        twin_counts)
     # Every fit in the run happens on the *selected* descriptors, not on the whole
     # library, so timing one on 512 columns overstates the tree and kernel
     # families badly. Time it on the width a model will actually have.

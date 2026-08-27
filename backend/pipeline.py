@@ -20,7 +20,8 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import cache, features, modeling, refine, validity, workflows
+from . import (cache, cobra, features, modeling, prefilter, refine,
+               validity, workflows)
 from .paths import RUNS_DIR
 from .provenance import (Manifest, content_hash, frame_hash, new_id,
                          to_jsonable, utc_now)
@@ -39,6 +40,18 @@ DEFAULT_SPEC = {
     # leaderboard from one lucky workflow. "overall" keeps the best n of the run.
     "n_best_scope": "per_workflow",
     "refine": True,
+    # "correlated_twins" (default) swaps in only what preprocessing dropped for
+    # duplicating this descriptor; "descriptor_group" is the old, much wider and
+    # much slower search over the declared group; "both" is the union.
+    "swap_source": "correlated_twins",
+    "refine_rounds": 3,
+    # None or {} = off. {"min_variance": 1e-4, "max_correlation": 0.95} to run it.
+    "prefilter": None,
+    # COBRA's battery on the validated models: extrapolation to the best few and
+    # a simulated optimisation campaign, which no other test here covers.
+    "cobra": True,
+    "cobra_cycles": 200,
+    "cobra_cycle_repeats": 50,
     "validate": True,
     "n_validated": 5,
     "n_permutations": 50,
@@ -149,6 +162,35 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     sub, X_raw = sub[usable].reset_index(drop=True), X_raw[usable].reset_index(drop=True)
     y = sub[outcome].to_numpy(float)
     Xd = X_raw.drop(columns=["ligand_smiles"])
+
+    # ---- 1b. first pass over the descriptor table ------------------------- #
+    # Before any split, and deliberately so: this decides which *columns exist*,
+    # and both filters are unsupervised, so neither can manufacture a
+    # correlation. The per-fold preprocessing that follows is unchanged - it is
+    # still fitted on each fold's training rows and applied to the rest.
+    prefilter_record = None
+    Xd_full = Xd
+    if spec.get("prefilter"):
+        cfg = spec["prefilter"] if isinstance(spec["prefilter"], dict) else {}
+        with man.step("prefilter_descriptors",
+                      min_variance=cfg.get("min_variance",
+                                           prefilter.DEFAULT_MIN_VARIANCE),
+                      max_correlation=cfg.get("max_correlation",
+                                              prefilter.DEFAULT_MAX_CORRELATION)) as st:
+            st.inputs = {"n_descriptors": int(Xd.shape[1])}
+            Xd_full = Xd
+            Xd, prefilter_record = prefilter.apply(
+                Xd,
+                min_variance=float(cfg.get("min_variance",
+                                           prefilter.DEFAULT_MIN_VARIANCE)),
+                max_correlation=(None if cfg.get("max_correlation") is None
+                                 else float(cfg["max_correlation"])))
+            st.outputs = {k: v for k, v in prefilter_record.items()
+                          if k not in ("kept_columns", "dropped_correlated",
+                                       "dropped_near_zero_variance", "twin_of",
+                                       "twin_r", "variance_of_dropped")}
+        man.set("prefilter", prefilter_record)
+
     if len(y) < 8:
         raise ValueError(f"Only {len(y)} ligands have both descriptors and a "
                          f"{outcome} value - not enough to model.")
@@ -219,6 +261,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     candidates: list[dict] = []
     wf_records: list[dict] = []
     xp_by_wf: dict[str, pd.DataFrame] = {}   # preprocessed matrix, reused later
+    xp_aug_by_wf: dict[str, pd.DataFrame] = {}   # + the twins it dropped, for swaps
+    twins_by_wf: dict[str, dict] = {}        # dropped column -> the keeper it copied
     groups_by_wf: dict[str, np.ndarray] = {}  # ligand key per training row
 
     for wi, wf in enumerate(spec["workflows"]):
@@ -238,12 +282,29 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # preprocess (fit on train only)
         with man.step("preprocess", workflow=wf_id, recipe=wf["preprocessing"]) as st:
             pre = workflows.Preprocessor(
-                workflows.PREPROCESSING[wf["preprocessing"]]["steps"]).fit(Xd.iloc[tr])
+                workflows.PREPROCESSING[wf["preprocessing"]]["steps"]).fit(
+                    Xd.iloc[tr], scale_reference=Xd_full.iloc[tr])
             Xp = pre.transform(Xd)
             st.outputs = {"n_descriptors_kept": pre.record["n_out"],
                           "n_descriptors_in": pre.record["n_in"]}
         pre_record = pre.record
         xp_by_wf[wf_id] = Xp
+        # Descriptor swapping puts back the near-duplicates this recipe threw
+        # away, so they have to exist somewhere on the same scale as the ones it
+        # kept. Scaled with the training-row statistics, exactly like the rest.
+        # Two sources of discarded twins, and both count. When the first pass
+        # prunes at a threshold at or below this recipe's own, the recipe finds
+        # nothing left to drop and *its* twin map is empty - the twins are all in
+        # the first pass's record by then. Merging them is what keeps refinement
+        # working whichever way the thresholds are set. The recipe's own map wins
+        # a clash, being the one fitted on training rows only.
+        twin_map = {**((prefilter_record or {}).get("twin_of") or {}),
+                    **pre_record.get("twin_of", {})}
+        dropped_twins = sorted(set(twin_map) - set(Xp.columns))
+        xp_aug_by_wf[wf_id] = (
+            pd.concat([Xp, pre.transform_extra(Xd_full, dropped_twins)], axis=1)
+            if dropped_twins else Xp)
+        twins_by_wf[wf_id] = twin_map
 
         # feature selection (train only)
         with man.step("select_features", workflow=wf_id, method=wf["selection"],
@@ -379,11 +440,17 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         wrec = wf_by_id[cand["workflow_id"]]
         tr = np.array(wrec["split"]["train_index"], dtype=int)
         te = np.array(wrec["split"]["test_index"], dtype=int)
-        Xp = xp_by_wf[cand["workflow_id"]]   # exactly the matrix that workflow used
+        # The matrix this workflow used, *plus* the near-duplicates it pruned:
+        # after a swap the model's feature list can name one of those, and every
+        # step below indexes columns by that list. Indexing the un-augmented
+        # matrix instead was a KeyError as soon as a swap was accepted.
+        Xp = xp_aug_by_wf[cand["workflow_id"]]
 
         if spec["refine"]:
             with man.step("refine_descriptors", candidate=cand["candidate_id"]) as st:
-                st.inputs = {"features": cand["features"], "cv_r2": cand.get("cv_r2")}
+                st.inputs = {"features": cand["features"], "cv_r2": cand.get("cv_r2"),
+                             "swap_source": spec.get("swap_source")
+                             or "correlated_twins"}
                 # Grouped folds, but NOT the per-fold selection refit: once the
                 # swap search has fixed a feature set using every training row,
                 # nesting the selection inside the folds would describe a
@@ -391,14 +458,19 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                 # and the honest procedure-level estimate stays available as
                 # cv_r2_nested_before_refinement.
                 out = refine.refine_model(
-                    cand, Xp, y[tr], tr, te, y[te] if len(te) else None,
+                    cand, xp_aug_by_wf[cand["workflow_id"]], y[tr], tr, te,
+                    y[te] if len(te) else None,
                     groups, folds, seed,
                     max_rounds=int(spec.get("refine_rounds", 3)),
-                    groups_cv=groups_by_wf[cand["workflow_id"]])
+                    groups_cv=groups_by_wf[cand["workflow_id"]],
+                    swap_source=str(spec.get("swap_source")
+                                    or "correlated_twins"),
+                    twin_of=twins_by_wf[cand["workflow_id"]])
                 if out.get("refinement", {}).get("n_swaps_accepted"):
                     out["cv_r2_is_optimised"] = True
                     out["cv_r2_nested_before_refinement"] = cand.get("cv_r2")
                 st.outputs = {"cv_r2": out.get("cv_r2"),
+                              "n_trials": out["refinement"].get("n_trials", 0),
                               "n_swaps": out["refinement"].get("n_swaps_accepted", 0),
                               "features": out["features"]}
             out = {**cand, **out}
@@ -430,6 +502,25 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                               "n_permutations": rand.get("n_permutations"),
                               "n_failed": rand.get("n_failed")}
         out["y_randomisation"] = rand
+
+        # ---- 5b. the COBRA battery ---------------------------------------- #
+        # Only on the models that got a permutation test, because it costs about
+        # as much and answers a different question: a random hold-out asks
+        # whether the model interpolates among ligands like these, and these ask
+        # whether it can point above its own training range and whether a
+        # campaign driven by it would spend the budget well.
+        out["cobra"] = None
+        if spec.get("cobra") and i < int(spec["n_validated"]):
+            with man.step("cobra_battery", candidate=cand["candidate_id"],
+                          cycles=spec.get("cobra_cycles", 200)) as st:
+                Xsel = Xp.iloc[tr][out["features"]]
+                out["cobra"] = cobra.battery(
+                    out["model"], out["hyperparameters"], Xsel, y[tr],
+                    groups=ligand_key[tr], seed=seed,
+                    n_cycles=int(spec.get("cobra_cycles", 200)),
+                    cycle_repeats=int(spec.get("cobra_cycle_repeats", 50)))
+                st.outputs = dict(out["cobra"]["pcs"])
+
         out["validity"] = validity.assess(out, spec["thresholds"], rand)
         out["rank"] = i + 1
         finals.append(out)
@@ -453,6 +544,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # how the cross-validation was grouped, so the interface can warn when
         # rows outnumber ligands rather than leaving the reader to notice
         "grouping": man.data.get("grouping"),
+        "prefilter": prefilter_record,
         # which models were carried forward, and on what basis
         "keeping": keeping,
         "feature_provenance": feat_record,

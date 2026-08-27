@@ -82,21 +82,22 @@ function loadBokeh(resources) {
   return bokehReady;
 }
 
-function BokehBox({ path, body, caption, reloadKey }) {
+/* `payload` for a fragment the caller already has, `path` for one to fetch. */
+function BokehBox({ path, body, caption, reloadKey, payload }) {
   const [state, setState] = useState({ loading: true });
   const host = useRef(null);
 
   useEffect(() => {
     let dead = false;
     setState({ loading: true });
-    (body ? post(path, body) : api(path))
+    (payload ? Promise.resolve(payload) : (body ? post(path, body) : api(path)))
       .then(async d => {
         await loadBokeh(d.resources);
         if (!dead) setState({ payload: d });
       })
       .catch(e => { if (!dead) setState({ error: e.message }); });
     return () => { dead = true; };
-  }, [path, reloadKey, JSON.stringify(body || {})]);
+  }, [path, reloadKey, payload, JSON.stringify(body || {})]);
 
   useEffect(() => {
     const d = state.payload;
@@ -578,7 +579,101 @@ function BatchReport({ r }) {
   );
 }
 
-function StepFeatures({ session, chosen, setChosen, setError, goNext }) {
+/* The first pass over the descriptor table, with the curve that makes the
+   correlation threshold a decision rather than a convention. On BUNNY the count
+   falls 512 -> 125 -> 38 across 0.2 of threshold, so picking 0.95 "because that
+   is what people use" is picking a descriptor count blind. */
+function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError }) {
+  const [data, setData] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const pf = spec.prefilter || null;
+  const on = !!pf;
+  const corr = pf ? pf.max_correlation : 0.95;
+  const minVar = pf ? pf.min_variance : 1e-4;
+
+  const load = async (over) => {
+    setBusy(true); setError(null);
+    try {
+      setData(await post(`/api/sessions/${session.session_id}/prefilter`, {
+        feature_sets: featureSets, drop_incomplete: drop,
+        min_variance: (over && over.min_variance) ?? minVar,
+        max_correlation: (over && over.max_correlation) ?? corr,
+      }));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const setPf = (patch) => setSpec({ ...spec,
+    prefilter: { min_variance: minVar, max_correlation: corr, ...patch } });
+
+  if (!featureSets.length) return null;
+  return (
+    <div className="card">
+      <div className="spread">
+        <h2>First pass over the descriptor table</h2>
+        <button className="ghost" onClick={() => load()} disabled={busy}>
+          {busy ? "Counting..." : data ? "Recount" : "Show me the curve"}</button>
+      </div>
+      <p className="hint">Optional, and it runs once over the whole table before any
+        split. Both filters are unsupervised - neither looks at your ee or yield - so
+        neither can invent a correlation. They do see the descriptor values of the
+        ligands you will later hold out, which is the trade you are making here.
+        The per-fold preprocessing afterwards is unchanged: still fitted on each
+        fold&rsquo;s training rows only.</p>
+
+      <Pick on={on} label="Run the first pass"
+        desc="Drop near-constant descriptors, then drop near-duplicates, before the
+              modelling preprocessing sees the table."
+        onClick={() => setSpec({ ...spec,
+          prefilter: on ? null : { min_variance: 1e-4, max_correlation: 0.95 } })} />
+
+      {on && <>
+        <div className="row" style={{ marginTop: 12, alignItems: "flex-end" }}>
+          <div style={{ flex: 1, minWidth: 260 }}>
+            <label className="field">Drop descriptors correlated above |r| ={" "}
+              {Number(corr).toFixed(3)}</label>
+            <input type="range" min="0.50" max="1.00" step="0.005" value={corr}
+              style={{ width: "100%" }}
+              onChange={e => setPf({ max_correlation: +e.target.value })}
+              onMouseUp={e => load({ max_correlation: +e.target.value })}
+              onTouchEnd={e => load({ max_correlation: +e.target.value })} />
+            <div className="muted">Independence required: {(1 - corr).toFixed(3)}</div>
+          </div>
+          <div>
+            <label className="field">Near-zero variance below</label>
+            <select value={String(minVar)}
+                    onChange={e => { setPf({ min_variance: +e.target.value });
+                                     load({ min_variance: +e.target.value }); }}>
+              {[0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.05].map(v =>
+                <option key={v} value={v}>{v === 0 ? "keep everything" : v}</option>)}
+            </select>
+            <div className="muted">Variance after min-max scaling, so one number
+              fits every unit. Output stays unscaled.</div>
+          </div>
+        </div>
+
+        {data && data.at_setting && <div className="metrics" style={{ marginTop: 12 }}>
+          <div className="metric"><b>{data.at_setting.n_out}</b>
+            <span>descriptors kept of {data.at_setting.n_in}</span></div>
+          <div className="metric"><b>{data.at_setting.n_dropped_near_zero_variance}</b>
+            <span>near-constant</span></div>
+          <div className="metric"><b>{data.at_setting.n_dropped_correlated}</b>
+            <span>near-duplicates</span></div>
+          <div className="metric"><b>{data.at_setting.n_rows_used}</b>
+            <span>ligands it was computed on</span></div>
+        </div>}
+
+        {data && <BokehBox payload={data} />}
+        {data && <p className="muted">The dashed line is your current threshold.
+          Descriptors dropped here are not lost to the run: descriptor swapping
+          puts a discarded near-duplicate back if it fits better, which is exactly
+          what it is for.</p>}
+      </>}
+    </div>
+  );
+}
+
+function StepFeatures({ session, chosen, setChosen, setError, goNext,
+                        spec, setSpec }) {
   const [sets, setSets] = useState([]);
   const [cov, setCov] = useState(null);
   const [drop, setDrop] = useState(true);
@@ -693,6 +788,9 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext }) {
       </div>
 
       {batch && <div className="card"><BatchReport r={batch} /></div>}
+
+      <PrefilterPanel session={session} featureSets={chosen} drop={drop}
+        spec={spec} setSpec={setSpec} setError={setError} />
 
       {message && <div className="card"><div className="issue info">
         <b>Calculation requested</b><div className="fix">{message}</div></div></div>}
@@ -1070,14 +1168,51 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext })
       <div className="card">
         <h3>Refinement and statistical validity</h3>
         <Pick on={spec.refine} onClick={() => setSpec({ ...spec, refine: !spec.refine })}
-          label="Fine-tune by swapping descriptors within their groups"
-          desc="For each kept model, try replacing each descriptor with other members of
-                its group, and keep a swap only if cross-validation improves." />
+          label="Fine-tune by swapping in the descriptors that were pruned"
+          desc="For each kept model, try putting a discarded near-duplicate back in place
+                of the descriptor it duplicated, and keep the swap only if
+                cross-validation improves." />
+        {spec.refine && <div className="row" style={{ marginTop: 10, alignItems: "flex-end" }}>
+          <div>
+            <label className="field">Alternatives to try</label>
+            <select value={spec.swap_source}
+                    onChange={e => setSpec({ ...spec, swap_source: e.target.value })}>
+              <option value="correlated_twins">the near-duplicates it pruned</option>
+              <option value="descriptor_group">every descriptor in the same group</option>
+              <option value="both">both</option>
+            </select>
+          </div>
+          <div>
+            <label className="field">Rounds</label>
+            <input type="number" min="1" max="10" style={{ width: 80 }}
+              value={spec.refine_rounds}
+              onChange={e => setSpec({ ...spec, refine_rounds: +e.target.value })} />
+          </div>
+          <p className="hint" style={{ flex: 1, minWidth: 280 }}>
+            <b>The near-duplicates it pruned</b> is both the meaningful comparison and
+            the cheap one: those descriptors measure the same thing this one does, and
+            there are a handful of them. On Case Study I that was 38 candidates against
+            84 for the whole group, and 8 against 237 once the model settled - the group
+            route asks &ldquo;does any other steric descriptor fit better&rdquo;, over
+            all 348 of them, and is what made refinement take 99% of a run&rsquo;s time.
+            {spec.prefilter ? " Your first pass does most of the pruning, so its" +
+              " discards are the candidates here." : " With no pruning anywhere -" +
+              " Minimal preprocessing and no first pass - there is nothing discarded" +
+              " to put back, and this finds nothing."}
+          </p>
+        </div>}
         <Pick on={spec.validate} onClick={() => setSpec({ ...spec, validate: !spec.validate })}
           label="Test against chance (y-randomisation)"
           desc="Shuffle the outcome, redo the whole descriptor search, and count how often
                 chance does as well. This is what separates a real correlation from a
                 lucky search." />
+        <Pick on={spec.cobra} onClick={() => setSpec({ ...spec, cobra: !spec.cobra })}
+          label="Run the COBRA battery (extrapolation and a simulated campaign)"
+          desc="Leave-one-out Q2, scaled y-scrambling R2, bootstrap stability of both
+                predictions and coefficients, prediction of the best few ligands the
+                model never saw, and a simulated optimisation campaign scored by
+                precision and recall. Cao & Cavallo, Cell Rep. Phys. Sci. 2024, 5,
+                102348. Runs on the same models as the permutation test." />
         {spec.validate && <div className="row" style={{ marginTop: 10 }}>
           <div><label className="field">Permutations</label>
             <input type="number" min="10" max="1000" value={spec.n_permutations}
@@ -1178,6 +1313,9 @@ function toRunSpec(spec, featureSets, drop) {
     cv_folds: spec.cv_folds, seed: spec.seed, n_best: spec.n_best,
     refine: spec.refine, validate: spec.validate,
     n_best_scope: spec.n_best_scope,
+    prefilter: spec.prefilter || null,
+    swap_source: spec.swap_source, refine_rounds: spec.refine_rounds,
+    cobra: spec.cobra, cobra_cycles: spec.cobra_cycles,
     n_validated: spec.n_validated, n_permutations: spec.n_permutations,
     thresholds: spec.thresholds, use_cache: spec.use_cache,
     max_descriptors: spec.max_descriptors ?? null,
@@ -1310,6 +1448,85 @@ function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
       <img className="plot" alt={kind} src={`/api/runs/${runId}/plot?${q.toString()}`} />
       {caption && <div className="muted" style={{ marginTop: 4 }}>{caption}</div>}
     </div>
+  );
+}
+
+/* The COBRA battery. Kept as its own block because it answers a different
+   question from everything above it: not "does this model describe the ligands I
+   measured" but "would it have found the good ones". */
+function CobraPanel({ c }) {
+  const e = c.extrapolate || {};
+  const o = c.optimisation_cycles || {};
+  const b = c.bootstrap || {};
+  const ys = c.y_scrambling || {};
+  const l = c.leave_one_out || {};
+  return (
+    <>
+      <h3>COBRA battery</h3>
+      <p className="muted">Cao &amp; Cavallo, <i>Cell Rep. Phys. Sci.</i> 2024, 5,
+        102348. Reimplemented against this project&rsquo;s estimators - see
+        backend/cobra.py.</p>
+
+      <div className="metrics">
+        <div className="metric"><b>{num(l.q2, 2)}</b><span>Q&sup2; leave-one-ligand-out</span></div>
+        <div className="metric"><b>{num(ys.scaled_r2_max, 2)}</b><span>scaled R&sup2;, best shuffle</span></div>
+        <div className="metric"><b>{num(b.mad_coefficients, 2)}</b><span>coefficient wander</span></div>
+        <div className="metric"><b>{num(e.mae, 2)}</b><span>MAE on the best {e.n_held_out}</span></div>
+        <div className="metric"><b>{o.precision === null || o.precision === undefined
+          ? "-" : num(o.precision, 2)}</b><span>campaign precision</span></div>
+      </div>
+
+      {ys.scaled_r2_max > 0.5 && <div className="issue warning">
+        <b>Chance got {(ys.scaled_r2_max * 100).toFixed(0)}% of the way to this fit.</b>
+        <div className="fix">The best of {ys.n_cycles} shuffled outcomes reached R&sup2;{" "}
+          {num(ys.null_max, 3)} against this model&rsquo;s {num(ys.observed_r2, 3)}.
+          {ys.shuffle_pearson_max > 0.5 && ` One shuffle also happened to correlate ` +
+            `${num(ys.shuffle_pearson_max, 2)} with the real outcome, which is what ` +
+            `${ys.n_cycles} draws from ${c.n_rows} values will do - that draw is not ` +
+            `evidence of anything.`}</div>
+      </div>}
+
+      {e.n_held_out > 0 && <div className={`issue ${e.mean_shortfall > 0 ? "warning" : "info"}`}>
+        <b>Predicting the best {e.n_held_out} ligand(s) it never saw: MAE {num(e.mae, 2)}.</b>
+        <div className="fix">
+          Trained on the range [{num(e.training_range && e.training_range[0], 1)},{" "}
+          {num(e.training_range && e.training_range[1], 1)}], asked for ligands measured at{" "}
+          {(e.measured || []).map(v => num(v, 1)).join(", ")}, predicted{" "}
+          {(e.predicted || []).map(v => num(v, 1)).join(", ")}.
+          {" "}{e.n_placed_outside_training_range} of {e.n_held_out} were placed above
+          everything in the training set.
+          {e.mean_shortfall > 0 && " " + e.note}
+          {" "}This is the test a random hold-out cannot do, and the one that decides
+          whether the model can point at something better than you already have.
+        </div>
+      </div>}
+
+      {o.n_decisions > 0 && <div className="issue info">
+        <b>Simulated campaign: precision {num(o.precision, 2)}, recall{" "}
+          {num(o.recall, 2)}, accuracy {num(o.accuracy, 2)} over {o.n_decisions} calls.</b>
+        <div className="fix">Of the ligands this model would have told you to make,{" "}
+          {o.precision === null ? "it never recommended one"
+            : `${(o.precision * 100).toFixed(0)}% were actually good`} - against a base
+          rate of {(o.base_rate_good * 100).toFixed(0)}% if you had picked at random.
+          Recall {num(o.recall, 2)} is the share of the good ligands it would have
+          found at all. {o.note}</div>
+      </div>}
+
+      {b.mad_predictions !== null && b.mad_predictions !== undefined &&
+        <div className="issue info">
+          <b>Bootstrap stability over {b.n_cycles} refits, {b.n_ligands_out_per_cycle}{" "}
+            ligand(s) held out each time.</b>
+          <div className="fix">A held-out prediction wanders by{" "}
+            {num(b.mad_predictions, 2)} on average -{" "}
+            {b.mad_predictions_as_fraction_of_range === null ? "" :
+              `${(b.mad_predictions_as_fraction_of_range * 100).toFixed(1)}% of the ` +
+              `${num(b.outcome_range, 1)} range of the data. `}
+            {b.mad_coefficients !== null && b.mad_coefficients !== undefined &&
+              `Coefficients wander by ${num(b.mad_coefficients, 2)}; large swings mean ` +
+              `the descriptors are interchangeable and the equation should not be read ` +
+              `as a physical claim, however good its R2.`}</div>
+        </div>}
+    </>
   );
 }
 
@@ -1473,11 +1690,24 @@ published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test m
             {model.refinement.n_swaps_accepted} kept
             {model.refinement.n_swaps_accepted > 0 &&
               ` (CV R2 ${num(model.refinement.cv_r2_before, 3)} to ` +
-              `${num(model.refinement.cv_r2_after, 3)})`}.</p>
+              `${num(model.refinement.cv_r2_after, 3)})`}.
+            {model.refinement.swap_source &&
+              ` Alternatives came from ${model.refinement.swap_source ===
+                "correlated_twins" ? "the near-duplicates preprocessing pruned"
+                : model.refinement.swap_source === "both"
+                ? "both the pruned near-duplicates and the declared groups"
+                : "the declared descriptor groups"}` +
+              ` - ${model.refinement.n_if_correlated_twins} available that way,` +
+              ` ${model.refinement.n_if_descriptor_group} by group.`}</p>
+          {model.refinement.note &&
+            <div className="issue info"><b>Nothing to swap.</b>
+              <div className="fix">{model.refinement.note}</div></div>}
           {(model.refinement.swaps || []).map((s, i) => <div key={i} className="muted">
             {s.replaced.split("::").pop()} to {s.with.split("::").pop()}{" "}
             ({num(s.cv_r2_before, 3)} to {num(s.cv_r2_after, 3)})</div>)}
         </>}
+
+        {model.cobra && <CobraPanel c={model.cobra} />}
 
         <h3>Look at it</h3>
         <div className="row">
@@ -1792,7 +2022,9 @@ function App() {
   const [spec, setSpec] = useState({
     outcome: "ee", splits: [], preprocessing: [], selection: [],
     models: [], cv_folds: 5, seed: 0, n_best: 10, n_best_scope: "per_workflow",
-    manual_features: [], refine: true, validate: true,
+    manual_features: [], prefilter: null, refine: true,
+    swap_source: "correlated_twins", refine_rounds: 3,
+    cobra: true, cobra_cycles: 200, validate: true,
     n_validated: 5, n_permutations: 50, use_cache: true,
     max_descriptors: null,
     leave_group_out: { group_column: "", held_out_value: "" },
@@ -1852,6 +2084,7 @@ function App() {
           setError={setError} />}
         {step === 1 && <StepFeatures session={session} chosen={featureSets}
           setChosen={setFeatureSets} setError={setError}
+          spec={spec} setSpec={setSpec}
           goNext={(d) => { setDrop(d); setStep(2); }} />}
         {step === 2 && <StepWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
           session={session} featureSets={featureSets}

@@ -41,9 +41,29 @@ def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
     Xd = X.drop(columns=["ligand_smiles"])
     tr = np.array(wf["split"]["train_index"], int)
 
+    # Rebuild the matrix exactly as the run did, in the same order: the first pass
+    # over the whole table, then the recipe fitted on this workflow's training
+    # rows, then the pruned near-duplicates put back on the same scale. A refined
+    # model's feature list can name one of those, and it has to resolve here or
+    # the saved model is not the model that was scored.
+    Xd_full = Xd
+    pf = results.get("prefilter")
+    if pf and pf.get("kept_columns"):
+        Xd = Xd[[c for c in pf["kept_columns"] if c in Xd.columns]]
     pre = workflows.Preprocessor(
-        workflows.PREPROCESSING[wf["spec"]["preprocessing"]]["steps"]).fit(Xd.iloc[tr])
+        workflows.PREPROCESSING[wf["spec"]["preprocessing"]]["steps"]).fit(
+            Xd.iloc[tr], scale_reference=Xd_full.iloc[tr])
     Xp = pre.transform(Xd)
+    extra = [c for c in model["features"] if c not in Xp.columns]
+    if extra:
+        Xp = pd.concat([Xp, pre.transform_extra(Xd_full, extra)], axis=1)
+    missing = [c for c in model["features"] if c not in Xp.columns]
+    if missing:
+        raise KeyError(
+            f"Cannot rebuild this model: {len(missing)} of its descriptors are "
+            f"not reconstructible from the run's descriptor matrix - "
+            f"{', '.join(c.split('::')[-1] for c in missing[:3])}. The run's "
+            f"artifacts may be from an older version.")
 
     from . import modeling
     est = modeling.build(model["model"], model["hyperparameters"],
@@ -58,9 +78,12 @@ def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
         n += 1
     d.mkdir(parents=True)
 
+    # The *full* column set, not the prefiltered one: predicting with this model
+    # may need a descriptor the recipe pruned but refinement swapped back in, and
+    # transform_extra can only find it if the column survives the reindex.
     joblib.dump({"estimator": est, "preprocessor": pre,
                  "features": model["features"],
-                 "descriptor_columns": list(Xd.columns)}, d / "model.joblib")
+                 "descriptor_columns": list(Xd_full.columns)}, d / "model.joblib")
 
     meta = {
         "name": name,
@@ -207,6 +230,12 @@ def predict(folder: str, ligands: list[str]) -> dict:
 
     Xd = X.drop(columns=["ligand_smiles"]).reindex(columns=bundle["descriptor_columns"])
     Xp = bundle["preprocessor"].transform(Xd)
+    # A refined model can use a descriptor the recipe pruned; the saved
+    # preprocessor carries the statistics to put it back on the same scale.
+    extra = [c for c in bundle["features"] if c not in Xp.columns]
+    if extra:
+        Xp = pd.concat([Xp, bundle["preprocessor"].transform_extra(Xd, extra)],
+                       axis=1)
     A = Xp[bundle["features"]].to_numpy(float)
 
     est = bundle["estimator"]

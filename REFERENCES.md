@@ -66,6 +66,26 @@ train–validation gap. It is an independent implementation, **not** a copy:
 Numbers from `sparse_mlr` should be checked against those notebooks before being
 trusted.
 
+**COBRA — benchmarking regression models on few-entry catalysis datasets**
+Cao, Z.; Cavallo, L. et al. *COBRA web application to benchmark linear regression
+models for catalyst optimization with few-entry datasets.* *Cell Reports Physical
+Science* **2024**, *5*, 102348.
+DOI [10.1016/j.xcrp.2024.102348](https://doi.org/10.1016/j.xcrp.2024.102348).
+Code: https://github.com/AOCD-lab/cobra — **MIT licensed**.
+
+*Used for:* `backend/cobra.py` implements its five tests — leave-one-out Q²,
+scaled-R² y-scrambling, bootstrap stability of predictions *and* of coefficients,
+prediction of the top few systems held out by measured performance, and a
+simulated optimisation campaign scored by precision / recall / accuracy. Their
+implementation drives a Fortran best-subset MLR through matrix files on disk;
+ours has to run any of this project's estimators on an in-memory dataframe and to
+group by ligand, which their matrix format has no notion of. So the procedures
+are followed and the code is not copied, even though the MIT licence would allow
+it. The two tests that exist nowhere else in this project are the extrapolation
+to the best few and the campaign simulation, and they are the point of the paper:
+a random hold-out asks whether a model interpolates among the ligands you have,
+and a catalyst optimisation asks whether it can point above them.
+
 ## Libraries
 
 | Library | Used for | Citation |
@@ -104,6 +124,9 @@ those numbers; it does not compute them.
 | Ligand-class one-hot baseline | `baselines.py` | BUNNY SI §6.4 |
 | Bidirectional stepwise MLR with intra-model collinearity limit | `sparse_mlr.py` | Sigman lab workflow, as above |
 | y-randomisation | `validity.py` | Rücker, C.; Rücker, G.; Meringer, M. *J. Chem. Inf. Model.* **2007**, *47*, 2345–2357 |
+| Scaled-R² y-scrambling, bootstrap prediction/coefficient stability, extrapolation to the best few, simulated optimisation campaign | `cobra.py` | Cao & Cavallo, *Cell Rep. Phys. Sci.* **2024**, *5*, 102348 (MIT); reimplemented |
+| Near-zero-variance and correlation prefilter, with the descriptor-count curve | `prefilter.py` | standard feature filtering (cf. caret's `nearZeroVar`); the two-rule form and the curve are this project's |
+| Descriptor swapping among the near-duplicates preprocessing pruned | `refine.py` | this project |
 | Content-addressed provenance and caching | `provenance.py`, `cache.py` | this project |
 | Append-only descriptor stores | `featurestore.py` | this project |
 

@@ -14,8 +14,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (cache, chem, depict, export, features, featurestore, ingest,
-               modeling, pipeline, plots, runtime, sessions, store, validity,
-               workflows)
+               interactive, modeling, pipeline, plots, prefilter, runtime,
+               sessions, store, validity, workflows)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable
 
@@ -312,6 +312,36 @@ async def add_batch(key: str, file: UploadFile = File(...), note: str = "",
         tmp_path.unlink(missing_ok=True)
 
 
+@app.post("/api/sessions/{session_id}/prefilter")
+def prefilter_preview(session_id: str, body: dict):
+    """How many descriptors the first pass would keep, at every threshold.
+
+    Runs before any model, so it is cheap (0.03 s over 512 descriptors) and can
+    be re-run as the user drags the threshold. Returns the curve plus the Bokeh
+    fragment for it, and the counts at the currently chosen setting.
+    """
+    if not body.get("feature_sets"):
+        raise HTTPException(400, "Pick at least one descriptor database first.")
+    ligands = _clean(session_id)["ligands"]
+    X, _rec = features.build_matrix(ligands, body["feature_sets"],
+                                    bool(body.get("drop_incomplete", True)))
+    Xd = X.drop(columns=["ligand_smiles"])
+    min_var = float(body.get("min_variance", prefilter.DEFAULT_MIN_VARIANCE))
+    max_corr = body.get("max_correlation", prefilter.DEFAULT_MAX_CORRELATION)
+    curve = prefilter.curve(Xd, min_variance=min_var)
+    at_setting = None
+    if max_corr is not None:
+        _kept, rec = prefilter.apply(Xd, min_var, float(max_corr))
+        at_setting = {k: v for k, v in rec.items()
+                      if k not in ("kept_columns", "dropped_correlated",
+                                   "dropped_near_zero_variance", "twin_of",
+                                   "twin_r", "variance_of_dropped")}
+    return ok({**interactive.prefilter_curve(
+                   curve, None if max_corr is None else float(max_corr)),
+               "variance_curve": prefilter.variance_curve(Xd),
+               "at_setting": at_setting})
+
+
 @app.post("/api/sessions/{session_id}/coverage")
 def coverage(session_id: str, body: dict):
     if not body.get("feature_sets"):
@@ -387,6 +417,34 @@ def _prepare(session_id: str, spec: dict):
     return table, X[mask].reset_index(drop=True), sub[mask].reset_index(drop=True), record
 
 
+def _twin_counts(Xd, spec: dict) -> list[int]:
+    """How many near-duplicates each retained descriptor would have discarded.
+
+    Measured at the tightest correlation threshold the plan uses, first pass or
+    recipe, since that is the one that decides how many twins exist. Returns one
+    count per keeper, so the estimate can be pessimistic about which descriptors
+    the model ends up with.
+    """
+    thresholds = []
+    pf = spec.get("prefilter")
+    if isinstance(pf, dict) and pf.get("max_correlation") is not None:
+        thresholds.append(float(pf["max_correlation"]))
+    for wf in spec.get("workflows") or []:
+        for step in workflows.PREPROCESSING.get(wf.get("preprocessing"),
+                                                {}).get("steps", []):
+            if step.get("op") == "drop_correlated":
+                thresholds.append(float(step.get("threshold", 0.95)))
+    if not thresholds:
+        return []
+    corr = prefilter._abs_corr(Xd.astype(float))
+    cols = list(Xd.columns)
+    _drop, twin = prefilter._greedy_correlated(corr, cols, min(thresholds))
+    per_keeper: dict[str, int] = {}
+    for _d, (keeper, _r) in twin.items():
+        per_keeper[keeper] = per_keeper.get(keeper, 0) + 1
+    return sorted(per_keeper.values(), reverse=True)
+
+
 @app.post("/api/sessions/{session_id}/estimate")
 def estimate(session_id: str, body: dict):
     spec = {**pipeline.DEFAULT_SPEC, **body}
@@ -395,12 +453,14 @@ def estimate(session_id: str, body: dict):
     _, X, sub, record = _prepare(session_id, spec)
     y = sub[spec["outcome"]].to_numpy(float)
     Xd = X.drop(columns=["ligand_smiles"]).fillna(0.0).to_numpy(float)
-    # The descriptor groups are what set the refinement cost: a swap trial is one
-    # cross-validation per other member of the group. Without them the estimate
-    # falls back to a flat guess of 25 and understates a BUNNY run enormously.
+    # What sets the refinement cost depends on where the swaps come from. By
+    # declared group it is the group sizes; by pruned near-duplicate it is the
+    # correlation structure, which has to be measured - cheaply, 0.03 s over 512
+    # descriptors, and worth it: the two differ by a factor of thirty here.
+    n_feat = workflows.descriptor_cap(len(y), spec.get("max_descriptors"))[0]
+    twin_counts = _twin_counts(X.drop(columns=["ligand_smiles"]), spec)
     est = runtime.estimate(spec, Xd, y, record.get("descriptor_groups"),
-                           workflows.descriptor_cap(
-                               len(y), spec.get("max_descriptors"))[0])
+                           n_feat, twin_counts)
     dropping = spec.get("drop_incomplete", True)
     return ok({**est, "n_ligands_used": int(len(y)),
                "n_descriptors": int(Xd.shape[1]),
@@ -477,7 +537,6 @@ def plot(run_id: str, kind: str, candidate_id: str | None = None,
 @app.get("/api/runs/{run_id}/interactive")
 def interactive_parity(run_id: str, candidate_id: str | None = None):
     """Predicted vs measured, with the ligand on hover. See interactive.py."""
-    from . import interactive
     return ok(interactive.parity(RUNS_DIR / _safe_id("run", run_id), candidate_id))
 
 
@@ -558,7 +617,6 @@ def model_projection(folder: str, body: dict):
     Uses only the descriptors the model actually selected, so the picture is the
     space the model sees rather than the whole library.
     """
-    from . import interactive
 
     meta = store.get_saved(folder)
     feats = meta["features"]

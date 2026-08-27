@@ -93,8 +93,15 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `_header_likeness`, score the rows below instead of the boundary | `ingest.py` | `test_a_text_entry_in_the_first_data_row_does_not_move_the_header` |
 | in the `manual` branch, let the rows/3 cap trim the list | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
 | in the `manual` branch, drop the `not_available` warning | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
-| in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
-| in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_measured_not_guessed` |
+| in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_measured_not_guessed` |
+| in `apply`, return `_minmax(df[cols])` instead of `df[cols]` | `prefilter.py` | `test_the_variance_filter_returns_unscaled_descriptors` |
+| in `apply`, set `dropped_const = []` (keep only the scaled-variance rule) | `prefilter.py` | `test_the_two_variance_rules_catch_different_failures` |
+| in `swap_candidates`, fall back to `groups` for `correlated_twins` | `refine.py` | `test_swaps_come_from_the_pruned_near_duplicates_not_the_whole_group` |
+| in `transform_extra`, rescale on the rows given rather than the fitted stats | `workflows.py` | `test_a_pruned_descriptor_comes_back_on_the_training_scale` |
+| in `leave_one_out`, key on the row index instead of `groups` | `cobra.py` | `test_cobra_leaves_out_a_ligand_not_a_row` |
+| in `extrapolate`, hold out a random few instead of `argsort(y)[-k:]` | `cobra.py` | `test_cobra_extrapolation_holds_out_the_best_not_a_random_few` |
+| in `y_scrambling`, permute a descriptor column instead of `y` | `cobra.py` | `test_cobra_y_scrambling_permutes_the_outcome_and_nothing_else` |
 
 `git checkout -- backend/` puts everything back.
 

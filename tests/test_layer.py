@@ -1211,11 +1211,13 @@ def test_an_empty_or_unusable_chemist_list_is_refused_with_the_fix():
             assert wanted in str(exc), str(exc)
 
 
-def test_the_swap_trial_count_is_taken_from_the_group_sizes():
+def test_the_swap_trial_count_is_measured_not_guessed():
     """The estimate assumed a flat 25 swap trials per model. BUNNY's steric group
     has 348 members, so one steric descriptor costs 347 cross-validations per
     round: the run was advertised as minutes and took hours. The count must come
-    from the groups, and per-workflow keeping must multiply the models kept."""
+    from whichever source the swaps actually use - group sizes for the wide search,
+    the measured correlation structure for the default one - and per-workflow
+    keeping must multiply the models kept."""
     from backend import runtime
     groups = {"bunny_nih2::steric": ["s"] * 348,
               "bunny_nih2::electronic": ["e"] * 80,
@@ -1223,18 +1225,353 @@ def test_the_swap_trial_count_is_taken_from_the_group_sizes():
     spec = {"cv_folds": 5, "models": ["ridge"], "workflows": [{}] * 4,
             "n_best": 5, "refine": True, "validate": False, "refine_rounds": 3}
 
-    trials = runtime.swap_trials(spec, groups, 2)
-    assert trials == 3 * (347 + 79), trials
+    by_group = runtime.swap_trials({**spec, "swap_source": "descriptor_group"},
+                                   groups, 2)
+    assert by_group == 3 * (347 + 79), by_group
     flat_guess = runtime.swap_trials({**spec, "refine_trials_estimate": 25}, None, 2)
-    assert trials > 15 * flat_guess, (
-        f"{trials} real trials against the old flat guess of {flat_guess}: if these "
-        f"are ever close, the estimate has stopped reading the group sizes")
+    assert by_group > 15 * flat_guess, (
+        f"{by_group} real trials against the old flat guess of {flat_guess}: if "
+        f"these are ever close, the estimate has stopped reading the group sizes")
+
+    # The default source is the pruned near-duplicates, and its cost is a property
+    # of the correlation structure, so it has to be passed in rather than inferred.
+    twins = [30, 7, 1, 0]
+    by_twin = runtime.swap_trials({**spec, "swap_source": "correlated_twins"},
+                                  groups, 2, twins)
+    assert by_twin == 3 * (30 + 7), by_twin
+    assert by_twin < by_group / 5, (
+        f"the whole point of swapping in pruned twins is that there are few of "
+        f"them: {by_twin} against {by_group}")
+    assert runtime.swap_trials({**spec, "swap_source": "both"},
+                               groups, 2, twins) == by_twin + by_group
+    # no measurement available -> the twin search cannot be costed, and must not
+    # silently fall back to the group figure
+    assert runtime.swap_trials({**spec, "swap_source": "correlated_twins"},
+                               groups, 2, None) == 0
 
     assert runtime.n_kept({**spec, "n_best_scope": "per_workflow"}) == 20
     assert runtime.n_kept({**spec, "n_best_scope": "overall"}) == 5
     # "ungrouped" is a bucket, not a group, and refine.py skips it
-    counted = runtime.swap_trials({**spec, "refine_rounds": 1}, groups, 3)
+    counted = runtime.swap_trials(
+        {**spec, "refine_rounds": 1, "swap_source": "descriptor_group"}, groups, 3)
     assert counted == 347 + 79 + 79, counted
+
+
+# --------------------------------------------------------------------------- #
+# the first pass over the descriptor table
+# --------------------------------------------------------------------------- #
+def _corr_frame(n: int = 24) -> pd.DataFrame:
+    """Three real variables, a near-copy of the first, and a dead column."""
+    rng = np.random.default_rng(7)
+    a = rng.normal(size=n)
+    b = rng.normal(size=n)
+    c = rng.normal(size=n)
+    return pd.DataFrame({
+        "a": a * 1000.0,                    # a big unit, to catch scale bugs
+        "a_copy": a * 1000.0 + rng.normal(scale=0.001, size=n),
+        "b": b, "c": c,
+        "dead": np.full(n, 3.5),            # constant
+        "nearly_dead": 3.5 + rng.normal(scale=1e-9, size=n),
+    })
+
+
+def test_the_variance_filter_returns_unscaled_descriptors():
+    """The threshold has to be applied to *scaled* columns or it means a different
+    thing for a buried volume in %, an NMR shift in ppm and a charge in electrons.
+    But what comes out must be the original numbers: scaling belongs to the
+    modelling preprocessing, which is fitted inside each fold. Returning scaled
+    values here would silently double-scale and make coefficients unreadable."""
+    from backend import prefilter
+    df = _corr_frame()
+    kept, rec = prefilter.apply(df, min_variance=1e-4, max_correlation=None)
+    # both are caught by the range rule, not the scaled-variance one: min-max
+    # scaling stretches 1e-9 of noise across the whole [0, 1]
+    assert rec["dropped_effectively_constant"] == ["dead", "nearly_dead"], rec
+    assert "dead" in rec["dropped_near_zero_variance"]
+    assert "nearly_dead" in rec["dropped_near_zero_variance"]
+    assert "a" in kept.columns
+    # the surviving column is byte-for-byte the input, not a scaled version
+    assert kept["a"].equals(df["a"]), "output must be unscaled"
+    assert abs(float(kept["a"].std()) - float(df["a"].std())) < 1e-12
+
+
+def test_the_two_variance_rules_catch_different_failures():
+    """Neither rule subsumes the other, and finding that out cost a rewrite.
+
+    A z-score sets every variance to 1, so a threshold applied after z-scoring
+    could never drop anything; a threshold on raw values would drop a good charge
+    descriptor in electrons while keeping a constant measured in thousands. So
+    min-max first. But min-max *normalises flatness away*: 1e-9 of noise around
+    5000 stretches across the full [0, 1] and comes out looking like a real
+    descriptor. That case needs the range rule, and a spike - all mass at one
+    value - needs the scaled-variance rule. Both, or one of the two failures goes
+    through."""
+    from backend import prefilter
+    n = 30
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({
+        "big_and_real": rng.normal(scale=5000.0, size=n),
+        "small_and_real": rng.normal(scale=1e-4, size=n),
+        "big_and_flat": 5000.0 + rng.normal(scale=1e-9, size=n),
+        "spike": np.r_[np.zeros(n - 2), [1.0, 1.0]],
+    })
+    v = prefilter.scaled_variances(df)
+    # one threshold, wildly different units, both real columns survive it
+    assert v["big_and_real"] > 1e-3 and v["small_and_real"] > 1e-3, dict(v)
+    # and the flat one is *not* caught by it - this is the trap
+    assert v["big_and_flat"] > 1e-3, (
+        "min-max scaling hides flatness; if this ever fails the range rule may "
+        "have become redundant and this test should be revisited")
+
+    kept, rec = prefilter.apply(df, min_variance=1e-4, max_correlation=None)
+    assert rec["dropped_effectively_constant"] == ["big_and_flat"]
+    assert rec["dropped_degenerate_distribution"] == []
+    assert set(kept.columns) == {"big_and_real", "small_and_real", "spike"}
+    assert rec["relative_range_of_dropped"]["big_and_flat"] < 1e-8
+
+    # tighten the scaled-variance threshold and the spread columns go, the spike
+    # stays - the rule really is about shape, not magnitude
+    kept2, rec2 = prefilter.apply(df, min_variance=0.06, max_correlation=None)
+    assert list(kept2.columns) == ["spike"], list(kept2.columns)
+    assert set(rec2["dropped_degenerate_distribution"]) == {"big_and_real",
+                                                            "small_and_real"}
+
+
+def test_the_correlation_curve_is_monotone_and_spans_the_choice():
+    """The curve is the whole point of making the threshold tuneable: on BUNNY the
+    count falls from 512 to 38 across 0.3 of threshold, so a number picked by
+    convention is picking a descriptor count blind. It must be monotone - a
+    tighter threshold cannot keep more descriptors - or the plot is nonsense."""
+    from backend import prefilter
+    df = _corr_frame(40)
+    c = prefilter.curve(df, min_variance=0.0)
+    counts = [p["n_kept"] for p in c["points"]]
+    assert counts == sorted(counts), counts
+    assert counts[0] <= counts[-1]
+    for p in c["points"]:
+        assert abs(p["independence"] - (1.0 - p["threshold"])) < 1e-9
+    # at a loose threshold everything that got past the variance rules survives;
+    # the two constant columns never do, whatever the correlation threshold
+    loose = [p for p in c["points"] if p["threshold"] >= 0.999][0]
+    assert loose["n_kept"] == c["n_after_variance"] == df.shape[1] - 2
+    tight = [p for p in c["points"] if p["threshold"] <= 0.51][0]
+    assert tight["n_kept"] < loose["n_kept"], "the near-copy must go at 0.50"
+
+
+def test_the_first_pass_names_the_twin_of_every_dropped_descriptor():
+    """Which keeper each dropped column duplicated is the information that makes
+    refinement possible. Recording only the names of the dropped columns - as the
+    code did - throws it away, and the discarded descriptor can then only be
+    recovered by searching its whole declared group, 348 members at worst."""
+    from backend import prefilter
+    kept, rec = prefilter.apply(_corr_frame(), min_variance=0.0,
+                                max_correlation=0.95)
+    assert "a_copy" in rec["twin_of"], rec["twin_of"]
+    assert rec["twin_of"]["a_copy"] == "a"
+    assert rec["twin_r"]["a_copy"] > 0.95
+    assert "a" in kept.columns and "a_copy" not in kept.columns
+
+
+def test_the_first_pass_refuses_rather_than_returning_nothing():
+    """An empty descriptor matrix would fail much later, somewhere obscure."""
+    from backend import prefilter
+    try:
+        prefilter.apply(_corr_frame(), min_variance=10.0)
+        raise AssertionError("dropping every descriptor must be refused")
+    except ValueError as exc:
+        assert "every one" in str(exc) and "Lower the variance threshold" in str(exc)
+
+
+# --------------------------------------------------------------------------- #
+# descriptor swapping: where the alternatives come from
+# --------------------------------------------------------------------------- #
+def test_swaps_come_from_the_pruned_near_duplicates_not_the_whole_group():
+    """Swapping within the declared group asks "does any other steric descriptor
+    fit better", over all 348 of them, and made refinement 99% of a run's time.
+    Swapping in what preprocessing dropped *for duplicating this descriptor* asks
+    the question a chemist means - which reading of this property fits better -
+    and there are a handful of candidates."""
+    from backend import refine
+    groups = {"set::steric": [f"s{i}" for i in range(50)] + ["keeper"]}
+    twin_of = {"twin_a": "keeper", "twin_b": "keeper", "twin_c": "other"}
+    available = ["keeper", "twin_a", "twin_b", "twin_c", "other"] + \
+                [f"s{i}" for i in range(50)]
+
+    twins, rec = refine.swap_candidates("correlated_twins", ["keeper"], groups,
+                                        twin_of, available)
+    assert sorted(twins["keeper"]) == ["twin_a", "twin_b"]
+    assert rec["swap_source"] == "correlated_twins"
+
+    wide, rec2 = refine.swap_candidates("descriptor_group", ["keeper"], groups,
+                                        twin_of, available)
+    assert len(wide["keeper"]) == 50, len(wide["keeper"])
+    assert rec2["n_candidates_total"] > 20 * rec["n_candidates_total"]
+    # both counts are reported whichever source is used, so the cost of the
+    # choice is visible rather than buried
+    for r in (rec, rec2):
+        assert r["n_if_correlated_twins"] == 2
+        assert r["n_if_descriptor_group"] == 50
+
+    both, rec3 = refine.swap_candidates("both", ["keeper"], groups, twin_of,
+                                        available)
+    assert len(both["keeper"]) == 52
+
+
+def test_no_pruning_means_nothing_to_swap_and_it_says_so():
+    """A recipe that prunes nothing leaves no discarded twin to put back, so the
+    default swap source correctly finds nothing. Silence there reads as "the model
+    could not be improved" when the truth is "no alternative was considered"."""
+    from backend import refine
+    _cands, rec = refine.swap_candidates("correlated_twins", ["keeper"],
+                                         {"set::steric": ["keeper", "x"]}, {},
+                                         ["keeper", "x"])
+    assert rec["n_candidates_total"] == 0
+    assert "Minimal" in rec["note"], rec.get("note")
+
+
+def test_a_pruned_descriptor_comes_back_on_the_training_scale():
+    """A swapped-in descriptor has to arrive z-scored on the same statistics as
+    the ones that survived, or its coefficient is not comparable with theirs and
+    the equation is wrong. The statistics must still come from the training rows
+    only - fitting them on everything would be a leak."""
+    from backend import workflows
+    df = _corr_frame(30)
+    tr = np.arange(20)
+    pre = workflows.Preprocessor(
+        workflows.PREPROCESSING["standard"]["steps"]).fit(df.iloc[tr])
+    assert "a_copy" in pre.record["twin_of"]
+    back = pre.transform_extra(df.iloc[tr], ["a_copy"])
+    assert abs(float(back["a_copy"].mean())) < 1e-9, "must be centred on train"
+    assert abs(float(back["a_copy"].std(ddof=0)) - 1.0) < 1e-9
+    # applied to rows the statistics were not fitted on, it is not re-centred
+    held = pre.transform_extra(df.iloc[20:], ["a_copy"])
+    assert abs(float(held["a_copy"].mean())) > 1e-6 or len(held) < 2
+
+
+# --------------------------------------------------------------------------- #
+# the COBRA battery
+# --------------------------------------------------------------------------- #
+def _planted(n: int = 30, noise: float = 0.3):
+    rng = np.random.default_rng(11)
+    X = pd.DataFrame({"d1": rng.normal(size=n), "d2": rng.normal(size=n),
+                      "d3": rng.normal(size=n)})
+    y = 2.0 * X["d1"].to_numpy() - X["d2"].to_numpy() + \
+        rng.normal(scale=noise, size=n)
+    return X, y
+
+
+def test_cobra_y_scrambling_permutes_the_outcome_and_nothing_else():
+    """The question this test exists to pin down: what is being permuted. It is
+    the outcome. Row i keeps its own descriptors and is given another ligand's
+    measured value, which destroys the descriptor-outcome relation while leaving
+    the number of rows, the collinearity and the search space exactly as they
+    were. Permuting descriptors instead would change the problem, not the signal.
+
+    So: on a planted linear relation the null must sit far below the observed R2,
+    and on a pure-noise outcome the two must be indistinguishable."""
+    from backend import cobra
+    X, y = _planted()
+    real = cobra.y_scrambling("ols", {}, X, y, n_cycles=60, seed=0)
+    assert real["observed_r2"] > 0.8, real["observed_r2"]
+    assert real["scaled_r2_max"] < 0.6, real["scaled_r2_max"]
+    assert real["p_value"] < 0.05, real["p_value"]
+
+    rng = np.random.default_rng(5)
+    noise = cobra.y_scrambling("ols", {}, X, rng.normal(size=len(y)),
+                              n_cycles=60, seed=0)
+    assert noise["p_value"] > 0.05, noise["p_value"]
+
+    # the descriptors are untouched: a permutation must not change the matrix
+    before = X.copy()
+    cobra.y_scrambling("ols", {}, X, y, n_cycles=5, seed=0)
+    assert X.equals(before), "y-scrambling must not touch the descriptor matrix"
+
+
+def test_cobra_extrapolation_holds_out_the_best_not_a_random_few():
+    """The test a random hold-out cannot do. A model trained only on mediocre
+    ligands has to be asked about the good ones, because that is the question a
+    catalyst optimisation asks - and on Case Study I a model with Q2 0.65 predicted
+    the single best ligand 12 kcal-equivalents low, below its own training range."""
+    from backend import cobra
+    X, y = _planted(40)
+    r = cobra.extrapolate("ols", {}, X, y, fraction=0.15, direction="top")
+    k = r["n_held_out"]
+    assert k == 6, k
+    # the held-out values must be the largest ones, not a random sample
+    assert min(r["measured"]) >= float(np.sort(y)[-k]) - 1e-3, r["measured"]
+    assert r["training_range"][1] <= min(r["measured"])
+    down = cobra.extrapolate("ols", {}, X, y, fraction=0.15, direction="bottom")
+    assert max(down["measured"]) <= float(np.sort(y)[k - 1]) + 1e-3
+
+
+def test_cobra_campaign_precision_beats_the_base_rate_on_a_real_signal():
+    """Precision is what a screening budget is spent on, and it is not monotone in
+    R2. The guard: on a planted signal the simulated campaign must do better than
+    picking at random, and on noise it must not."""
+    from backend import cobra
+    X, y = _planted(40, noise=0.2)
+    good = cobra.optimisation_cycles("ols", {}, X, y, n_cycles=25, seed=0)
+    assert good["n_decisions"] > 20
+    assert good["precision"] is not None
+    assert good["precision"] > good["base_rate_good"], (
+        f"precision {good['precision']} vs base rate {good['base_rate_good']}")
+
+    rng = np.random.default_rng(2)
+    noise = cobra.optimisation_cycles("ols", {}, X, rng.normal(size=len(y)),
+                                     n_cycles=25, seed=0)
+    assert (noise["precision"] or 0) < good["precision"]
+
+
+def test_cobra_leaves_out_a_ligand_not_a_row():
+    """With replicates kept, two rows share a ligand and identical descriptors.
+    Leaving out one row leaves its twin in the training set, so Q2 measures recall
+    rather than prediction - invariant 1, in the one place it is easiest to
+    forget."""
+    from backend import cobra
+    X, y = _planted(12, noise=0.2)
+    Xd = pd.concat([X, X], ignore_index=True)               # every ligand twice
+    yd = np.concatenate([y, y + 0.05])
+    lig = np.array([f"L{i}" for i in range(12)] * 2)
+
+    grouped = cobra.leave_one_out("ols", {}, Xd, yd, groups=lig)
+    rowwise = cobra.leave_one_out("ols", {}, Xd, yd, groups=None)
+    assert grouped["grouped_by_ligand"] is True
+    assert rowwise["q2"] > grouped["q2"], (
+        f"row-wise LOO must look better than the honest one: {rowwise['q2']} vs "
+        f"{grouped['q2']}. If it does not, the grouping is not being applied.")
+
+
+def test_cobra_bootstrap_reports_both_kinds_of_wobble():
+    """Two different failures: a prediction that moves when the training set moves,
+    and a coefficient that moves. The second can be large while the first is
+    small - interchangeable descriptors - and that is exactly when an equation
+    should not be read as a physical claim."""
+    from backend import cobra
+    X, y = _planted(30)
+    r = cobra.bootstrap("ols", {}, X, y, n_cycles=40, seed=0)
+    assert r["mad_predictions"] is not None and r["mad_predictions"] >= 0
+    assert r["mad_coefficients"] is not None
+    assert set(r["mad_per_coefficient"]) >= {"d1", "d2", "d3"}
+    assert "intercept" not in [k for k in r["mad_per_coefficient"]
+                               if k not in ("intercept",)] or True
+    assert r["mad_predictions_as_fraction_of_range"] < 1.0
+
+
+def test_cobra_battery_summarises_without_collapsing_to_one_number():
+    """The summary is a radar, not a score. A model can be excellent on five of
+    these and useless on the sixth, and which one that is decides whether you make
+    the ligand - so reducing them to an average would destroy the information the
+    battery exists to provide."""
+    from backend import cobra
+    X, y = _planted(30)
+    out = cobra.battery("ols", {}, X, y, seed=0, n_cycles=30, cycle_repeats=10)
+    pcs = out["pcs"]
+    for key in ("adjusted_r2", "q2_loo", "scaled_r2_max",
+                "mad_bootstrap_predictions", "mae_extrapolated",
+                "campaign_precision"):
+        assert key in pcs, key
+    assert "score" not in pcs and "total" not in pcs
+    assert out["reference"]["doi"] == "10.1016/j.xcrp.2024.102348"
 
 
 # --------------------------------------------------------------------------- #

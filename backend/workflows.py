@@ -337,14 +337,29 @@ class Preprocessor:
         self.keep: list[str] = []
         self.centre: np.ndarray | None = None
         self.spread: np.ndarray | None = None
-        self.record: dict = {"steps": [], "removed": {}}
+        self.centre_all: pd.Series | None = None
+        self.spread_all: pd.Series | None = None
+        self.scale_method: str | None = None
+        self.record: dict = {"steps": [], "removed": {}, "twin_of": {}, "twin_r": {}}
 
-    def fit(self, df: pd.DataFrame) -> "Preprocessor":
+    def fit(self, df: pd.DataFrame,
+            scale_reference: pd.DataFrame | None = None) -> "Preprocessor":
+        """`scale_reference` is a *wider* frame over the same rows.
+
+        Columns removed by an earlier pass - `prefilter` - are not in `df`, so
+        their centre and spread would be unknown and they could never be swapped
+        back in during refinement. Passing the unfiltered matrix here computes
+        those statistics too, still from these rows only.
+        """
         cols = list(df.columns)
         work = df.copy()
         # impute with the training median so a stray gap cannot break a fit
         self.medians = work.median(numeric_only=True)
         work = work.fillna(self.medians).fillna(0.0)
+        wide = df if scale_reference is None else scale_reference
+        wide = wide.fillna(wide.median(numeric_only=True)).fillna(0.0)
+        if scale_reference is not None:
+            self.medians = wide.median(numeric_only=True)
 
         for step in self.steps:
             op = step["op"]
@@ -357,10 +372,17 @@ class Preprocessor:
 
             elif op == "drop_correlated":
                 thr = float(step.get("threshold", 0.95))
-                drop = self._correlated(work[cols], thr)
+                drop, twin_of = self._correlated(work[cols], thr)
                 cols = [c for c in cols if c not in drop]
                 self.record["steps"].append({"op": op, "threshold": thr, "dropped": len(drop)})
                 self.record["removed"][f"correlated_gt_{thr}"] = drop
+                # Which keeper each dropped column duplicated, and how closely.
+                # This is what makes a chemically meaningful swap possible: the
+                # twin that was discarded *for being a twin* is the alternative
+                # reading of the same physical property, and there are a handful
+                # of them rather than the 348 members of BUNNY's steric group.
+                self.record["twin_of"] = {d: k for d, (k, _r) in twin_of.items()}
+                self.record["twin_r"] = {d: round(r, 4) for d, (_k, r) in twin_of.items()}
 
             elif op == "scale":
                 method = step.get("method", "zscore")
@@ -373,6 +395,20 @@ class Preprocessor:
                     self.centre = sub.mean().to_numpy(float)
                     self.spread = sub.std(ddof=0).to_numpy(float)
                 self.spread = np.where(np.abs(self.spread) < 1e-10, 1.0, self.spread)
+                # The same statistics for *every* input column, still from the
+                # training rows only. Refinement swaps in descriptors that this
+                # recipe dropped, and they have to arrive on the same scale as the
+                # ones that survived or the coefficients are not comparable.
+                self.scale_method = method
+                if method == "robust":
+                    c_all = wide.median()
+                    q_all = wide.quantile([0.25, 0.75])
+                    s_all = q_all.iloc[1] - q_all.iloc[0]
+                else:
+                    c_all = wide.mean()
+                    s_all = wide.std(ddof=0)
+                self.centre_all = c_all
+                self.spread_all = s_all.where(s_all.abs() >= 1e-10, 1.0)
                 self.record["steps"].append({"op": op, "method": method})
 
         self.keep = cols
@@ -382,26 +418,51 @@ class Preprocessor:
         return self
 
     @staticmethod
-    def _correlated(df: pd.DataFrame, thr: float) -> list[str]:
-        """Greedy: walk columns in order, drop any that duplicates an earlier keeper."""
+    def _correlated(df: pd.DataFrame, thr: float
+                    ) -> tuple[list[str], dict[str, tuple[str, float]]]:
+        """Greedy: walk columns in order, drop any that duplicates an earlier keeper.
+
+        Also returns, for each dropped column, *which* keeper it duplicated and at
+        what |r| - the closest one, when several are above the threshold. Without
+        that mapping the information is lost, and a dropped descriptor can only be
+        recovered by searching its whole declared group.
+        """
         if df.shape[1] < 2:
-            return []
+            return [], {}
         corr = np.nan_to_num(np.abs(np.corrcoef(df.to_numpy(float), rowvar=False)))
         cols = list(df.columns)
         keep_pos: list[int] = []
         drop: list[str] = []
+        twin_of: dict[str, tuple[str, float]] = {}
         for j, c in enumerate(cols):
-            if any(corr[j, k] > thr for k in keep_pos):
+            above = [k for k in keep_pos if corr[j, k] > thr]
+            if above:
+                best = max(above, key=lambda k: corr[j, k])
                 drop.append(c)
+                twin_of[c] = (cols[best], float(corr[j, best]))
             else:
                 keep_pos.append(j)
-        return drop
+        return drop, twin_of
 
     def transform(self, df: pd.DataFrame) -> pd.DataFrame:
         out = df.reindex(columns=self.keep)
         out = out.fillna(self.medians.reindex(self.keep)).fillna(0.0)
         if self.centre is not None:
             out = (out - self.centre) / self.spread
+        return out.astype(float)
+
+    def transform_extra(self, df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+        """Columns this recipe *dropped*, on the same scale as the ones it kept.
+
+        For putting a discarded near-duplicate back into a model during
+        refinement. Uses the statistics fitted on the training rows, so this adds
+        no information from the hold-out.
+        """
+        cols = [c for c in cols if c in df.columns]
+        out = df.reindex(columns=cols)
+        out = out.fillna(self.medians.reindex(cols)).fillna(0.0)
+        if self.centre_all is not None:
+            out = (out - self.centre_all.reindex(cols)) / self.spread_all.reindex(cols)
         return out.astype(float)
 
 
