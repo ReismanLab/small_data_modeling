@@ -186,3 +186,15 @@ table.grid td.smiles {
   flex: 1; font-family: ui-monospace, monospace;
   font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+
+/* A chosen descriptor with its discarded duplicates underneath. */
+.chosen { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+          margin-bottom: 6px; background: #fbfcfe; }
+.alts { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.alts label {
+  display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px;
+}
+.alts .dname {
+  flex: 1; font-family: ui-monospace, monospace; font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}

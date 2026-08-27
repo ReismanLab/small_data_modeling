@@ -68,6 +68,23 @@ DEFAULT_SPEC = {
 }
 
 
+def selection_pool(method: str, Xp: pd.DataFrame, Xp_aug: pd.DataFrame):
+    """Which descriptors a selector may choose from.
+
+    The chemist's choice is the one selector that sees the *augmented* matrix -
+    the preprocessed columns plus the near-duplicates that were pruned. Every
+    other selector must see only `Xp`: letting `correlation_top_k` rummage through
+    the twins would simply undo the pruning, and on BUNNY would hand back the 323
+    near-duplicates the recipe had just removed.
+
+    An explicit pick of a discarded twin is a different thing entirely - it is the
+    hypothesis "this other reading of the same property is the better variable",
+    which is exactly what the descriptor picker invites. Refusing to serve it would
+    make that offer a lie.
+    """
+    return Xp_aug if method == "manual" else Xp
+
+
 def _score(candidate: dict) -> float:
     """Sort key: higher cross-validated R2 first, unscorable models last.
 
@@ -325,19 +342,28 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         twin_map = {**((prefilter_record or {}).get("twin_of") or {}),
                     **pre_record.get("twin_of", {})}
         dropped_twins = sorted(set(twin_map) - set(Xp.columns))
-        xp_aug_by_wf[wf_id] = (
-            pd.concat([Xp, pre.transform_extra(Xd_full, dropped_twins)], axis=1)
-            if dropped_twins else Xp)
+        Xp_aug = (pd.concat([Xp, pre.transform_extra(Xd_full, dropped_twins)],
+                            axis=1) if dropped_twins else Xp)
+        xp_aug_by_wf[wf_id] = Xp_aug
         twins_by_wf[wf_id] = twin_map
 
         # feature selection (train only)
+        #
+        # The chemist's choice is the one selector that sees the *augmented*
+        # matrix. Every other selector must not: offering it the near-duplicates
+        # that were just pruned would undo the pruning. But an explicit pick of a
+        # discarded twin is exactly what the picker now invites - "use this
+        # alternative reading of the same property" - and refusing to serve it
+        # would make that offer a lie.
+        pool = selection_pool(wf["selection"], Xp, Xp_aug)
         with man.step("select_features", workflow=wf_id, method=wf["selection"],
                       params=wf.get("selection_params", {})) as st:
             # One cap for the whole run, so every model in the leaderboard is
             # comparable. None = the rows/3 default; see workflows.descriptor_cap.
             chosen, sel_record = workflows.select_features(
-                wf["selection"], wf.get("selection_params", {}), Xp.iloc[tr], y[tr],
+                wf["selection"], wf.get("selection_params", {}), pool.iloc[tr], y[tr],
                 max_descriptors=spec.get("max_descriptors"))
+            sel_record["pool_included_pruned_twins"] = pool is Xp_aug
             st.outputs = {"n_selected": len(chosen), "selected": chosen,
                           "max_descriptors": sel_record["max_descriptors"],
                           "max_descriptors_reason":
@@ -350,8 +376,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         np.save(run_dir / "artifacts" / f"{wf_id}_train_idx.npy", tr)
         np.save(run_dir / "artifacts" / f"{wf_id}_test_idx.npy", te)
 
-        Xtr, ytr = Xp.iloc[tr][chosen], y[tr]
-        Xte, yte = (Xp.iloc[te][chosen], y[te]) if len(te) else (None, None)
+        Xtr, ytr = pool.iloc[tr][chosen], y[tr]
+        Xte, yte = (pool.iloc[te][chosen], y[te]) if len(te) else (None, None)
 
         # ---- honest cross-validation ------------------------------------- #
         # `chosen` above was selected using every training row, so it must not be
@@ -368,19 +394,39 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         cap_req = spec.get("max_descriptors")
         fold_cache: dict[tuple, tuple] = {}
 
+        wanted_manual = ([str(c) for c in (sel_params.get("features") or [])]
+                         if sel_method == "manual" else [])
+
+        def _widen(fpre, rows, Z, want):
+            """`Z` plus any wanted column this fold's recipe pruned.
+
+            Scaled with that fold's own training statistics, so a chemist's pick
+            of a pruned twin is served inside the fold without the fold seeing
+            anything it should not.
+            """
+            extra = [c for c in want if c not in Z.columns]
+            if not extra:
+                return Z
+            return pd.concat([Z, fpre.transform_extra(Xd_full.iloc[rows], extra)],
+                             axis=1)
+
         def fold_prepare(a, b, _tr=tr, _recipe=recipe, _m=sel_method, _p=sel_params,
-                         _cap=cap_req, _cache=fold_cache):
+                         _cap=cap_req, _cache=fold_cache, _want=wanted_manual):
             key = tuple(a)
             if key not in _cache:
                 rows = _tr[a]
-                fpre = workflows.Preprocessor(_recipe).fit(Xd.iloc[rows])
-                Zt = fpre.transform(Xd.iloc[rows])
+                fpre = workflows.Preprocessor(_recipe).fit(
+                    Xd.iloc[rows], scale_reference=Xd_full.iloc[rows])
+                Zt = _widen(fpre, rows, fpre.transform(Xd.iloc[rows]), _want)
                 cols, _ = workflows.select_features(_m, _p, Zt, y[rows],
                                                    max_descriptors=_cap)
                 _cache[key] = (fpre, cols)
             fpre, cols = _cache[key]
-            return (fpre.transform(Xd.iloc[_tr[a]])[cols].to_numpy(float),
-                    fpre.transform(Xd.iloc[_tr[b]])[cols].to_numpy(float))
+            ra, rb = _tr[a], _tr[b]
+            return (_widen(fpre, ra, fpre.transform(Xd.iloc[ra]), cols)[cols]
+                    .to_numpy(float),
+                    _widen(fpre, rb, fpre.transform(Xd.iloc[rb]), cols)[cols]
+                    .to_numpy(float))
 
         # Some estimators are bounded by the width of the matrix they are handed -
         # PLS refuses more components than descriptors. Each fold now selects its

@@ -365,6 +365,28 @@ other selectors:
   explicit list intact — with it, all four survive and ridge reaches CV R² 0.68 on
   10 training rows (`exceeds_guard_by: 1`).
 
+**The picker offers survivors, and each survivor's pruned twins as alternatives**
+(`POST /api/sessions/{id}/descriptor-choices`). Offering a descriptor the pruning
+has already removed is offering something the model cannot use, so the list is the
+survivors at whichever threshold prunes first — the first pass if it is on (exact,
+one pass over every row) or the tightest recipe threshold otherwise (approximate,
+since the recipe is refitted per fold; the interface says which). For each
+survivor, the descriptors discarded *for duplicating it* are offered as
+alternatives with their |r|, because those measure the same property: on
+`bunny_nih2` at 0.95, `LUMO_Boltz` has 11 — `LUMO_low_E` and `LUMO_max` at r =
+1.000, then the electrophilicity index ω. Picking one replaces the parent in place
+and can be swapped back.
+
+**A chosen twin has to actually reach the model, or the offer is a lie.**
+`pipeline.selection_pool` gives the **manual selector alone** the augmented matrix
+(preprocessed columns plus the pruned twins, scaled by `transform_extra` from
+training-row statistics); every automatic selector still sees `Xp`, since letting
+`correlation_top_k` rummage through the twins would simply undo the pruning and
+hand back all 323. `fold_prepare` widens each fold the same way, with that fold's
+own statistics, so nothing leaks. Verified on a real run: `ω_Boltz`, pruned as a
+duplicate of `LUMO_Boltz`, was served with no `not_available` warning in a
+workflow whose recipe kept 178 of 512 columns.
+
 **`refinement.cv_r2_after` is an optimum, not an estimate.** `refine.py` searches
 descriptor swaps *by* cross-validated R², so its winning value is the maximum of
 many correlated estimates and is biased upward by construction — nesting cannot

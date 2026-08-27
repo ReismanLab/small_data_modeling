@@ -107,6 +107,10 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `choose_cv`, always return 5-fold | `modeling.py` | `test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip` |
 | in `y_equidistant`, permute the ligands instead of ordering by outcome | `workflows.py` | `test_the_y_equidistant_split_is_not_the_binned_one` |
 | in `refine_model`, set `min_gain = 0.005` | `refine.py` | `test_refinement_will_not_accept_a_gain_smaller_than_its_own_noise` |
+| in `selection_pool`, return `Xp_aug` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `selection_pool`, return `Xp` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `prefilter.apply`, record `twin_of` as `{}` | `prefilter.py` | `test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives` |
+| in `transform_extra`, skip the rescaling | `workflows.py` | `test_the_chemists_pick_of_a_pruned_twin_reaches_the_model` |
 
 `git checkout -- backend/` puts everything back.
 

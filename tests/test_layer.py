@@ -1258,6 +1258,101 @@ def test_the_swap_trial_count_is_measured_not_guessed():
 
 
 # --------------------------------------------------------------------------- #
+# what the chemist is offered, and what the run will serve
+# --------------------------------------------------------------------------- #
+def _twin_table(n: int = 24):
+    """A table where two descriptors are near-copies of retained ones."""
+    rng = np.random.default_rng(3)
+    a, b, c = rng.normal(size=n), rng.normal(size=n), rng.normal(size=n)
+    df = pd.DataFrame({
+        "a": a, "a_twin": a + rng.normal(scale=1e-3, size=n),
+        "b": b, "b_twin": b + rng.normal(scale=1e-3, size=n),
+        "c": c,
+    })
+    y = 3.0 * a - 2.0 * c + rng.normal(scale=0.5, size=n)
+    return df, y
+
+
+def test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives():
+    """The picker must not offer a descriptor the pruning has already removed -
+    that is offering something the model cannot use. What it offers instead, for
+    each survivor, is the set discarded *for duplicating that survivor*: those
+    measure the same property, so the question becomes "which reading of this fits
+    better" rather than "does anything else fit better"."""
+    from backend import prefilter
+    df, _y = _twin_table()
+    kept, rec = prefilter.apply(df, min_variance=0.0, max_correlation=0.95)
+
+    assert set(kept.columns) == {"a", "b", "c"}, list(kept.columns)
+    # every dropped column is attributed to the survivor it duplicated
+    assert rec["twin_of"] == {"a_twin": "a", "b_twin": "b"}, rec["twin_of"]
+
+    alternatives = {}
+    for dropped, keeper in rec["twin_of"].items():
+        alternatives.setdefault(keeper, []).append(dropped)
+    assert alternatives == {"a": ["a_twin"], "b": ["b_twin"]}
+    # and a survivor with no duplicate correctly offers nothing
+    assert "c" not in alternatives
+
+
+def test_the_chemists_pick_of_a_pruned_twin_reaches_the_model():
+    """Offering an alternative that the run then refuses to serve would make the
+    offer a lie. A twin is not in the preprocessed matrix, so the manual selector
+    is handed an augmented one and the fold preparation widens each fold the same
+    way - with that fold's own training statistics, so nothing leaks."""
+    from backend import workflows
+    df, y = _twin_table()
+    tr = np.arange(18)
+    pre = workflows.Preprocessor(
+        workflows.PREPROCESSING["standard"]["steps"]).fit(df.iloc[tr])
+    Xp = pre.transform(df)
+    assert "a_twin" not in Xp.columns, "the recipe must have pruned it"
+
+    # unaugmented: the pick cannot be served, and select_features says so loudly
+    _cols, rec = workflows.select_features("manual", {"features": ["a_twin", "c"]},
+                                          Xp.iloc[tr], y[tr])
+    assert rec["not_available"] == ["a_twin"]
+
+    # augmented, which is what the pipeline hands the manual selector
+    Xp_aug = pd.concat([Xp, pre.transform_extra(df, ["a_twin", "b_twin"])], axis=1)
+    cols, rec2 = workflows.select_features("manual", {"features": ["a_twin", "c"]},
+                                           Xp_aug.iloc[tr], y[tr])
+    assert cols == ["a_twin", "c"], cols
+    assert rec2["not_available"] == []
+    # and it arrives on the same footing as the survivors
+    assert abs(float(Xp_aug["a_twin"].iloc[tr].mean())) < 1e-9
+    assert abs(float(Xp_aug["a_twin"].iloc[tr].std(ddof=0)) - 1.0) < 1e-9
+
+
+def test_an_automatic_selector_is_not_offered_the_pruned_twins():
+    """The other half of the rule. An explicit pick of a discarded twin is a
+    hypothesis; letting `correlation_top_k` rummage through the same twins would
+    simply undo the pruning, and on BUNNY would hand back the 323 near-duplicates
+    the recipe had just removed."""
+    from backend import pipeline, workflows
+    df, y = _twin_table()
+    tr = np.arange(18)
+    pre = workflows.Preprocessor(
+        workflows.PREPROCESSING["standard"]["steps"]).fit(df.iloc[tr])
+    Xp = pre.transform(df)
+    Xp_aug = pd.concat([Xp, pre.transform_extra(df, ["a_twin", "b_twin"])], axis=1)
+
+    for method in ("correlation_top_k", "forward_bic", "lasso", "none",
+                   "random_forest", "mutual_info"):
+        pool = pipeline.selection_pool(method, Xp, Xp_aug)
+        assert "a_twin" not in pool.columns, (
+            f"{method} was handed the pruned twins, which undoes the pruning")
+        chosen, _rec = workflows.select_features(
+            method, {}, pool.iloc[tr], y[tr], max_descriptors=3)
+        assert not (set(chosen) & {"a_twin", "b_twin"}), chosen
+
+    pool = pipeline.selection_pool("manual", Xp, Xp_aug)
+    assert "a_twin" in pool.columns, (
+        "the chemist's choice must be able to reach a descriptor the recipe "
+        "pruned, or the alternatives the picker offers cannot be honoured")
+
+
+# --------------------------------------------------------------------------- #
 # the train / validation split
 # --------------------------------------------------------------------------- #
 def test_the_y_equidistant_split_is_not_the_binned_one():

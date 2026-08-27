@@ -312,6 +312,100 @@ async def add_batch(key: str, file: UploadFile = File(...), note: str = "",
         tmp_path.unlink(missing_ok=True)
 
 
+@app.post("/api/sessions/{session_id}/descriptor-choices")
+def descriptor_choices(session_id: str, body: dict):
+    """Descriptors a chemist may pick, and the alternatives to each one.
+
+    Two things the plain catalogue could not tell you, both of which depend on
+    *this* dataset rather than on the library:
+
+    - **Which descriptors survive the pruning.** Offering a descriptor that the
+      first pass has already removed is offering something the model cannot use.
+      So the list is the survivors, computed with the pruning the run will
+      actually apply.
+    - **Which descriptors were discarded as duplicates of each survivor.** That is
+      the alternative worth offering: a descriptor pruned for correlating with
+      this one measures the same property, so swapping it in asks "which reading
+      of this fits better" rather than "does anything else fit better". The
+      pipeline serves such a pick through `Preprocessor.transform_extra`, so
+      choosing one is not a dead end.
+
+    Which threshold is used, and how binding it is, depends on the plan and is
+    reported in `threshold_source`: the first pass runs once over every row and is
+    exact, while a preprocessing recipe is refitted inside each fold, so a
+    recipe-derived list is a close approximation rather than a promise.
+    """
+    if not body.get("feature_sets"):
+        raise HTTPException(400, "Pick at least one descriptor database first.")
+    ligands = _clean(session_id)["ligands"]
+    X, rec = features.build_matrix(ligands, body["feature_sets"],
+                                   bool(body.get("drop_incomplete", True)))
+    Xd = X.drop(columns=["ligand_smiles"]).astype(float)
+    n_in = int(Xd.shape[1])
+
+    pf = body.get("prefilter") or None
+    recipes = [r for r in (body.get("preprocessing") or []) if r]
+
+    # the correlation threshold that will prune first, and where it comes from
+    thr, source = None, "nothing prunes"
+    if isinstance(pf, dict) and pf.get("max_correlation") is not None:
+        thr, source = float(pf["max_correlation"]), "the first pass"
+    recipe_thrs = [float(st.get("threshold", 0.95))
+                   for r in recipes
+                   for st in workflows.PREPROCESSING.get(r, {}).get("steps", [])
+                   if st.get("op") == "drop_correlated"]
+    if thr is None and recipe_thrs:
+        thr, source = min(recipe_thrs), "the preprocessing recipe"
+
+    dropped_variance: list[str] = []
+    if isinstance(pf, dict):
+        kept_df, pf_rec = prefilter.apply(
+            Xd, float(pf.get("min_variance", prefilter.DEFAULT_MIN_VARIANCE)),
+            None)
+        dropped_variance = pf_rec["dropped_near_zero_variance"]
+        Xd = kept_df
+
+    twin_of: dict[str, tuple[str, float]] = {}
+    survivors = list(Xd.columns)
+    if thr is not None and len(survivors) > 1:
+        corr = prefilter._abs_corr(Xd[survivors])
+        dropped, twin_of = prefilter._greedy_correlated(corr, survivors, thr)
+        survivors = [c for c in survivors if c not in set(dropped)]
+
+    alternatives: dict[str, list[dict]] = {}
+    for dropped_col, (keeper, r) in twin_of.items():
+        alternatives.setdefault(keeper, []).append(
+            {"name": dropped_col, "descriptor": dropped_col.split("::")[-1],
+             "r": round(float(r), 4)})
+    for v in alternatives.values():
+        v.sort(key=lambda d: -d["r"])
+
+    group_of = {}
+    for key in body["feature_sets"]:
+        fs = features.get_set(_safe_id("descriptor database", key))
+        for g, cols in fs.groups().items():
+            for c in cols:
+                group_of[f"{fs.key}::{c}"] = g
+
+    items = [{"name": c, "descriptor": c.split("::")[-1],
+              "set": c.split("::")[0], "group": group_of.get(c, "ungrouped"),
+              "n_alternatives": len(alternatives.get(c, []))}
+             for c in survivors]
+    return ok({
+        "n_in": n_in,
+        "n_available": len(items),
+        "n_dropped_near_zero_variance": len(dropped_variance),
+        "n_dropped_correlated": len(twin_of),
+        "correlation_threshold": thr,
+        "threshold_source": source,
+        "threshold_is_exact": source == "the first pass",
+        "first_pass_on": isinstance(pf, dict),
+        "items": items,
+        "alternatives": alternatives,
+        "n_with_alternatives": sum(1 for i in items if i["n_alternatives"]),
+    })
+
+
 @app.post("/api/sessions/{session_id}/prefilter")
 def prefilter_preview(session_id: str, body: dict):
     """How many descriptors the first pass would keep, at every threshold.

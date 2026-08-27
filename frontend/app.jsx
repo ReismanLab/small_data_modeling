@@ -945,43 +945,94 @@ function GroupColumnPicker({ session, spec, setSpec }) {
    descriptors correlate best here"; this one answers "does the model I already
    believe in hold up". Since nothing is searched, the cross-validated score
    carries no selection optimism - it is the one number in the app that means
-   exactly what it says. */
-function DescriptorPicker({ featureSets, spec, setSpec, nTrain }) {
-  const [all, setAll] = useState(null);
+   exactly what it says.
+
+   Two rules about what is on offer. Only descriptors that survive the pruning are
+   listed, because offering one that has already been removed is offering
+   something the model cannot use. And for each of those, the descriptors that
+   were discarded *for duplicating it* are offered as alternatives - a pruned twin
+   measures the same property, so the question it poses is "which reading of this
+   fits better", not "does anything else fit better". */
+function DescriptorPicker({ session, featureSets, drop, spec, setSpec }) {
+  const [data, setData] = useState(null);
   const [q, setQ] = useState("");
   const [group, setGroup] = useState("");
   const [err, setErr] = useState(null);
+  const [openAlt, setOpenAlt] = useState(null);
   const picked = spec.manual_features || [];
-  const SHOW = 300;
+  const SHOW = 250;
+  const pfKey = JSON.stringify(spec.prefilter || null);
+  const recipes = (spec.preprocessing || []).join(",");
 
   useEffect(() => {
-    setAll(null);
+    setData(null); setErr(null);
     if (!featureSets.length) return;
-    api(`/api/features/descriptor-names?feature_sets=${featureSets.join(",")}`)
-      .then(setAll).catch(e => setErr(e.message));
-  }, [featureSets.join(",")]);
+    let dead = false;
+    post(`/api/sessions/${session.session_id}/descriptor-choices`, {
+      feature_sets: featureSets, drop_incomplete: drop,
+      prefilter: spec.prefilter || null, preprocessing: spec.preprocessing || [],
+    }).then(d => { if (!dead) setData(d); })
+      .catch(e => { if (!dead) setErr(e.message); });
+    return () => { dead = true; };
+  }, [featureSets.join(","), drop, pfKey, recipes]);
 
-  const toggle = (name) => setSpec({ ...spec,
-    manual_features: picked.includes(name) ? picked.filter(x => x !== name)
-      : [...picked, name] });
+  const set = (list) => setSpec({ ...spec, manual_features: list });
+  const toggle = (name) => set(picked.includes(name)
+    ? picked.filter(x => x !== name) : [...picked, name]);
+  /* Swapping a chosen descriptor for one of its twins keeps its position, so the
+     order the chemist wrote the hypothesis in survives. */
+  const swap = (from, to) => {
+    set(picked.map(x => (x === from ? to : x)));
+    setOpenAlt(null);
+  };
 
   if (err) return <div className="issue warning"><b>{err}</b></div>;
   if (!featureSets.length) return <p className="muted" style={{ marginTop: 8 }}>
     Choose a descriptor database on step 2 first.</p>;
-  if (!all) return <p className="muted" style={{ marginTop: 8 }}>Loading descriptors...</p>;
+  if (!data) return <p className="muted" style={{ marginTop: 8 }}>
+    Working out which descriptors survive the pruning...</p>;
 
   const needle = q.trim().toLowerCase();
-  const shown = all.items.filter(it =>
+  const shown = data.items.filter(it =>
     (!group || it.group === group) &&
     (!needle || it.descriptor.toLowerCase().includes(needle)));
-  const groups = [...new Set(all.items.map(it => it.group))].sort();
+  const groups = [...new Set(data.items.map(it => it.group))].sort();
+  const nTrain = Math.max(1, Math.round(
+    ((session.clean && session.clean.rows_out) || 12) * 0.8));
   const guard = Math.max(1, Math.floor(nTrain / 3));
+  const byName = {};
+  data.items.forEach(it => { byName[it.name] = it; });
+  /* A chosen descriptor that is not a survivor is not necessarily a mistake: it
+     may be a twin the chemist deliberately swapped in, in which case the run
+     serves it. Only something in neither set is genuinely unavailable. */
+  const parentOf = {};
+  Object.entries(data.alternatives).forEach(([keeper, alts]) =>
+    alts.forEach(a => { parentOf[a.name] = keeper; }));
 
   return (
     <div style={{ marginTop: 10 }}>
+      {data.n_available < data.n_in && <p className="muted">
+        <b>{data.n_available} of {data.n_in} descriptors are on offer.</b>{" "}
+        {data.n_dropped_correlated} were pruned as near-duplicates at |r| &gt;{" "}
+        {data.correlation_threshold}
+        {data.n_dropped_near_zero_variance > 0 &&
+          `, ${data.n_dropped_near_zero_variance} as near-constant`}
+        {" "}by <b>{data.threshold_source}</b>. A pruned descriptor is not gone -
+        it is offered below as an alternative to the one it duplicates.
+        {!data.threshold_is_exact && <> Because that threshold comes from the
+          preprocessing recipe, which is refitted inside every fold, this list is
+          a close approximation rather than a promise; switch the first pass on to
+          make it exact.</>}
+      </p>}
+      {data.n_available === data.n_in && <p className="muted">
+        Nothing prunes descriptors in this plan, so all {data.n_in} are on offer
+        and none has a discarded twin to offer as an alternative. Turn on the
+        first pass, or use Standard preprocessing, if you want that comparison.
+      </p>}
+
       <div className="row" style={{ alignItems: "flex-end" }}>
         <div style={{ flex: 1, minWidth: 220 }}>
-          <label className="field">Search the {all.n_total} descriptors</label>
+          <label className="field">Search the {data.n_available} available</label>
           <input type="text" value={q} placeholder="sterimol, %Vbur, NMR, dipole..."
             onChange={e => setQ(e.target.value)} style={{ width: "100%" }} />
         </div>
@@ -993,15 +1044,68 @@ function DescriptorPicker({ featureSets, spec, setSpec, nTrain }) {
           </select>
         </div>
         <button className="ghost" disabled={!picked.length}
-          onClick={() => setSpec({ ...spec, manual_features: [] })}>
-          Clear the {picked.length} chosen</button>
+          onClick={() => set([])}>Clear the {picked.length} chosen</button>
       </div>
 
-      {picked.length > 0 && <div className="chips">
-        {picked.map(n => (
-          <button key={n} className="chip" onClick={() => toggle(n)}
-            title={`${n} - click to remove`}>
-            {n.split("::").pop()} <span aria-hidden="true">x</span></button>))}
+      {picked.length > 0 && <div style={{ marginTop: 10 }}>
+        {picked.map(n => {
+          const parent = parentOf[n];
+          /* The alternatives on offer are the siblings under whichever descriptor
+             this one belongs to - its own twins if it is a survivor, its parent's
+             if it is itself a twin. So a swap can be undone or changed again. */
+          const family = parent || n;
+          const siblings = (data.alternatives[family] || [])
+            .filter(a => a.name !== n);
+          const canSwapBack = !!parent;
+          const open = openAlt === n;
+          const unavailable = !byName[n] && !parent;
+          return (
+            <div key={n} className="chosen">
+              <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                <button className="chip" onClick={() => toggle(n)}
+                  title={`${n} - click to remove`}>
+                  {n.split("::").pop()} <span aria-hidden="true">x</span></button>
+                {parent && <span className="tag" title={`Pruned as a duplicate of ${
+                  parent}, and chosen deliberately in its place. The run serves it
+on the same scale as the descriptors that survived.`}>
+                  alternative to {parent.split("::").pop()}</span>}
+                {unavailable && <span className="tag fail"
+                  title="Not among the survivors and not a known duplicate of one -
+this descriptor may belong to a database that is no longer ticked.">
+                  not on offer</span>}
+                {(siblings.length > 0 || canSwapBack)
+                  ? <button className="link" onClick={() => setOpenAlt(open ? null : n)}>
+                      {open ? "hide" : parent
+                        ? `swap back, or try ${siblings.length} other reading${
+                            siblings.length === 1 ? "" : "s"}`
+                        : `${siblings.length} alternative${
+                            siblings.length === 1 ? "" : "s"} pruned as duplicates`}
+                    </button>
+                  : <span className="muted">no discarded duplicates</span>}
+              </div>
+              {open && <div className="alts">
+                <p className="muted">Each of these was removed for correlating with{" "}
+                  <b>{family.split("::").pop()}</b> above the threshold, so it
+                  measures much the same thing. Picking one replaces the current
+                  descriptor in your list, keeping its position; the run serves it
+                  on the same scale as the descriptors that survived.</p>
+                {canSwapBack && <label>
+                  <button className="ghost" style={{ padding: "2px 8px" }}
+                    onClick={() => swap(n, family)}>use this</button>
+                  <span className="dname" title={family}>
+                    {family.split("::").pop()}</span>
+                  <span className="tag">the one that survived</span>
+                </label>}
+                {siblings.map(a => (
+                  <label key={a.name}>
+                    <button className="ghost" style={{ padding: "2px 8px" }}
+                      onClick={() => swap(n, a.name)}>use this</button>
+                    <span className="dname" title={a.name}>{a.descriptor}</span>
+                    <span className="tag">|r| {a.r.toFixed(3)}</span>
+                  </label>))}
+              </div>}
+            </div>);
+        })}
       </div>}
 
       <p className="muted" style={{ marginTop: 8 }}>
@@ -1015,21 +1119,16 @@ function DescriptorPicker({ featureSets, spec, setSpec, nTrain }) {
           more.</b>}
       </p>
 
-      <p className="muted">
-        <b>Preprocessing can remove what you tick.</b> The
-        &ldquo;Standard&rdquo; recipe drops collinear descriptors, and on Case
-        Study I it keeps 189 of BUNNY&rsquo;s 512 - three of the four descriptors
-        in the published equation are among the ones it removes. Tick
-        &ldquo;Minimal&rdquo; preprocessing above to keep your list exactly as
-        chosen; either way the run reports anything it could not use.
-      </p>
-
       <div className="picklist">
         {shown.slice(0, SHOW).map(it => (
           <label key={it.name} className={picked.includes(it.name) ? "on" : ""}>
             <input type="checkbox" checked={picked.includes(it.name)}
               onChange={() => toggle(it.name)} />
             <span className="dname" title={it.name}>{it.descriptor}</span>
+            {it.n_alternatives > 0 &&
+              <span className="tag" title="Descriptors pruned for duplicating this
+one. Choose it, then pick an alternative to try that reading instead.">
+                {it.n_alternatives} alt</span>}
             <span className="tag">{it.group}</span>
           </label>))}
       </div>
@@ -1040,7 +1139,8 @@ function DescriptorPicker({ featureSets, spec, setSpec, nTrain }) {
   );
 }
 
-function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext }) {
+function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
+                        goNext }) {
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
 
   const toggleList = (key, value) => {
@@ -1058,8 +1158,6 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext })
   // feature selection, after the descriptor matrix has been built.
   const manualEmpty = spec.selection.includes("manual") &&
     !(spec.manual_features || []).length;
-  const nTrain = Math.max(1, Math.round(
-    ((session.clean && session.clean.rows_out) || 12) * 0.8));
   const kept = spec.n_best_scope === "per_workflow"
     ? spec.n_best * combos : spec.n_best;
 
@@ -1168,8 +1266,8 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext })
             <Pick on={spec.selection.includes(s.key)} label={s.label}
                   desc={s.description} onClick={() => toggleList("selection", s.key)} />
             {s.key === "manual" && spec.selection.includes("manual") &&
-              <DescriptorPicker featureSets={featureSets || []} spec={spec}
-                                setSpec={setSpec} nTrain={nTrain} />}
+              <DescriptorPicker session={session} featureSets={featureSets || []}
+                                drop={drop} spec={spec} setSpec={setSpec} />}
           </React.Fragment>
         ))}
       </div>
@@ -2142,7 +2240,7 @@ function App() {
           spec={spec} setSpec={setSpec}
           goNext={(d) => { setDrop(d); setStep(2); }} />}
         {step === 2 && <StepWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
-          session={session} featureSets={featureSets}
+          session={session} featureSets={featureSets} drop={drop}
           goNext={() => setStep(3)} />}
         {step === 3 && (planned
           ? <StepRun session={session} spec={spec} featureSets={featureSets}
