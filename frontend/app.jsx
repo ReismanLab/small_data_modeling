@@ -843,7 +843,106 @@ function GroupColumnPicker({ session, spec, setSpec }) {
   );
 }
 
-function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
+/* (c) The chemist's own descriptor list. Every other selector answers "which
+   descriptors correlate best here"; this one answers "does the model I already
+   believe in hold up". Since nothing is searched, the cross-validated score
+   carries no selection optimism - it is the one number in the app that means
+   exactly what it says. */
+function DescriptorPicker({ featureSets, spec, setSpec, nTrain }) {
+  const [all, setAll] = useState(null);
+  const [q, setQ] = useState("");
+  const [group, setGroup] = useState("");
+  const [err, setErr] = useState(null);
+  const picked = spec.manual_features || [];
+  const SHOW = 300;
+
+  useEffect(() => {
+    setAll(null);
+    if (!featureSets.length) return;
+    api(`/api/features/descriptor-names?feature_sets=${featureSets.join(",")}`)
+      .then(setAll).catch(e => setErr(e.message));
+  }, [featureSets.join(",")]);
+
+  const toggle = (name) => setSpec({ ...spec,
+    manual_features: picked.includes(name) ? picked.filter(x => x !== name)
+      : [...picked, name] });
+
+  if (err) return <div className="issue warning"><b>{err}</b></div>;
+  if (!featureSets.length) return <p className="muted" style={{ marginTop: 8 }}>
+    Choose a descriptor database on step 2 first.</p>;
+  if (!all) return <p className="muted" style={{ marginTop: 8 }}>Loading descriptors...</p>;
+
+  const needle = q.trim().toLowerCase();
+  const shown = all.items.filter(it =>
+    (!group || it.group === group) &&
+    (!needle || it.descriptor.toLowerCase().includes(needle)));
+  const groups = [...new Set(all.items.map(it => it.group))].sort();
+  const guard = Math.max(1, Math.floor(nTrain / 3));
+
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div className="row" style={{ alignItems: "flex-end" }}>
+        <div style={{ flex: 1, minWidth: 220 }}>
+          <label className="field">Search the {all.n_total} descriptors</label>
+          <input type="text" value={q} placeholder="sterimol, %Vbur, NMR, dipole..."
+            onChange={e => setQ(e.target.value)} style={{ width: "100%" }} />
+        </div>
+        <div>
+          <label className="field">Group</label>
+          <select value={group} onChange={e => setGroup(e.target.value)}>
+            <option value="">all groups</option>
+            {groups.map(g => <option key={g} value={g}>{g}</option>)}
+          </select>
+        </div>
+        <button className="ghost" disabled={!picked.length}
+          onClick={() => setSpec({ ...spec, manual_features: [] })}>
+          Clear the {picked.length} chosen</button>
+      </div>
+
+      {picked.length > 0 && <div className="chips">
+        {picked.map(n => (
+          <button key={n} className="chip" onClick={() => toggle(n)}
+            title={`${n} - click to remove`}>
+            {n.split("::").pop()} <span aria-hidden="true">x</span></button>))}
+      </div>}
+
+      <p className="muted" style={{ marginTop: 8 }}>
+        {picked.length} chosen. With roughly {nTrain} training ligands the usual
+        guard is about {guard} descriptor{guard === 1 ? "" : "s"} - one per three
+        rows. The exact figure depends on how many ligands have full descriptors,
+        which the next screen reports.
+        {picked.length > guard && <b> Your list looks {picked.length - guard} over
+          that. It is kept as asked - an explicit choice is a hypothesis, not a
+          search result - but the fit statistics get less trustworthy as you add
+          more.</b>}
+      </p>
+
+      <p className="muted">
+        <b>Preprocessing can remove what you tick.</b> The
+        &ldquo;Standard&rdquo; recipe drops collinear descriptors, and on Case
+        Study I it keeps 189 of BUNNY&rsquo;s 512 - three of the four descriptors
+        in the published equation are among the ones it removes. Tick
+        &ldquo;Minimal&rdquo; preprocessing above to keep your list exactly as
+        chosen; either way the run reports anything it could not use.
+      </p>
+
+      <div className="picklist">
+        {shown.slice(0, SHOW).map(it => (
+          <label key={it.name} className={picked.includes(it.name) ? "on" : ""}>
+            <input type="checkbox" checked={picked.includes(it.name)}
+              onChange={() => toggle(it.name)} />
+            <span className="dname" title={it.name}>{it.descriptor}</span>
+            <span className="tag">{it.group}</span>
+          </label>))}
+      </div>
+      {shown.length > SHOW && <p className="muted">
+        Showing {SHOW} of {shown.length} matches - narrow the search to see the rest.</p>}
+      {shown.length === 0 && <p className="muted">Nothing matches "{q}".</p>}
+    </div>
+  );
+}
+
+function StepWorkflows({ catalog, spec, setSpec, session, featureSets, goNext }) {
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
 
   const toggleList = (key, value) => {
@@ -857,6 +956,14 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
   // would fail at the split, after the descriptor matrix had been built.
   const lgoIncomplete = spec.splits.includes("leave_group_out") &&
     !((spec.leave_group_out || {}).group_column || "");
+  // Same reasoning for the chemist's list: with nothing ticked the run dies at
+  // feature selection, after the descriptor matrix has been built.
+  const manualEmpty = spec.selection.includes("manual") &&
+    !(spec.manual_features || []).length;
+  const nTrain = Math.max(1, Math.round(
+    ((session.clean && session.clean.rows_out) || 12) * 0.8));
+  const kept = spec.n_best_scope === "per_workflow"
+    ? spec.n_best * combos : spec.n_best;
 
   if (outcomes.length === 0) return (
     <div className="card">
@@ -903,6 +1010,14 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
               onChange={e => setSpec({ ...spec, n_best: +e.target.value })} />
           </div>
           <div>
+            <label className="field">Kept how</label>
+            <select value={spec.n_best_scope}
+                    onChange={e => setSpec({ ...spec, n_best_scope: e.target.value })}>
+              <option value="per_workflow">per workflow</option>
+              <option value="overall">best of the whole run</option>
+            </select>
+          </div>
+          <div>
             <label className="field">Random seed</label>
             <input type="number" value={spec.seed}
               onChange={e => setSpec({ ...spec, seed: +e.target.value })} />
@@ -933,8 +1048,13 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
       <div className="card">
         <h3>Descriptor selection</h3>
         {catalog.selection.map(s => (
-          <Pick key={s.key} on={spec.selection.includes(s.key)} label={s.label}
-                desc={s.description} onClick={() => toggleList("selection", s.key)} />
+          <React.Fragment key={s.key}>
+            <Pick on={spec.selection.includes(s.key)} label={s.label}
+                  desc={s.description} onClick={() => toggleList("selection", s.key)} />
+            {s.key === "manual" && spec.selection.includes("manual") &&
+              <DescriptorPicker featureSets={featureSets || []} spec={spec}
+                                setSpec={setSpec} nTrain={nTrain} />}
+          </React.Fragment>
         ))}
       </div>
 
@@ -1006,12 +1126,23 @@ function StepWorkflows({ catalog, spec, setSpec, session, goNext }) {
               <b>Leave a group out has no column chosen.</b>
               <div className="fix">Pick one above, or untick that split.</div>
             </div>}
+            {manualEmpty && <div className="issue warning" style={{ marginBottom: 8 }}>
+              <b>Chemist&rsquo;s choice is ticked but no descriptors are chosen.</b>
+              <div className="fix">Pick them above, or untick that selection method.</div>
+            </div>}
             {combos} workflow{combos === 1 ? "" : "s"} x {spec.models.length} model
-            famil{spec.models.length === 1 ? "y" : "ies"} will be searched.
+            famil{spec.models.length === 1 ? "y" : "ies"} will be searched,{" "}
+            {spec.n_best_scope === "per_workflow"
+              ? <>keeping the best {spec.n_best} of <b>each</b> workflow
+                  {" \u2014 "}<b>{kept} models</b></>
+              : <>keeping the best <b>{kept}</b> of the whole run</>}
+            {spec.refine && <> for descriptor swapping, which is usually the
+              longest stage. The next screen times it.</>}
           </div>
           <button className="primary" onClick={goNext}
             disabled={!combos || !spec.models.length ||
-                      !outcomes.includes(spec.outcome) || lgoIncomplete}>
+                      !outcomes.includes(spec.outcome) || lgoIncomplete ||
+                      manualEmpty}>
             Estimate the time
           </button>
         </div>
@@ -1032,7 +1163,11 @@ function expandWorkflows(spec) {
                    split_params: s === "leave_group_out"
                      ? { ...(spec.leave_group_out || {}) } : {},
                    preprocessing: p,
-                   selection: f, selection_params: {} });
+                   selection: f,
+                   // same trap as split_params: an empty object here meant the
+                   // chemist's descriptor list never left the browser
+                   selection_params: f === "manual"
+                     ? { features: [...(spec.manual_features || [])] } : {} });
   return out;
 }
 
@@ -1042,6 +1177,7 @@ function toRunSpec(spec, featureSets, drop) {
     workflows: expandWorkflows(spec), models: spec.models,
     cv_folds: spec.cv_folds, seed: spec.seed, n_best: spec.n_best,
     refine: spec.refine, validate: spec.validate,
+    n_best_scope: spec.n_best_scope,
     n_validated: spec.n_validated, n_permutations: spec.n_permutations,
     thresholds: spec.thresholds, use_cache: spec.use_cache,
     max_descriptors: spec.max_descriptors ?? null,
@@ -1100,14 +1236,38 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
           <div className="metric"><b>{est.n_descriptors}</b><span>descriptors</span></div>
         </div>
         <p className="hint">{est.advice}</p>
+        {est.estimated_seconds > 60 && est.dominant_stage !== "model search" &&
+          <div className="issue info">
+            <b>Most of this time is {est.dominant_stage}, not fitting models.</b>
+            <div className="fix">
+              {est.n_fits.refinement > 0 && <>
+                {est.n_fits.n_models_kept} model(s) are kept, and each is refined
+                by trying up to{" "}
+                {est.n_fits.swap_trials_per_model.toLocaleString()} descriptor
+                swaps - one cross-validation each. Keeping fewer models, or
+                turning refinement off, changes this run far more than dropping a
+                model family does.{" "}</>}
+              {est.n_fits.permutations > 0 && <>The permutation test redoes the
+                whole descriptor search once per shuffled outcome:{" "}
+                {est.n_fits.permutations.toLocaleString()} fits. Fewer
+                permutations, or fewer models tested, is the dial there.</>}
+            </div>
+          </div>}
         <details>
           <summary>Where the time goes</summary>
           <dl className="kv" style={{ marginTop: 8 }}>
             <dt>model search</dt>
-            <dd>{est.breakdown.model_search_s}s ({est.n_fits.search} fits)</dd>
-            <dt>refinement + permutations</dt>
-            <dd>{est.breakdown.refinement_and_validation_s}s
-              ({est.n_fits.refinement + est.n_fits.permutations} fits)</dd>
+            <dd>{est.breakdown.model_search_s}s
+              ({est.n_fits.search.toLocaleString()} fits)</dd>
+            <dt>descriptor swapping</dt>
+            <dd>{est.breakdown.refinement_s}s
+              ({est.n_fits.refinement.toLocaleString()} fits) -{" "}
+              {est.n_fits.n_models_kept} kept model(s) x{" "}
+              {est.n_fits.swap_trials_per_model.toLocaleString()} swaps x{" "}
+              {est.n_fits.cv_folds} folds</dd>
+            <dt>y-randomisation</dt>
+            <dd>{est.breakdown.validation_s}s
+              ({est.n_fits.permutations.toLocaleString()} fits)</dd>
             <dt>cores assumed</dt><dd>{est.assumed_parallelism} of {est.cpu_count}</dd>
             {Object.entries(est.seconds_per_fit).map(([k, v]) =>
               <React.Fragment key={k}><dt>{k}</dt><dd>{v}s per fit</dd></React.Fragment>)}
@@ -1281,6 +1441,10 @@ published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test m
         <h3>Descriptors used</h3>
         <div>{model.features.map(f =>
           <span className="tag" key={f}>{f.split("::").pop()}</span>)}</div>
+        {sel && sel.warning && <div className="issue warning">
+          <b>Not the descriptor list you ticked.</b>
+          <div className="fix">{sel.warning}</div>
+        </div>}
         {sel && sel.max_descriptors !== undefined &&
           <p className="hint">{model.n_features} of at most {sel.max_descriptors}
             {" "}allowed - {sel.max_descriptors_reason}.
@@ -1627,7 +1791,8 @@ function App() {
   const [runId, setRunId] = useState(null);
   const [spec, setSpec] = useState({
     outcome: "ee", splits: [], preprocessing: [], selection: [],
-    models: [], cv_folds: 5, seed: 0, n_best: 10, refine: true, validate: true,
+    models: [], cv_folds: 5, seed: 0, n_best: 10, n_best_scope: "per_workflow",
+    manual_features: [], refine: true, validate: true,
     n_validated: 5, n_permutations: 50, use_cache: true,
     max_descriptors: null,
     leave_group_out: { group_column: "", held_out_value: "" },
@@ -1689,7 +1854,8 @@ function App() {
           setChosen={setFeatureSets} setError={setError}
           goNext={(d) => { setDrop(d); setStep(2); }} />}
         {step === 2 && <StepWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
-          session={session} goNext={() => setStep(3)} />}
+          session={session} featureSets={featureSets}
+          goNext={() => setStep(3)} />}
         {step === 3 && (planned
           ? <StepRun session={session} spec={spec} featureSets={featureSets}
               drop={drop} setError={setError}

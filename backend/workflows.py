@@ -449,6 +449,18 @@ SELECTORS: dict[str, dict] = {
         "default": False,
         "params": {"k": 10},
     },
+    # The chemist's own hypothesis, stated in advance. Not a search, so nothing
+    # here can overfit by selection: whatever the p-value comes out as, it is
+    # about the model, not about how hard we looked for it.
+    "manual": {
+        "label": "Chemist's choice",
+        "description": "You pick the descriptors. Nothing is searched, so no "
+                       "selection optimism enters the score - this is the one "
+                       "mode where the cross-validated number means what it says. "
+                       "Use it to test a hypothesis you had before seeing the fit.",
+        "default": False,
+        "params": {"features": []},
+    },
 }
 
 
@@ -526,8 +538,56 @@ def select_features(method: str, params: dict, Xtr: pd.DataFrame,
         scores = {c: float(v) for c, v in zip(cols, mi)}
         chosen = sorted(cols, key=lambda c: -scores[c])[:min(int(cfg["k"]), len(cols))]
 
+    elif method == "manual":
+        asked = [str(c) for c in (cfg.get("features") or [])]
+        chosen = [c for c in asked if c in set(cols)]
+        record["requested"] = asked
+        record["not_available"] = [c for c in asked if c not in set(cols)]
+        if not asked:
+            raise ValueError(
+                "Chemist's choice was selected but no descriptors were ticked. "
+                "Choose them on the Workflows step, or pick a different "
+                "selection method.")
+        if not chosen:
+            raise ValueError(
+                f"None of the {len(asked)} descriptors you chose are in this "
+                f"matrix. They may belong to a descriptor database that is not "
+                f"ticked, or have been dropped as constant or collinear during "
+                f"preprocessing. First one asked for: {asked[0]!r}.")
+        # Reported, not silently accepted: a descriptor dropped by preprocessing
+        # is not the model the chemist described. Measured on Case Study I, the
+        # "standard" recipe's collinearity pruning keeps 189 of BUNNY's 512 and
+        # removes three of the four descriptors in the published equation - so
+        # this is the normal case, not an edge one, and it needs to be loud.
+        if record["not_available"]:
+            record["warning"] = (
+                f"{len(record['not_available'])} of the {len(asked)} descriptors "
+                f"you chose are not in this matrix, so this model is not the one "
+                f"you described: "
+                f"{', '.join(c.split('::')[-1] for c in record['not_available'][:6])}"
+                f"{'...' if len(record['not_available']) > 6 else ''}. The usual "
+                f"cause is the preprocessing recipe - 'Standard' drops collinear "
+                f"descriptors, and two members of your list may well be "
+                f"correlated. Choose 'Minimal' preprocessing to keep your list "
+                f"exactly as ticked.")
+        scores = {c: abs(_pearson(A[:, cols.index(c)], ytr)) for c in chosen}
+
     else:
         raise ValueError(f"Unknown selection method '{method}'")
+
+    # The one exception to the cap, and it is deliberate: an explicit list is the
+    # chemist's hypothesis, and quietly deleting half of it would test a
+    # different model than the one they described. The excess is reported instead,
+    # in the same field the interface already shows.
+    if method == "manual" and len(chosen) > cap:
+        record["exceeds_guard_by"] = len(chosen) - cap
+        record["max_descriptors"] = len(chosen)
+        record["max_descriptors_reason"] = (
+            f"{len(chosen)}, every descriptor you chose - {len(chosen) - cap} more "
+            f"than the {cap} that {len(ytr)} training rows would normally support. "
+            f"Kept as asked, because an explicit choice is a hypothesis; treat the "
+            f"fit statistics with suspicion.")
+        cap = len(chosen)
 
     # Uniformly, so the number in the interface means the same thing whichever
     # selector produced it. Previously only forward-BIC was capped.

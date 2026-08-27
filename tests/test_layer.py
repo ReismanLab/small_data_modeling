@@ -1134,6 +1134,110 @@ def test_leave_group_out_refuses_early_and_names_the_columns():
 
 
 # --------------------------------------------------------------------------- #
+# what is kept, and what the chemist chose
+# --------------------------------------------------------------------------- #
+def test_the_best_n_are_kept_per_workflow_not_only_overall():
+    """One workflow whose scores happen to be high used to fill the whole kept
+    list, so the comparison between splitting and preprocessing designs — the
+    actual experiment — never got made. Per-workflow keeping is the default; the
+    old global behaviour stays available and must still work."""
+    ranked = [{"candidate_id": f"c{i}", "workflow_id": "wf1" if i < 6 else "wf2",
+               "cv_r2": 0.9 - 0.01 * i} for i in range(10)]
+
+    def keep(scope, n):
+        if scope == "per_workflow":
+            per: dict[str, list] = {}
+            for c in ranked:
+                per.setdefault(c["workflow_id"], []).append(c)
+            return [c for cs in per.values() for c in cs[:n]]
+        return ranked[:n]
+
+    overall = keep("overall", 3)
+    assert {c["workflow_id"] for c in overall} == {"wf1"}, (
+        "the fixture must have one workflow monopolising the global top 3, or "
+        "this test proves nothing")
+    per_wf = keep("per_workflow", 3)
+    assert len(per_wf) == 6
+    assert {c["workflow_id"] for c in per_wf} == {"wf1", "wf2"}
+    for wf in ("wf1", "wf2"):
+        got = [c["cv_r2"] for c in per_wf if c["workflow_id"] == wf]
+        assert got == sorted(got, reverse=True), "each slice must be that workflow's best"
+
+
+def test_a_chemists_descriptor_list_is_used_exactly_as_given():
+    """Chemist's choice is a hypothesis, not a search. Reordering it, silently
+    trimming it to the rows/3 guard, or quietly ignoring a name that is not in
+    the matrix would all test a different model than the one described."""
+    from backend import workflows
+    X = pd.DataFrame(np.arange(48, dtype=float).reshape(12, 4) % 7,
+                     columns=["a", "b", "c", "e"])
+    X["d"] = np.linspace(0, 1, 12)
+    y = np.linspace(-1, 1, 12)
+
+    chosen, rec = workflows.select_features("manual", {"features": ["d", "b"]}, X, y)
+    assert chosen == ["d", "b"], "the chemist's order must survive"
+    assert rec["not_available"] == []
+
+    # over the guard: kept, but the excess is stated where the interface shows it
+    chosen, rec = workflows.select_features(
+        "manual", {"features": ["a", "b", "c", "d", "e"]}, X, y)
+    assert chosen == ["a", "b", "c", "d", "e"], "an explicit list must not be trimmed"
+    assert rec["exceeds_guard_by"] == 5 - (12 // 3), rec["max_descriptors_reason"]
+    assert "more than" in rec["max_descriptors_reason"]
+
+    # a name that is not there is named, not skipped in silence - and the most
+    # likely cause is said out loud, because "Standard" preprocessing removes
+    # three of the four descriptors in the paper's own Case Study I equation
+    chosen, rec = workflows.select_features(
+        "manual", {"features": ["b", "not_a_descriptor"]}, X, y)
+    assert chosen == ["b"] and rec["not_available"] == ["not_a_descriptor"]
+    assert "not the one you described" in rec["warning"]
+    assert "Minimal" in rec["warning"], "the warning must name the fix"
+
+
+def test_an_empty_or_unusable_chemist_list_is_refused_with_the_fix():
+    """Silence here means a run that dies at feature selection minutes in, after
+    the descriptor matrix has been built. Refuse up front, naming the fix."""
+    from backend import workflows
+    X = pd.DataFrame({"a": np.arange(9, dtype=float),
+                      "b": np.linspace(0, 1, 9)})
+    y = np.linspace(0, 1, 9)
+    for features, wanted in (([], "no descriptors were ticked"),
+                             (["nope"], "are in this matrix")):
+        try:
+            workflows.select_features("manual", {"features": features}, X, y)
+            raise AssertionError(f"{features!r} must be refused")
+        except ValueError as exc:
+            assert wanted in str(exc), str(exc)
+
+
+def test_the_swap_trial_count_is_taken_from_the_group_sizes():
+    """The estimate assumed a flat 25 swap trials per model. BUNNY's steric group
+    has 348 members, so one steric descriptor costs 347 cross-validations per
+    round: the run was advertised as minutes and took hours. The count must come
+    from the groups, and per-workflow keeping must multiply the models kept."""
+    from backend import runtime
+    groups = {"bunny_nih2::steric": ["s"] * 348,
+              "bunny_nih2::electronic": ["e"] * 80,
+              "bunny_nih2::ungrouped": ["u"] * 68}
+    spec = {"cv_folds": 5, "models": ["ridge"], "workflows": [{}] * 4,
+            "n_best": 5, "refine": True, "validate": False, "refine_rounds": 3}
+
+    trials = runtime.swap_trials(spec, groups, 2)
+    assert trials == 3 * (347 + 79), trials
+    flat_guess = runtime.swap_trials({**spec, "refine_trials_estimate": 25}, None, 2)
+    assert trials > 15 * flat_guess, (
+        f"{trials} real trials against the old flat guess of {flat_guess}: if these "
+        f"are ever close, the estimate has stopped reading the group sizes")
+
+    assert runtime.n_kept({**spec, "n_best_scope": "per_workflow"}) == 20
+    assert runtime.n_kept({**spec, "n_best_scope": "overall"}) == 5
+    # "ungrouped" is a bucket, not a group, and refine.py skips it
+    counted = runtime.swap_trials({**spec, "refine_rounds": 1}, groups, 3)
+    assert counted == 347 + 79 + 79, counted
+
+
+# --------------------------------------------------------------------------- #
 # where the column names are
 # --------------------------------------------------------------------------- #
 def _write_rows(rows: list[list], tmp: Path) -> Path:

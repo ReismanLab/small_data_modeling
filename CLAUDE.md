@@ -180,6 +180,53 @@ group column varies within a ligand — that is the point of
 leave-one-reaction-out — but it now records `grouped_by_ligand: false` and warns
 that the score is not comparable with the other splits.
 
+**Almost all of a run's time is descriptor swapping, and it is set by the group
+sizes.** `refine.refine_model` tries every *other* member of a descriptor's group
+in its place, per descriptor, for up to `refine_rounds` (3) rounds. BUNNY's steric
+group holds 348 of its 512 descriptors, so one steric descriptor in a model costs
+347 cross-validations per round. Measured on a real run (24 workflows × 6 models,
+`n_best` 20, `n_permutations` 1000): **286 s for the refinement of the *first*
+model**, against 1.8 s for all 24 preprocessing steps, 0.3 s for all 24 selections
+and 0.09 s for all 24 splits — 99.2% of the recorded time in one step.
+Cross-validation costs, timed on 13 rows × 2 descriptors: ridge/lasso/PLS ~1 ms,
+kNN 4 ms, **random forest 620 ms**, so the model family that wins the leaderboard
+decides whether refinement takes minutes or hours. Second is y-randomisation:
+~690 ms per permutation with a random forest, i.e. **11 min per model at
+`n_permutations` = 1000**. The model search itself is noise by comparison.
+
+`runtime.swap_trials` now counts this from the actual group sizes instead of the
+flat guess of 25 it used to make — the old estimate was out by a factor of ~50,
+which is how a run advertised as minutes ran for hours. `measure_unit_cost` also
+charged the first family measured for importing scikit-learn (~0.9 s), which made
+OLS look three thousand times more expensive than ridge and scaled the whole
+estimate by it; it now warms up before timing.
+
+**`n_best` is per workflow by default** (`spec["n_best_scope"]`, `per_workflow` or
+`overall`). One workflow whose scores happen to be high used to fill the whole
+kept list, so the comparison between splitting and preprocessing designs — the
+actual experiment — never got made. Note the cost: per-workflow keeping multiplies
+the refined models by the number of workflows, and refinement is the dominant
+stage, so `n_best` 20 over 24 workflows means 480 refinements. `results["keeping"]`
+records the scope, the total and the count per workflow.
+
+**"Chemist's choice" (`selection: "manual"`) is the one mode with no selection
+optimism.** The descriptors are given in `selection_params["features"]` as the
+prefixed matrix column names (`bunny_nih2::NMR_shift_C2_min`), so nothing is
+searched: y-randomisation then measures the model rather than the search, and the
+cross-validated number means what it says. Two deliberate departures from the
+other selectors:
+
+- **The rows/3 cap does not trim the list.** An explicit choice is a hypothesis,
+  and silently deleting half of it tests a different model. The excess is reported
+  in `exceeds_guard_by` and in the `max_descriptors_reason` the interface already
+  shows.
+- **Descriptors missing from the matrix are named, loudly.** This is the normal
+  case, not an edge one: measured on `CS1_combined_ddg_yield_cut`, the `standard`
+  preprocessing recipe keeps **189 of 512** and removes three of the four
+  descriptors in the published Case Study I equation. Use `minimal` to keep an
+  explicit list intact — with it, all four survive and ridge reaches CV R² 0.68 on
+  10 training rows (`exceeds_guard_by: 1`).
+
 **`refinement.cv_r2_after` is an optimum, not an estimate.** `refine.py` searches
 descriptor swaps *by* cross-validated R², so its winning value is the maximum of
 many correlated estimates and is biased upward by construction — nesting cannot

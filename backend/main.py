@@ -231,6 +231,32 @@ def feature_catalog():
                "calculation_requests": features.list_requests()})
 
 
+@app.get("/api/features/descriptor-names")
+def descriptor_names(feature_sets: str = "", q: str = "", limit: int = 4000):
+    """Every descriptor in the chosen databases, with its group and axes.
+
+    Feeds the "chemist's choice" selection: the names here are the prefixed
+    matrix column names, so what is ticked is exactly what `select_features`
+    receives. Anything else would be matched by text and silently miss.
+    """
+    keys = [k for k in (feature_sets or "").split(",") if k.strip()]
+    needle = q.strip().lower()
+    items, groups = [], {}
+    for key in keys:
+        fs = features.get_set(_safe_id("descriptor database", key.strip()))
+        for group, cols in fs.groups().items():
+            for c in cols:
+                name = f"{fs.key}::{c}"
+                if needle and needle not in c.lower():
+                    continue
+                items.append({"name": name, "descriptor": c,
+                              "set": fs.key, "group": group})
+        groups[fs.key] = sorted(fs.groups())
+    return ok({"items": items[:int(limit)], "n_total": len(items),
+               "truncated": len(items) > int(limit),
+               "groups_by_set": groups})
+
+
 @app.get("/api/features/{key}")
 def feature_detail(key: str):
     fs = features.get_set(key)
@@ -369,7 +395,12 @@ def estimate(session_id: str, body: dict):
     _, X, sub, record = _prepare(session_id, spec)
     y = sub[spec["outcome"]].to_numpy(float)
     Xd = X.drop(columns=["ligand_smiles"]).fillna(0.0).to_numpy(float)
-    est = runtime.estimate(spec, Xd, y)
+    # The descriptor groups are what set the refinement cost: a swap trial is one
+    # cross-validation per other member of the group. Without them the estimate
+    # falls back to a flat guess of 25 and understates a BUNNY run enormously.
+    est = runtime.estimate(spec, Xd, y, record.get("descriptor_groups"),
+                           workflows.descriptor_cap(
+                               len(y), spec.get("max_descriptors"))[0])
     dropping = spec.get("drop_incomplete", True)
     return ok({**est, "n_ligands_used": int(len(y)),
                "n_descriptors": int(Xd.shape[1]),

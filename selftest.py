@@ -79,7 +79,8 @@ def main() -> None:
             {"split": "scaffold", "preprocessing": "raw", "selection": "random_forest"},
         ],
         "models": ["ols", "ridge", "lasso", "random_forest", "gaussian_process", "pls"],
-        "cv_folds": 5, "n_best": 4, "refine": True, "validate": True,
+        "cv_folds": 5, "n_best": 4, "n_best_scope": "per_workflow",
+        "refine": True, "validate": True,
         "n_validated": 2, "n_permutations": 12, "use_cache": True,
     }
     t0 = time.perf_counter()
@@ -88,7 +89,16 @@ def main() -> None:
     took = time.perf_counter() - t0
     print(f"  {res['n_candidates']} candidates in {took:.1f}s")
     check("candidates evaluated", res["n_candidates"] > 20)
-    check("models kept", len(res["models"]) == 4)
+    # The default keeps the best n of *each* workflow, so that comparing designs
+    # is possible at all: one workflow used to be able to fill the whole list.
+    check("models kept per workflow", len(res["models"]) == 4 * 3,
+          f"{len(res['models'])} kept, expected 4 x 3 workflows")
+    check("keeping is recorded", res["keeping"]["scope"] == "per_workflow"
+          and res["keeping"]["n_kept"] == len(res["models"]),
+          str(res["keeping"]))
+    check("every workflow is represented",
+          set(res["keeping"]["kept_per_workflow"]) == {"wf1", "wf2", "wf3"},
+          str(res["keeping"]["kept_per_workflow"]))
     best = res["models"][0]
     print(f"  best: {best['model_label']} cv R2={best['cv_r2']} "
           f"test R2={(best.get('test') or {}).get('r2')} "

@@ -34,6 +34,10 @@ DEFAULT_SPEC = {
     "cv_folds": 5,
     "seed": 0,
     "n_best": 10,
+    # "per_workflow" keeps the best n of each split/preprocessing/selection
+    # combination, so a good model cannot be crowded off the list by a whole
+    # leaderboard from one lucky workflow. "overall" keeps the best n of the run.
+    "n_best_scope": "per_workflow",
     "refine": True,
     "validate": True,
     "n_validated": 5,
@@ -336,10 +340,36 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # ---- 3. leaderboard --------------------------------------------------- #
     ranked = sorted(candidates, key=lambda c: (c.get("cv_r2") is None,
                                                _score(c)))
-    kept = ranked[:int(spec["n_best"])]
-    man.record("rank_candidates", {"n_best": spec["n_best"], "criterion": "cv_r2"},
+    n_best = int(spec["n_best"])
+    scope = str(spec.get("n_best_scope") or "per_workflow")
+    if scope == "per_workflow":
+        # One leaderboard per split/preprocessing/selection combination. A single
+        # workflow that happens to score well can otherwise fill the whole list,
+        # and the comparison between designs - which is the actual experiment -
+        # never gets made. `ranked` is already in score order, so each slice is
+        # that workflow's own best n.
+        per_wf: dict[str, list[dict]] = {}
+        for c in ranked:
+            per_wf.setdefault(c["workflow_id"], []).append(c)
+        kept = sorted([c for cs in per_wf.values() for c in cs[:n_best]],
+                      key=lambda c: (c.get("cv_r2") is None, _score(c)))
+        kept_note = (f"the best {n_best} of each of the {len(per_wf)} workflows, "
+                     f"{len(kept)} models in all")
+    else:
+        kept = ranked[:n_best]
+        kept_note = f"the best {n_best} of the whole run"
+    keeping = {"n_best": n_best, "scope": scope, "criterion": "cv_r2",
+               "n_kept": len(kept), "note": kept_note,
+               "kept_per_workflow": {w: sum(1 for c in kept
+                                            if c["workflow_id"] == w)
+                                     for w in sorted({c["workflow_id"]
+                                                      for c in kept})}}
+    man.record("rank_candidates", {"n_best": n_best, "scope": scope,
+                                   "criterion": "cv_r2"},
                {"n_candidates": len(candidates)},
-               {"kept_candidate_ids": [c["candidate_id"] for c in kept]}, 0.0)
+               {"kept_candidate_ids": [c["candidate_id"] for c in kept],
+                "n_kept": len(kept), "kept_per_workflow": keeping["kept_per_workflow"]},
+               0.0, notes=kept_note)
 
     # ---- 4. refinement by descriptor swapping ----------------------------- #
     finals: list[dict] = []
@@ -423,6 +453,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # how the cross-validation was grouped, so the interface can warn when
         # rows outnumber ligands rather than leaving the reader to notice
         "grouping": man.data.get("grouping"),
+        # which models were carried forward, and on what basis
+        "keeping": keeping,
         "feature_provenance": feat_record,
         "workflows": wf_records,
         "n_candidates": len(candidates),

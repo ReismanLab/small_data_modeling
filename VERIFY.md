@@ -91,6 +91,10 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | `FIXED_ARGS["auto_fill"]` → `True` | `robert_io.py` | `test_handoff_writes_sanitised_csvs` |
 | in `read_table`, default `header="auto"` → `0` | `ingest.py` | `test_a_numeric_index_row_above_the_header_is_found` |
 | in `_header_likeness`, score the rows below instead of the boundary | `ingest.py` | `test_a_text_entry_in_the_first_data_row_does_not_move_the_header` |
+| in the `manual` branch, let the rows/3 cap trim the list | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in the `manual` branch, drop the `not_available` warning | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
 
 `git checkout -- backend/` puts everything back.
 
