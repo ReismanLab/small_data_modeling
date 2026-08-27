@@ -1,9 +1,14 @@
 # How to distrust this code
 
 A test suite written by whoever wrote the code can only fail in ways that author
-anticipated. Mine passes 52 tests, which tells you the code does what I *think*
+anticipated. Mine passes 62 tests, which tells you the code does what I *think*
 it does — not that what I think is right. This document is for establishing the
 second thing.
+
+Worth knowing before you start: the first run in an environment with real RDKit
+found two bugs in `stereo.py`, in exactly the place §4 below said to look. Both
+are fixed and have regression tests. That is the process working, not a reason
+to trust the rest — the same argument applies to every unexercised path.
 
 Work through it in order. Each section is a way of not taking my word for it.
 
@@ -30,7 +35,7 @@ Then confirm the suite passes on *your* machine, with real RDKit and
 scikit-learn rather than the numpy-only environment I had:
 
 ```bash
-python tests/test_layer.py     # 52 tests, no pytest needed
+python tests/test_layer.py     # 62 tests, no pytest needed
 pytest tests/ -q               # same, if you prefer
 python selftest.py             # the older end-to-end path
 ```
@@ -45,7 +50,7 @@ jupyter lab notebooks/
 | Notebook | What it lets you check |
 |---|---|
 | `01_ee_and_ddg` | ΔΔG‡ against SI Table S15 by hand; the error bars diverging near 100% ee; what happens to `>99` and `n.d.` |
-| `02_stereo_checks` | the mirror test on real BiOx and PyOx SMILES, with actual RDKit; a deliberately corrupted enantiomer pair |
+| `02_stereo_checks` | the mirror test on real BiOx and PyOx SMILES, with actual RDKit; a deliberately corrupted enantiomer pair. Asserts its own verdicts, so it fails loudly; also run in CI |
 | `03_splits_and_noise` | how much a row-wise split would flatter a model, versus grouped; pooled σ and the R²_max ceiling |
 | `04_mlr_and_baselines` | sparse MLR recovering a planted model; the gap-penalty sensitivity; descriptors losing to a ligand-class baseline |
 
@@ -65,6 +70,13 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | `EE_REFUSE = 100.0` → `101.0` | `thermo.py` | `test_ddg_refuses_the_singularity` |
 | in `parse_ee`, drop the `s[0] in "><≥≤"` branch | `thermo.py` | `test_parse_ee_handles_real_spreadsheets` |
 | in `invert_tags`, remove the `\x00` placeholder step | `stereo.py` | `test_invert_tags_is_an_involution` |
+| in `analyse`, `key = chem.canonical_smiles(lg) or lg` → `key = lg` | `stereo.py` | `test_pair_is_found_when_the_user_smiles_are_not_canonical` |
+| in `_ortho_is_crowded`, `return True` immediately | `stereo.py` | `test_freely_rotating_biaryls_are_not_called_undecidable` |
+| in `cv_predictions`, `if prepare is None:` → `if True:` | `modeling.py` | `test_selection_is_refitted_inside_every_fold` |
+| in `cv_folds`, `if groups is not None:` → `if False:` | `modeling.py` | `test_inner_cv_never_splits_a_ligand` |
+| in `_group_holdout`, `if by_ligand:` → `if False:` | `workflows.py` | `test_every_outer_split_is_grouped_by_ligand` |
+| in `resolve`, `mirror = stereo.mirror_smiles(k)` → `mirror = None` | `features.py` | `test_a_ligand_is_served_by_its_mirror_image` |
+| in `rows_for`, drop the `if via_mirror and handed:` blanking | `features.py` | `test_handed_descriptors_are_not_carried_across_a_reflection` |
 | in `analyse`, change `(a > 0) == (b > 0)` to `!=` | `stereo.py` | `test_enantiomer_pair_with_the_same_sign_blocks` |
 | in `fold`, return `folded: True` regardless of `blocked` | `stereo.py` | `test_enantiomer_pair_with_the_same_sign_blocks` |
 | in `NameMap.build`, drop the `while safe in to_original` loop | `names.py` | `test_colliding_names_stay_distinct_and_are_recorded` |
@@ -106,25 +118,67 @@ able to tell which check caught it:
 
 Notebook `02` sets several of these up for you.
 
+## 3b. Attack the cross-validation directly
+
+The reported CV R2 was 0.98 on 17 ligands and 512 descriptors, and that was worth
+disbelieving. Reproduce the check:
+
+```python
+# selection inside the folds vs once on the whole training set, on pure noise
+python -c "
+import sys; sys.path.insert(0,'.')
+import tests.test_layer as t; t.test_a_pure_noise_outcome_does_not_cross_validate_well()
+print('nested CV does not find signal in noise')"
+```
+
+Then on your own data, compare the two figures every model card now shows:
+`cross-validated R2 (nested)` against `CV R2 if selection sat outside`. The second
+is what this app used to report and what most published CV numbers are. If the gap
+is large, the descriptor pool is doing the work.
+
+Three things that are still *not* protected by nesting, and cannot be:
+
+| | why |
+|---|---|
+| the leaderboard maximum | 500+ candidates are ranked by the same CV R2 they report, so the winner is the maximum of many noisy estimates |
+| `refinement.cv_r2_after` | the swap search optimises CV R2 from outside the loop |
+| the descriptor pool itself | 512 descriptors for 17 ligands is a large search space however honestly you score it |
+
+Judge a model on the hold-out and the y-randomisation p-value, not on CV R2.
+
 ## 4. What is *not* covered
 
 Being explicit, because a passing suite invites the wrong conclusion.
 
-- **The science.** Nothing here has touched real BUNNY data. Every number in the
-  tests is synthetic or taken from the paper's own tables.
-- **`stereo.py` against real RDKit.** My tests inject fake mirror functions,
-  because RDKit was not installed where I worked. The RDKit paths —
-  `mirror_smiles`, `FindPotentialStereo`, the biaryl SMARTS — have never
-  executed. Notebook `02` is the first time they will. **Treat this as the most
-  likely place to find a bug.**
+- **The science.** Almost nothing here has touched real BUNNY data. The three
+  libraries load and verify, and `thermo.py` is now checked against the paper's
+  own `ddg` column over 23 real Case Study I rows — which is what revealed that
+  the paper truncated R to 0.001987 while we use the SI-exact value, a 1.03e-4
+  relative offset that M1c must allow for. No model has been fitted to real data.
+- **`stereo.py` against real RDKit — now covered, and it was worth doing.** The
+  first run on RDKit 2026.03.5 found two bugs: `analyse` keyed rows on the SMILES
+  as typed while `mirror_smiles` returns a canonical one (so *no* enantiomer pair
+  was ever detected, and a same-sign pair folded silently), and the biaryl SMARTS
+  matched every biaryl bond (so plain bipyridine abstained instead of being
+  called achiral). Both fixed, both with regression tests on the real path, both
+  confirmed to fail on reversion. The four original pair tests inject fake mirror
+  functions over already-consistent labels, which is precisely why they could not
+  see the first bug — a caution worth generalising to the rest of the suite.
 - **`robert_io.run()`**. The handoff files are tested; the invocation is not.
-  ROBERT has never been run from here.
+  ROBERT has never been run from here, and is not installed in the venv.
 - **The older engine** (`modeling.py`, `workflows.py`, `validity.py`,
   `plots.py`, `main.py`). Verified only by adversarial review with a stubbed
   scikit-learn, and scheduled for deletion during M1.
-- **The null test.** The single most important check — shuffle the outcomes and
-  confirm nothing passes — is milestone M2 and is *not yet implemented*. Until it
-  is, take any "pass" verdict as provisional.
+- **The null test.** Partly implemented now.
+  `test_a_pure_noise_outcome_does_not_cross_validate_well` builds an outcome with
+  nothing in it and confirms the nested protocol scores it below zero, where the
+  old selection-outside protocol scored it at +0.5. The app's y-randomisation test
+  redoes selection on every permutation and now uses the same grouped folds, so
+  its p-value is like-for-like. Still missing (M2) is the **end-to-end** version:
+  shuffle the outcome, run the whole search *including refinement*, and confirm
+  no model is labelled `pass` over ≥20 shuffles. Refinement is the stage that
+  could still manufacture a passing model, because it optimises the very score it
+  reports — see `refinement.cv_r2_after_is_an_optimum`.
 - **Baseline comparison is not yet wired into the pipeline.** `baselines.py`
   works standalone; nothing calls it automatically yet.
 
@@ -183,6 +237,14 @@ chem.fingerprint()          # which RDKit produced the keys
 Take a dozen ligands from your screening set, write each one two different ways
 by hand, and confirm the keys agree. Then check the reverse: a pair you know to
 be different must not collide.
+
+**What canonicalisation deliberately does not unify: enantiomers.** (R,R) and
+(S,S) must stay distinct, because the sign of ee depends on which one was used.
+But BUNNY stores only one of them, so `FeatureSet.resolve` falls back to the
+mirror image for *descriptor lookup* — exact for reflection-invariant
+descriptors, and the 48 octant/quadrant ones are withheld rather than guessed.
+Attack this directly: confirm that a mirror-resolved ligand's Sterimol and %Vbur
+totals match its enantiomer's exactly, and that every octant column is blank.
 
 **What canonicalisation does not unify:** tautomers, protonation state, and
 salts. A ligand recorded as its hydrochloride will not match the free base in

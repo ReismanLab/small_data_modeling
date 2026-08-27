@@ -47,6 +47,16 @@ convention: positive is the enantiomer obtained with an (R,R) ligand.** The
 transform diverges at 100% ee, which is refused outright — a measurement of
 exactly 100% is a detection limit, not a number.
 
+`R_KCAL` is written as `8.314462618 / 4184` — the SI-exact gas constant over the
+thermochemical calorie — so its digits cannot drift from their source. **The
+paper truncated R to 0.001987**, so its own `ddg` column runs 1.03e-4 lower in
+relative terms (≤1.6e-4 kcal/mol over Case Study I). Chemically irrelevant, but
+larger than a float tolerance, so **M1c's coefficient comparison must allow for
+it**. Table S15 quotes two decimals and cannot tell the constants apart;
+`test_ddg_agrees_with_the_papers_own_ddg_column` can, by checking that rescaling
+with their R reconciles the two columns exactly. That test reads
+`data/incoming/hydride_...xlsx` and skips when it is absent.
+
 **Ligand identity is the RDKit canonical SMILES.** Everything keys on it:
 descriptor lookup, coverage, replicate grouping, split grouping, enantiomer
 detection. There is deliberately no text-matching fallback — `c1ccncc1` and
@@ -64,11 +74,48 @@ Canonicalisation does **not** unify tautomers, protonation states or salts;
 | `bunny_nif2` (tetrahedral) | 515 | Boltz, min, max, low_E |
 | `bunny_free_ligand` | 252 | min, max, **avg** |
 
-Ligand column is `SMILES`, names in `id`, classes in `ligand_class`. The free
+Ligand column is `SMILES`, names in `id`, classes in `ligand_class`. They ship
+as `.xlsx` (~4.9 MB each), not CSV or parquet. The free
 ligand uses an unweighted mean, not a Boltzmann average, so its descriptors are
 **not** comparable with the complexes condensation-for-condensation. It is also
 not a relaxed structure: single points on the complex geometry with the metal
 deleted.
+
+**BUNNY stores one enantiomer per constitution; the experimental sheets record
+the one actually used.** Measured 2026-08-26 on `bunny_nih2`: of 440 chiral
+entries, 436 (99.1%) have no mirror image in the library. Sensible — achiral
+scalar descriptors are identical for both enantiomers, so storing both is
+redundant. But the case-study sheets record the configuration that went in the
+flask, so **descriptor lookup must fold enantiomers onto the library's stored
+configuration or ligands simply vanish.** On `CS1_combined_ddg_yield_cut` this is
+4 of 17 ligands: coverage reports 13/17 in all three libraries, and
+`features.diagnose_absent` correctly names the cause as `stereochemistry` with
+`n_genuinely_absent: 0` for every one.
+
+**Descriptor lookup therefore folds enantiomers** — `FeatureSet.resolve` falls
+back to the mirror image on a miss, on by default, `rows_for(...,
+fold_enantiomers=False)` to switch off. For a descriptor that is invariant under
+reflection this is *exact*, not an approximation.
+
+**48 of the 512 descriptors are not invariant, and are not transferred.**
+Reflection permutes the octant and quadrant labels: `%Vbur_Ni_octant_+,+,+` for
+an (R,R) ligand is a different octant for the (S,S) one. Which permutation
+depends on BUNNY's own axis convention, which cannot be recovered from a SMILES,
+so `rows_for` blanks those 32 octant + 16 quadrant columns for a mirror-resolved
+ligand and the ordinary missing-descriptor path takes over. Consequence on
+`CS1_combined_ddg_yield_cut`:
+
+| set | covered, all descriptors | mirror-resolved | note |
+|---|---|---|---|
+| `bunny_nih2` | 13/17 | 4 | the 4 are blank in 48 handed columns |
+| `bunny_nif2` | 13/17 | 4 | same |
+| `bunny_free_ligand` | **17/17** | 4 | has no octant/quadrant descriptors |
+
+All four descriptors in the published Case Study I equations
+(`NMR_shift_C2_min`, `%Vbur_Ni_3.5Å_min`, `SASA_surface_area(Å²)_max`,
+`Sterimol_B5_N2_Ni(Å)_morfeus_min`) are handedness-invariant, so **M1c has all 17
+ligands**. Folding is always recorded — `build_matrix`'s manifest names the
+ligands served this way and the columns it cost them.
 
 **The two complexes are not interchangeable.** SI §6.1.4: NiH₂ gave the best
 Case Study I models (test MAE 0.10 kcal/mol vs 0.19 NiF₂, 0.17 free ligand),
@@ -88,6 +135,65 @@ sibling along every axis at once, and refinement uses the union.
 Column names contain commas, parentheses and non-ASCII (`%Vbur_Ni_octant_–,+,–_min`,
 `SASA_surface_area(Å²)_max`). They are sanitised reversibly before anything else
 sees them; never mangle them irreversibly.
+
+**There are two hold-out statistics and they are not interchangeable.**
+`metrics.score()["r2"]` references the held-out set's **own** mean - this is what
+`sklearn.r2_score` reports, so it is the number comparable with a published
+R²_test. `metrics.q2_external()` references the **training** mean, and is what
+`validity.assess` uses for the verdict. On a real 17-ligand run they differed by
+**0.63** (Q² 0.40 against R² −0.23: "explains 40% of the variance" versus "worse
+than useless"). The model card used to show one and the parity plot the other,
+both labelled "hold-out R2", which is how a gap that size went unnoticed. Both
+are now shown side by side, and a gap over 0.1 raises a warning. A gap means the
+held-out ligands are not centred like the training set - too few of them, or a
+split that put the extremes on one side.
+
+**The descriptor limit is one per three training rows** (`workflows.descriptor_cap`,
+`ROWS_PER_DESCRIPTOR = 3`), applied to **every** selector and reported with its
+reason. It used to live inside `_forward_bic`'s loop condition, where it silently
+overrode each selector's own `max_features`: with 17 training ligands the cap is
+5, so forward-BIC's 6 and LASSO's 12 both became 5 and every model looked as
+though it had independently chosen 5 descriptors. It is overridable per run
+(`spec["max_descriptors"]`, blank in the interface = the default), and raising it
+above the guard is recorded and flagged rather than applied quietly.
+
+**Cross-validation is nested, and it has to be.** Feature selection and
+preprocessing are refitted inside every fold (`pipeline.fold_prepare` →
+`modeling.cv_predictions(prepare=...)`), and the folds are grouped by ligand
+(`modeling.cv_folds`). Selection used to run once on the whole training set,
+outside the loop; measured on a real 13-row, 178-descriptor run that was worth
+**+0.10** on the headline figure, and — the number that matters — it lifted the
+CV R² of a **shuffled** outcome to a median of **+0.66** (best of 20: +0.87)
+against **−3.59** for the nested protocol. So the old CV R² had a null near +0.66,
+not 0, which is why 0.98 was not a predictive accuracy. Each model reports
+`cv_r2_selection_outside` beside `cv_r2` so old runs stay interpretable and the
+gap stays visible. `test_a_pure_noise_outcome_does_not_cross_validate_well` is
+the guard.
+
+**Every split is grouped by ligand — including the inner CV, and including the
+fallbacks.** Three separate holes were found and closed: `make_split`'s `random`
+and `stratified_outcome` were row-wise; `cluster` clustered *rows*, so one
+ligand's rows could land in different clusters; and `_group_holdout`'s fallback
+was a row-wise permutation, which reintroduced the leak precisely when grouping
+had already failed. `leave_group_out` still puts a ligand on both sides when the
+group column varies within a ligand — that is the point of
+leave-one-reaction-out — but it now records `grouped_by_ligand: false` and warns
+that the score is not comparable with the other splits.
+
+**`refinement.cv_r2_after` is an optimum, not an estimate.** `refine.py` searches
+descriptor swaps *by* cross-validated R², so its winning value is the maximum of
+many correlated estimates and is biased upward by construction — nesting cannot
+fix a search that sits outside the loop. Judge a refined model on the hold-out
+and the y-randomisation p-value.
+
+**ROBERT is still not installed and has never been invoked.** All splitting,
+preprocessing, selection, hyperparameter search and cross-validation is our own
+`workflows.py` + `modeling.py`. Hyperparameters are not tuned in an inner loop:
+the whole grid × model families × workflows is scored and then *ranked* by the
+same CV R² it reports, so the leaderboard maximum carries a winner's curse on top
+of everything else. On the run examined the kept leaderboard ran median 0.942 /
+minimum 0.901, so the inflation there was systematic rather than
+selection-of-the-maximum.
 
 **A published negative control:** the Case Study II manuscript model reports
 R²_test = −0.27 against validation R² = 0.80. If the verdict machinery ever
@@ -120,14 +226,30 @@ was found once and has no visible symptom.
 
 ## Known limits — be honest about these
 
-**Nothing has been run against real data yet.** Every number in the tests is
-synthetic or taken from the paper's own tables.
+**Little has been run against real data.** As of 2026-08-26 the three BUNNY
+libraries load and verify, and `thermo.py` is checked against the paper's own
+`ddg` column for 23 real Case Study I rows. Everything else in the tests is
+synthetic or taken from the paper's tables. No model has been fitted to real
+data, and ROBERT has never been invoked.
 
-- **`stereo.py` and `matching.py` RDKit paths have never executed.** They were
-  built in an environment without RDKit and tested with injected fake functions.
-  `mirror_smiles`, `FindPotentialStereo`, the biaryl SMARTS, `TautomerEnumerator`
-  — all unexercised. **Most likely place to find a bug.** `examples/02_stereo_checks.py`
-  is the first real test.
+- **`stereo.py` and `matching.py` RDKit paths have now executed** (RDKit
+  2026.03.5), and the prediction that this was the most likely place to find a
+  bug was right — two were found and fixed:
+  1. `analyse` keyed its rows on the SMILES *as typed* while `mirror_smiles`
+     returns a *canonical* one, so no enantiomer pair was ever found unless the
+     user happened to type canonical SMILES. A same-sign pair passed silently and
+     `fold` folded it — invariant 6 defeated with no symptom. It also split one
+     ligand written two ways into two ligands, which would have broken replicate
+     and split grouping.
+  2. `BIARYL_SMARTS` tested only "is this a biaryl bond" — every aromatic ring
+     atom has two aromatic neighbours — so plain 2,2'-bipyridine and even
+     biphenyl came back `undecidable` instead of `achiral`, and the paper's
+     achiral exclusion could not run over two of BUNNY's six classes. Replaced
+     by an ortho-crowding test on both rings of the axis.
+
+  Both have named regression tests on the real RDKit path, and both were
+  confirmed to fail on reversion (VERIFY.md §2). `matching.py`'s tautomer and
+  salt paths are exercised by `descriptors.py status --verify`.
 - **`robert_io.run()` has never invoked ROBERT.** The handoff files are tested;
   the invocation is not.
 - **The old engine is unverified and slated for deletion during M1:**
@@ -136,6 +258,28 @@ synthetic or taken from the paper's own tables.
   *stubbed* scikit-learn only. `sparse_mlr.py` replaces the linear part.
 - **The y-randomisation null test is not implemented** (milestone M2). Until it
   is, any "pass" verdict is provisional.
+- **`stereo.py` is not wired into the pipeline.** Nothing in `ingest.py`,
+  `pipeline.py` or `main.py` calls `analyse`, `classify` or `fold` — only the
+  tests and `examples/02`. So invariant 6 currently guards the *module*, not any
+  run. Wiring it in at upload is milestone M3a. The *descriptor-lookup* half of
+  the enantiomer problem is now solved in `features.resolve` and does not depend
+  on it; what M3a still adds is the same-sign contradiction check and the
+  pair-to-replicate folding of the outcome column.
+- **Leave-one-group-out needed three separate fixes to be usable at all**, and
+  the lesson generalises: a split that cannot be configured from the interface is
+  not a feature. (1) `ingest.build_clean_table` carried through only
+  reference/notes columns, so a `rxn` or `batch` column was dropped before the
+  split could see it — detection now has a `group` category plus a content rule
+  for unrecognised label columns. (2) `sessions` discarded the detected list
+  twice, once in the upload whitelist and once in `set_mapping`'s merge.
+  (3) `expandWorkflows` sent `split_params: {}` for every split, so the column
+  was always empty and the run died mid-way; there is now a picker fed by
+  `/api/sessions/{id}/group-columns`, the run button refuses to start without a
+  column, and `pipeline.run` refuses up front naming the columns that would work.
+- **The achiral exclusion is deliberately not implemented.** The paper removes
+  achiral ligands before ee modelling; that is a filter the user applies to their
+  own input table, and `stereo.classify` is there to tell them which ligands
+  those are. Not worth an app step.
 - **Baselines are not wired into the pipeline.** `baselines.py` works standalone;
   nothing calls it automatically. SI §6.4 found `type_pyox` alone reached
   Q²_test = 0.663, so this matters.
@@ -147,10 +291,16 @@ synthetic or taken from the paper's own tables.
   `SigmanGroup/BNNY/modeling/linear_modeling_oos_validations_cs1.ipynb`.** It
   implements the documented protocol independently. Do not vendor their code —
   `SigmanGroup/python-modeling` carries **no licence file**.
-- **BUNNY contains 4 conflicting duplicate structures** — same structure, two
-  rows, different descriptor values, first row wins. Measured in degraded
-  text-matching mode, so **4 is a lower bound**; re-measure with real RDKit via
-  `python descriptors.py status --verify`.
+- **BUNNY contains 6 conflicting duplicate structures** — same structure, two
+  rows, different descriptor values, first row wins. Measured with RDKit
+  2026.03.5 via `python descriptors.py status --verify`: 1068 rows → 1062 unique
+  in each of the three libraries. (The figure of 4 recorded here previously was
+  `freeligand_demo`, measured in degraded text-matching mode.)
+- **The 48 handed descriptors are withheld from mirror-resolved ligands**, not
+  relabelled: reflection permutes the octant and quadrant labels and the code has
+  no way to know BUNNY's axis frame. Withholding is the safe direction — the
+  ligand stays usable for the other 464 — and no published Case Study I model
+  uses a handed descriptor, so nothing currently needs it.
 - **Unresolved from the SI:** which parent complex the free-ligand geometry was
   extracted from. §4.3 says the metal was removed "from the complex" without
   saying which, and the two give different ligand conformations.
@@ -178,13 +328,30 @@ synthetic or taken from the paper's own tables.
 
 ## First actions in a new session
 
-1. `python tests/test_layer.py` — with real RDKit, several tests stop being
-   no-ops for the first time.
-2. `python examples/02_stereo_checks.py` — first real exercise of the mirror test
-   on BiOx, PyOx and bipyridine SMILES.
-3. `python descriptors.py status --verify` — the true conflicting-duplicate count
-   in BUNNY, and confirmation the libraries load.
-4. Then `PLAN.md` milestone M1a: split
-   `data/incoming/hydride_modeling_properties_w_experimental_data.xlsx` into an
-   experimental table and a descriptor database, and check coverage against the
-   paper's 31-ligand screening set.
+Run these three; they take under a minute and are the cheapest way to find a
+broken environment. All three were run on 2026-08-26 with the results noted.
+
+1. `python tests/test_layer.py` — 58 tests, no pytest needed. Was 52; the six
+   added are the regressions for the two `stereo.py` bugs and the real-data ΔΔG‡
+   check.
+2. `python examples/02_stereo_checks.py` — the RDKit stereo paths. It now
+   asserts its own verdicts, so it fails rather than printing something wrong:
+   bipyridine and phenanthroline `achiral`, biisoquinoline `undecidable`, the
+   corrupted enantiomer pair blocking.
+3. `python descriptors.py status --verify` — 6 conflicting duplicates per
+   library, 1068 rows → 1062 unique, and confirmation the libraries load.
+
+**Check the environment before trusting a modelling result.** `requirements.txt`
+pins `scikit-learn==1.7.2` and `pandas<3` because M1c reproduces published
+coefficients, and RFECV/SelectKBest defaults have moved between releases:
+
+```
+python -c "import sys, sklearn, pandas; print(sys.version.split()[0], sklearn.__version__, pandas.__version__)"
+```
+
+Then `PLAN.md` milestone M1a. Note before starting it: the case-study sheets do
+**not** have their header in row 0 (`CS1_BnCl_ddg` has a numeric index row
+there), 392 of their column names are non-ASCII, some carry trailing whitespace,
+and each row has both `experimental_smiles` and `computational_smiles` —
+reconciling those two is deliberately **not** an app step, it is done externally,
+so the ligand column is always named explicitly.

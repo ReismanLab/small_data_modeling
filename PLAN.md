@@ -200,6 +200,48 @@ column names intact (R11), the N1/N2 convention is recorded, coverage matches th
 paper's ligand counts, and the descriptor block has no gaps before any handoff
 (R13).
 
+*Inspected 2026-08-26 — what the files actually look like:*
+
+- **The header row is not row 0, and it varies by sheet.** `CS1_BnCl_ddg` has a
+  numeric index row at 0 and its real header at 1, so a plain read yields integer
+  column names `0..533`; the fluoride file's `univariate` sheet reads correctly
+  with `header=0`. So the reader detects the header row, prints which one it
+  chose, and takes a `--header-row` override.
+- **392 non-ASCII column names** on that sheet alone (`μ_Boltz`, `μ_min`, …), and
+  some carry trailing whitespace (`'substrate2_smiles '`, `'product smiles '`).
+  R11 gets a real workout.
+- **One file is not one case study.** The hydride file has 12 sheets including
+  `CS2_*`; the fluoride file has 9 including `univariate`, `biox`, `box`, `pyox`.
+- **`yield`, `ee`, `ddg`, `*_ddg_yield_cut` and `CS1_combined_ddg_yield_cut`
+  already exist**, so the yield gate and the two-reaction pooling can be checked
+  against the paper's own numbers rather than only implemented.
+- **Ligand identity:** rows carry both `experimental_smiles` and
+  `computational_smiles` plus `experimental_stereochem`. Reconciling those is
+  **deliberately not an app step** — it is done externally — so the reader
+  requires the ligand column to be named explicitly and guesses nothing.
+
+*Status:* `scripts/split_bunny_xlsx.py` does the split. On `CS1_BnCl_ddg`:
+520 descriptors, 392 non-ASCII names all round-tripping through `NameMap`, zero
+gaps, 23 ligands. On `CS1_combined_ddg_yield_cut`: 17 ligands over 30 rows —
+the pooled-reaction case that makes grouped splitting mandatory (R9).
+
+**Coverage, and the enantiomer problem — resolved.** Exact matching put the CS I
+combined set at **13 of 17** in all three libraries, and every one of the four
+misses was an *enantiomer* of a ligand BUNNY does hold (`diagnose_absent`: cause
+`stereochemistry`, `n_genuinely_absent: 0`). BUNNY stores one enantiomer per
+constitution — 436 of 440 chiral entries have no mirror in the library — while
+the sheets record the configuration used.
+
+`FeatureSet.resolve` now falls back to the mirror image, which is *exact* for any
+descriptor invariant under reflection. The 32 octant and 16 quadrant descriptors
+are not invariant — reflection permutes their labels, and the permutation depends
+on BUNNY's axis convention, which a SMILES does not carry — so they are withheld
+from a mirror-resolved ligand rather than guessed. Result: `bunny_free_ligand`
+goes to **17/17**; NiH₂ and NiF₂ stay at 13/17 for the *full* descriptor set but
+carry all 17 ligands for the 464 invariant ones, **including all four descriptors
+in the published Case Study I equations**. So M1c is unblocked.
+
+
 **M1b — ΔΔG‡.** Implement the conversion above: temperature input (column or
 per-dataset), refusal at 100% ee, an explicit recorded policy for censored
 entries (">99%"), and the (R,R)-positive sign convention as a declared,
@@ -219,6 +261,12 @@ Needs the intra-model collinearity constraint (R² ≤ 0.5 between selected
 features) and standard scaling. **Accept when** coefficients and statistics match
 to rounding, across all three splits (y-equidistant, Kennard-Stone, random) as
 tabulated in Table S42.
+
+**Allow for the R offset.** The paper truncated R to 0.001987 kcal/mol/K; we use
+the SI-exact 8.314462618/4184. Its `ddg` column therefore runs 1.03e-4 lower in
+relative terms, ≤1.6e-4 kcal/mol over this range. Small, but it propagates into
+fitted coefficients, so the tolerance must absorb it rather than the mismatch
+being read as a protocol difference. See `backend/thermo.py`.
 
 **M1d — Case Study II via ROBERT.** The non-linear case. ROBERT lacks KR-R and
 KNN-R, so exact reproduction is not the goal; the goal is that ROBERT's best
@@ -248,7 +296,12 @@ states whether the descriptor model beat both baselines.
 
 - **a. Stereochemistry pre-check, at upload.** Runs when the experimental CSV is
   dropped, alongside the existing column detection — before descriptors are
-  touched and long before ROBERT is invoked. Mechanism: canonicalise with
+  touched and long before ROBERT is invoked. *Partly done:* the descriptor-lookup
+  half is in `features.resolve` (see M1a). What remains here is the same-sign
+  contradiction check and folding a pair into a replicate in the outcome column.
+  The **achiral exclusion is deliberately out of scope** — it is a filter the
+  user applies to their own table, and `stereo.classify` tells them which ligands
+  it applies to. Mechanism: canonicalise with
   stereochemistry, build the mirror image by inverting every stereocentre,
   canonicalise that, and compare.
 
@@ -318,7 +371,12 @@ route, and it is easier to carve that out of what exists than to rebuild it.
 
 ## 6. Open decisions
 
-1. **Where BUNNY lives**, and whether to convert it to an append-only store.
+1. **Where BUNNY lives.** Partly answered: an append-only store exists —
+   `descriptors.py init/add` over `featurestore.add_batch`, with per-batch
+   provenance and hash verification. The libraries currently sit as three
+   single-file `.xlsx` sets (~4.9 MB each). What remains is whether to migrate
+   them into the store, or keep single-file sets and reserve the store for
+   incoming batches.
 2. **How much of the ROBERT PDF report to surface** versus rendering our own
    views over its outputs.
 3. **Censored ee entries** (">99%"): exclude, substitute by a recorded

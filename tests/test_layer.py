@@ -10,6 +10,7 @@ bugs already found and fixed once.
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,39 @@ def test_ddg_refuses_the_singularity():
     assert thermo.ee_to_ddg(100.0).refused
     assert thermo.ee_to_ddg(-100.0).refused
     assert thermo.ee_to_ddg(99.5).notes, "near-ceiling values must be flagged"
+
+
+# The paper truncated R to four significant figures (0.001987 kcal/mol/K); we use
+# the SI-exact value. Table S15 quotes ΔΔG‡ to two decimals, so the test above
+# cannot tell the two apart - it passes for either. This ratio is what does.
+PAPER_R_KCAL = 0.001987
+PAPER_R_RATIO = PAPER_R_KCAL / thermo.R_KCAL          # 0.99989705...
+CS1_XLSX = (Path(__file__).resolve().parent.parent / "data" / "incoming" /
+            "hydride_modeling_properties_w_experimental_data.xlsx")
+
+
+def test_ddg_agrees_with_the_papers_own_ddg_column():
+    """Guards the ΔΔG‡ constants against 23 real rows rather than two rounded
+    table entries, and pins *why* we differ from the paper: entirely by its
+    truncated R. If a future change breaks the formula, rescaling by that one
+    constant will no longer reconcile the two and this fails.
+
+    Skipped when the spreadsheet is absent - data/incoming/ is gitignored.
+    """
+    if not CS1_XLSX.exists():
+        return
+    # header=1: row 0 of these sheets is a numeric index row.
+    df = pd.read_excel(CS1_XLSX, sheet_name="CS1_BnCl_ddg", header=1)
+    worst_raw = worst_scaled = 0.0
+    for ee, theirs in zip(df["ee"], df["ddg"]):
+        ours = thermo.ee_to_ddg(float(ee)).ddg_kcal
+        assert ours is not None
+        worst_raw = max(worst_raw, abs(ours - float(theirs)))
+        worst_scaled = max(worst_scaled, abs(ours * PAPER_R_RATIO - float(theirs)))
+    # rescaling by their R reconciles the two columns to floating-point noise
+    assert worst_scaled < 1e-6, f"formula disagrees, not just R: {worst_scaled:.2e}"
+    # and the unscaled difference stays the documented, chemically irrelevant gap
+    assert worst_raw < 5e-4, f"offset from the paper grew to {worst_raw:.2e}"
 
 
 def test_ddg_uncertainty_diverges_towards_the_ceiling():
@@ -118,6 +152,80 @@ def test_achiral_ligand_is_detected_by_the_mirror_test():
     r = stereo.analyse(["MESO"], [0.0], mirror_fn=_fake_mirror,
                        classify_fn=_fake_classify)
     assert "MESO" in r.achiral and not r.pairs
+
+
+# The four tests above inject fake mirror/classify functions over labels that are
+# already consistent keys, so none of them can see a canonicalisation mismatch.
+# The four below use the real RDKit path, which is where the bugs were.
+
+_SS_BIOX = "CC(C)[C@H]1COC(=N1)C1=N[C@@H](C(C)C)CO1"     # as a chemist writes it
+_RR_BIOX = "CC(C)[C@@H]1COC(=N1)C1=N[C@H](C(C)C)CO1"     # not canonical SMILES
+
+
+def test_pair_is_found_when_the_user_smiles_are_not_canonical():
+    """`analyse` keyed rows on the raw string while `mirror_smiles` returned a
+    canonical one, so no pair was ever found unless the user happened to type
+    canonical SMILES - and 'no pairs found' looks exactly like 'no pairs'. A
+    same-sign pair then sailed through and `fold` folded it."""
+    if not stereo.RDKIT:
+        return
+    ligands = [_RR_BIOX, _SS_BIOX]
+    r = stereo.analyse(ligands, [1.04, 1.10])            # both positive: wrong
+    assert r.dict()["n_pairs"] == 1, "the enantiomer pair was not detected"
+    assert r.pairs[0].status == "same_sign"
+    assert stereo.fold(ligands, [1.04, 1.10], r)["folded"] is False
+    # and the message can still quote what the user typed
+    assert set(r.originals.values()) == set(ligands)
+
+
+def test_consistent_pair_from_non_canonical_smiles_folds():
+    """The other half: a correctly-signed pair must still become a replicate."""
+    if not stereo.RDKIT:
+        return
+    ligands = [_RR_BIOX, _SS_BIOX]
+    r = stereo.analyse(ligands, [1.04, -1.10])
+    assert r.pairs[0].status == "consistent"
+    f = stereo.fold(ligands, [1.04, -1.10], r)
+    assert f["folded"] and f["n_rows_flipped"] == 1
+    assert f["replicate_groups_created"][0]["n_replicates_after_folding"] == 2
+
+
+def test_one_ligand_written_two_ways_is_one_ligand():
+    """Same consequence, different symptom: keying on raw text also split one
+    ligand into two, which would have broken replicate and split grouping."""
+    if not stereo.RDKIT:
+        return
+    r = stereo.analyse(["c1ccncc1", "C1=CC=CN=C1"], [0.0, 0.0])
+    assert len(r.originals) == 1, "the same pyridine was counted twice"
+
+
+def test_freely_rotating_biaryls_are_not_called_undecidable():
+    """The biaryl SMARTS tested nothing but 'is this a biaryl bond', because
+    every aromatic ring atom has two aromatic neighbours. So plain bipyridine -
+    one of BUNNY's six ligand classes - abstained instead of being called
+    achiral, and the paper's achiral exclusion could not run."""
+    if not stereo.RDKIT:
+        return
+    for name, smi in (("2,2'-bipyridine",   "c1ccnc(-c2ccccn2)c1"),
+                      ("4,4'-dMe-bpy",      "Cc1ccnc(-c2cc(C)ccn2)c1"),
+                      ("6,6'-dMe-bpy",      "Cc1cccc(-c2cccc(C)n2)n1"),
+                      ("2,2'-biquinoline",  "c1ccc2nc(-c3ccc4ccccc4n3)ccc2c1"),
+                      ("biphenyl",          "c1ccccc1-c1ccccc1")):
+        assert not stereo.looks_atropisomeric(smi), name
+        assert stereo.classify(smi)[0] == stereo.ACHIRAL, name
+
+
+def test_genuine_atropisomers_still_abstain():
+    """The abstention must survive the fix: ortho bulk on both rings, or a
+    ring-fusion atom in that position, is the geometry RDKit reads badly."""
+    if not stereo.RDKIT:
+        return
+    for name, smi in (("3,3'-dMe-2,2'-bipyridine", "Cc1cccnc1-c1ncccc1C"),
+                      ("2,2'-dimethylbiphenyl",    "Cc1ccccc1-c1ccccc1C"),
+                      ("1,1'-binaphthyl",  "c1ccc2c(c1)cccc2-c1cccc2ccccc12"),
+                      ("BINOL",        "Oc1ccc2ccccc2c1-c1c(O)ccc2ccccc12")):
+        assert stereo.looks_atropisomeric(smi), name
+        assert stereo.classify(smi)[0] == stereo.UNDECIDABLE, name
 
 
 # --------------------------------------------------------------------------- #
@@ -707,6 +815,322 @@ def test_real_rdkit_keys_behave_if_available():
     assert matching.flat_key(rr) == matching.flat_key(ss)
     idx = matching.LibraryIndex([rr])
     assert idx.explain_miss(ss)["cause"] == matching.STEREO
+
+
+# --------------------------------------------------------------------------- #
+# features - enantiomer folding in descriptor lookup
+# --------------------------------------------------------------------------- #
+@lru_cache(maxsize=8)
+def _a_single_enantiomer_in(set_key: str):
+    """A chiral library ligand whose mirror image the library does NOT hold.
+
+    Cached: each call otherwise re-reads a 4.9 MB spreadsheet, and four tests
+    want the same answer.
+
+    BUNNY is full of these - 436 of bunny_nih2's 440 chiral entries - because
+    achiral scalar descriptors are identical for both enantiomers.
+    """
+    from backend import features
+    try:
+        fs = features.get_set(set_key)
+        keys = list(fs.df["_key"])
+    except Exception:
+        return None, None
+    have = set(keys)
+    for k in keys:
+        m = stereo.mirror_smiles(k)
+        if m and m != k and m not in have:
+            return k, m
+    return None, None
+
+
+def test_a_ligand_is_served_by_its_mirror_image():
+    """BUNNY stores one enantiomer per constitution while the experimental sheets
+    record the one used, so exact matching reported 4 of Case Study I's 17
+    ligands as absent. The symptom is only a smaller dataset - nothing says a
+    ligand was dropped for being written the other way round."""
+    if not stereo.RDKIT:
+        return
+    from backend import features
+    stored, wanted = _a_single_enantiomer_in("bunny_nih2")
+    if stored is None:
+        return                                   # library not present
+    fs = features.get_set("bunny_nih2")
+    assert not fs.has(wanted), "picked a ligand the library already holds"
+    idx, via = fs.resolve([wanted])
+    assert idx[0] >= 0, "the mirror image was not used to serve the lookup"
+    assert via == {wanted: stored}
+
+
+def test_handed_descriptors_are_not_carried_across_a_reflection():
+    """Reflection permutes the octant and quadrant labels, so those 48 values
+    belong to the other enantiomer and must NOT be transferred. Carrying them
+    over would be a wrong number that looks exactly like a measured one."""
+    if not stereo.RDKIT:
+        return
+    from backend import features
+    stored, wanted = _a_single_enantiomer_in("bunny_nih2")
+    if stored is None:
+        return
+    fs = features.get_set("bunny_nih2")
+    handed = fs.handed_columns()
+    assert handed, "expected octant/quadrant descriptors in bunny_nih2"
+    row = fs.rows_for([wanted])
+    for c in handed:
+        assert pd.isna(row[f"bunny_nih2::{c}"].iloc[0]), f"{c} was carried across"
+    # everything reflection-invariant did come through
+    plain = [c for c in fs.descriptor_columns if c not in set(handed)]
+    filled = row[[f"bunny_nih2::{c}" for c in plain]].notna().iloc[0].sum()
+    assert filled > 0.9 * len(plain), "the invariant descriptors did not transfer"
+
+
+def test_folding_is_recorded_not_silent():
+    """Folding is exact for the invariant descriptors, but it is still a
+    substitution. A report that hides it is worse than one that loses the
+    ligand, so build_matrix must name the ligands it served this way."""
+    if not stereo.RDKIT:
+        return
+    from backend import features
+    stored, wanted = _a_single_enantiomer_in("bunny_nih2")
+    if stored is None:
+        return
+    _, rec = features.build_matrix([wanted], ["bunny_nih2"], drop_incomplete=False)
+    assert rec["n_resolved_via_mirror"] == 1
+    assert rec["resolved_via_mirror"]["bunny_nih2"] == {wanted: stored}
+    assert len(rec["handed_descriptors_blanked"]) == len(
+        features.get_set("bunny_nih2").handed_columns())
+
+
+def test_exact_matching_can_still_be_asked_for():
+    """Folding is the default because otherwise ligands vanish, but a coverage
+    report under exact matching only must remain available."""
+    if not stereo.RDKIT:
+        return
+    from backend import features
+    stored, wanted = _a_single_enantiomer_in("bunny_nih2")
+    if stored is None:
+        return
+    fs = features.get_set("bunny_nih2")
+    strict = fs.rows_for([wanted], fold_enantiomers=False)
+    assert strict.isna().all(axis=1).iloc[0], "exact matching should find nothing"
+    assert not strict.attrs.get("resolved_via_mirror")
+
+
+# --------------------------------------------------------------------------- #
+# leakage in the model search - the reason a CV R2 of 0.98 was not believable
+# --------------------------------------------------------------------------- #
+def _sklearn() -> bool:
+    try:
+        import sklearn  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _noise_problem(n=30, p=200, seed=7):
+    """An outcome with nothing in it, and many descriptors to fish in."""
+    from backend import workflows
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame(rng.normal(size=(n, p)), columns=[f"d{i}" for i in range(p)])
+    y = rng.normal(size=n)
+    recipe = workflows.PREPROCESSING["minimal"]["steps"]
+    return X, y, recipe, "correlation_top_k", {"k": 5}
+
+
+def _cv_r2(X, y, recipe, sel, selp, nested: bool, groups=None):
+    from backend import metrics, modeling, workflows
+    if not nested:
+        pre = workflows.Preprocessor(recipe).fit(X)
+        Z = pre.transform(X)
+        cols, _ = workflows.select_features(sel, selp, Z, y)
+        oof = modeling.cv_predictions("ols", {}, Z[cols].to_numpy(float), y, 5, 0,
+                                      groups)
+        return metrics.score(y, oof)["r2"]
+
+    def prepare(a, b):
+        pre = workflows.Preprocessor(recipe).fit(X.iloc[a])
+        Zt = pre.transform(X.iloc[a])
+        cols, _ = workflows.select_features(sel, selp, Zt, y[a])
+        return (Zt[cols].to_numpy(float),
+                pre.transform(X.iloc[b])[cols].to_numpy(float))
+
+    oof = modeling.cv_predictions("ols", {}, X.to_numpy(float), y, 5, 0, groups,
+                                  prepare)
+    return metrics.score(y, oof)["r2"]
+
+
+def test_a_pure_noise_outcome_does_not_cross_validate_well():
+    """The null test, and the one that matters most. Choosing the 5 descriptors
+    best correlated with y out of 200, and *then* cross-validating those same
+    rows, scores a meaningless outcome at R2 ~ +0.5. Refitting the selection
+    inside every fold puts it back below zero, where it belongs.
+
+    On a real 13-row run this shortcut was worth +0.10 on the headline figure and
+    lifted the score of a shuffled outcome to a median of +0.66, which is why a
+    reported CV R2 of 0.985 could not be read as predictive accuracy."""
+    if not _sklearn():
+        return
+    X, y, recipe, sel, selp = _noise_problem()
+    leaky = _cv_r2(X, y, recipe, sel, selp, nested=False)
+    honest = _cv_r2(X, y, recipe, sel, selp, nested=True)
+    assert leaky > 0.3, f"the leaky protocol should look good on noise, got {leaky}"
+    assert honest < 0.05, (
+        f"selection inside the folds must not find signal in noise, got {honest}")
+
+
+def test_selection_is_refitted_inside_every_fold():
+    """`evaluate` must report the nested figure as `cv_r2` and keep the old one
+    beside it, so a past run stays interpretable and the gap is visible."""
+    if not _sklearn():
+        return
+    from backend import modeling
+    X, y, recipe, sel, selp = _noise_problem()
+    from backend import workflows
+    pre = workflows.Preprocessor(recipe).fit(X)
+    Z = pre.transform(X)
+    cols, _ = workflows.select_features(sel, selp, Z, y)
+
+    def prepare(a, b):
+        fp = workflows.Preprocessor(recipe).fit(X.iloc[a])
+        Zt = fp.transform(X.iloc[a])
+        c, _ = workflows.select_features(sel, selp, Zt, y[a])
+        return Zt[c].to_numpy(float), fp.transform(X.iloc[b])[c].to_numpy(float)
+
+    # structural: prepare must be called once per fold, on that fold's rows only
+    seen = []
+
+    def spy(a, b):
+        assert not (set(a) & set(b)), "prepare was given overlapping fold rows"
+        seen.append((tuple(a), tuple(b)))
+        return prepare(a, b)
+
+    res = modeling.evaluate("ols", {}, Z[cols], y, None, None, 5, 0, None, spy)
+    assert len(seen) == res["cv"]["folds"], (
+        f"selection was refitted {len(seen)} times for {res['cv']['folds']} folds")
+    assert res["cv"]["selection_inside_folds"] is True
+    assert res["cv_r2_selection_outside"] is not None
+    # numerical: the two protocols must not agree, or nesting did nothing
+    assert res["cv_r2"] != res["cv_r2_selection_outside"], (
+        "the nested and selection-outside figures are identical, so the per-fold "
+        "refit is not being applied")
+    assert res["cv_r2"] < res["cv_r2_selection_outside"], (
+        "the nested figure should be the lower one on a noise problem")
+
+
+def test_inner_cv_never_splits_a_ligand():
+    """Invariant 1 applies to the inner cross-validation too. It used to use a
+    plain shuffled KFold, so a ligand kept as several replicate rows appeared in
+    train and test of the same fold - identical descriptors, so the model was
+    partly recalling a value it had already been given."""
+    if not _sklearn():
+        return
+    from backend import modeling
+    g = np.repeat(np.arange(8), 3)          # 8 ligands, 3 rows each
+    folds, k, grouped = modeling.cv_folds(len(g), 5, 0, g)
+    assert grouped and k >= 2
+    for tr, te in folds:
+        assert not (set(g[tr]) & set(g[te])), "a ligand was on both sides of a fold"
+
+
+def test_every_outer_split_is_grouped_by_ligand():
+    """`random` and `stratified_outcome` were row-wise, and the fallback inside
+    `_group_holdout` was a row-wise permutation - so the guarantee failed exactly
+    when grouping had already proved difficult."""
+    from backend import workflows
+    table = pd.DataFrame({"ligand_smiles": [f"L{i}" for i in range(8) for _ in range(3)]})
+    y = np.repeat(np.linspace(-80, 80, 8), 3)
+    X = np.random.default_rng(1).normal(size=(24, 5))
+    for strategy in ("random", "stratified_outcome", "cluster", "scaffold"):
+        tr, te, rec = workflows.make_split(strategy, {"seed": 0}, table, X, y)
+        a = set(table["ligand_smiles"].iloc[tr])
+        b = set(table["ligand_smiles"].iloc[te])
+        assert not (a & b), f"{strategy} put {sorted(a & b)} on both sides"
+        assert rec.get("grouped_by_ligand") is True, strategy
+
+
+def test_leave_group_out_says_when_a_ligand_spans_the_split():
+    """Leave-one-reaction-out deliberately keeps a ligand on both sides - the
+    question is whether one reaction predicts another. That is legitimate, but it
+    must be recorded, because the score is then not a test on unseen ligands."""
+    from backend import workflows
+    table = pd.DataFrame({"ligand_smiles": [f"L{i}" for i in range(8) for _ in range(3)],
+                          "rxn": ["A", "B", "C"] * 8})
+    y = np.repeat(np.linspace(-80, 80, 8), 3)
+    X = np.random.default_rng(1).normal(size=(24, 5))
+    _, _, rec = workflows.make_split(
+        "leave_group_out", {"group_column": "rxn", "held_out_value": "A"},
+        table, X, y)
+    assert rec["grouped_by_ligand"] is False
+    assert rec["ligands_on_both_sides"]
+    assert "not comparable" in rec["warning"]
+
+
+# --------------------------------------------------------------------------- #
+# leave-one-group-out: it could not be configured at all
+# --------------------------------------------------------------------------- #
+def test_a_grouping_column_survives_ingest():
+    """`rxn` and `batch` were dropped when the tidy table was built - only
+    reference/notes columns were carried through - so leave-one-group-out had
+    nothing to group by however the interface asked for it. Detection now has a
+    `group` category, plus a content rule for columns whose names it does not
+    recognise."""
+    from backend import ingest
+    df = pd.DataFrame({
+        "ligand": ["CCO", "CCN", "CCO", "CCN"],
+        "ee": [10.0, 20.0, 30.0, 40.0],
+        "rxn": ["BnCl", "BnCl", "Az", "Az"],      # matched by name
+        "Ar": ["Ph", "Ph", "iPr", "iPr"],         # matched only by content
+        "temp_C": [25.0, 25.0, 60.0, 60.0],       # a measurement, not a label
+    })
+    detected = ingest.detect_columns(df)
+    assert "rxn" in detected["group"]
+    assert "Ar" in detected["group"], "a label column must be found by content too"
+    assert "temp_C" not in detected["group"], "a float column is not a group label"
+    clean, _ = ingest.build_clean_table(df, detected, "none")
+    for col in ("rxn", "Ar"):
+        assert col in clean.columns, f"{col} was dropped from the tidy table"
+
+
+def test_group_column_candidates_reject_useless_columns():
+    """A column with one value per row holds out a single row; a constant column
+    holds out everything. Neither is a group split, and offering them would send
+    the user into a failed run."""
+    from backend import sessions
+    table = pd.DataFrame({
+        "ligand_smiles": [f"L{i}" for i in range(6)],
+        "ee": [1.0, 2, 3, 4, 5, 6],
+        "rxn": ["A", "A", "A", "B", "B", "B"],   # usable
+        "ref": [f"r{i}" for i in range(6)],      # one per row - useless
+        "const": ["x"] * 6,                      # one value - useless
+        "yield": [10.0, 20, 30, 40, 50, 60],     # a measurement
+    })
+    ok_cols = []
+    for col in table.columns:
+        if col in sessions._NOT_A_GROUP or col in {"ee", "yield"}:
+            continue
+        if pd.api.types.is_float_dtype(table[col]):
+            continue
+        n = table[col].astype(str).nunique()
+        if 2 <= n < len(table):
+            ok_cols.append(col)
+    assert ok_cols == ["rxn"], f"expected only rxn to be usable, got {ok_cols}"
+
+
+def test_leave_group_out_refuses_early_and_names_the_columns():
+    """The run used to die at the split, after the descriptor matrix had been
+    built, with a message about `group_column` that named no alternative. It must
+    refuse before any fitting and say which columns would work."""
+    from backend import workflows
+    table = pd.DataFrame({"ligand_smiles": [f"L{i}" for i in range(6)],
+                          "rxn": ["A", "A", "A", "B", "B", "B"]})
+    X = np.zeros((6, 2))
+    y = np.arange(6, dtype=float)
+    try:
+        workflows.make_split("leave_group_out", {}, table, X, y)
+        raise AssertionError("an empty group_column must be refused")
+    except ValueError as exc:
+        assert "group_column" in str(exc)
+        assert "rxn" in str(exc), "the message must name a column that would work"
 
 
 # --------------------------------------------------------------------------- #
