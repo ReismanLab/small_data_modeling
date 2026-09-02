@@ -794,6 +794,137 @@ def coverage(ligands: list[str], set_keys: list[str],
     }
 
 
+# The prefix in-file descriptors carry, in place of a database key. Same
+# `<source>::<descriptor>` shape as a library column, so `names.py`'s axis
+# parsing, the swap groups, the preprocessing and the saved-model paths all treat
+# them the same way and needed no special case.
+IN_FILE_PREFIX = "file"
+
+
+def matrix_from_table(table: pd.DataFrame, descriptor_columns: list[str],
+                      drop_incomplete: bool = True,
+                      drop_incomplete_columns: bool = False,
+                      keep_columns: list[str] | None = None,
+                      file_sha256_16: str | None = None,
+                      identity_kind: str = "smiles") -> tuple[pd.DataFrame, dict]:
+    """Descriptors that are already in the uploaded spreadsheet.
+
+    `X` only ever came from a curated feature library, and the numeric columns of
+    an uploaded table were recorded as `ingest.numeric_other` - written once and
+    read nowhere. So a chemist whose descriptors were already in their
+    spreadsheet had no way to model them, and none of the fourteen published
+    benchmark datasets could be opened at all.
+
+    The rejected alternative was to synthesise a placeholder feature library with
+    invented SMILES. It needs no code changes and it makes `matrix_hash`,
+    `diagnose_absent`, enantiomer folding and the scaffold split all describe a
+    molecule that is not the ligand. For a repo whose stated priority is
+    provenance over convenience, that trade is the wrong way round.
+
+    Returns the same (matrix, record) contract as `build_matrix`, so everything
+    downstream - the first pass, the per-fold preprocessing, refinement,
+    y-randomisation, COBRA, `store.save` - is unchanged. Two fields differ in
+    substance rather than in shape:
+
+    - `feature_sets` is empty and `source_file_sha256_16` names the upload
+      instead. There is no database version to fingerprint, so provenance rests
+      on the file's own hash: re-upload an edited spreadsheet and the run is
+      visibly a different one.
+    - `descriptor_groups` is a single group. A library knows its own property
+      families; a spreadsheet column called `NqC-B` does not say what it
+      measures, and inventing families from the names would be a guess presented
+      as metadata. One group means the swap search offers every other in-file
+      descriptor, which is the honest answer.
+    """
+    cols = [c for c in (descriptor_columns or []) if c in table.columns]
+    missing = [c for c in (descriptor_columns or []) if c not in table.columns]
+    if not cols:
+        raise ValueError(
+            "No usable descriptor columns. You chose "
+            f"{len(descriptor_columns or [])} column(s)"
+            + (f" and none of them are in the table ({', '.join(missing[:5])})"
+               if missing else " but the list is empty")
+            + ". Pick the numeric columns that hold your descriptors on the "
+              "Data step, or choose a descriptor database instead.")
+
+    X = pd.DataFrame(index=pd.RangeIndex(len(table)))
+    X["ligand_smiles"] = table["ligand_smiles"].to_numpy()
+    for c in cols:
+        X[f"{IN_FILE_PREFIX}::{c}"] = pd.to_numeric(
+            table[c], errors="coerce").to_numpy(float)
+
+    # Exactly the three-way gap policy of `build_matrix`, in the same order:
+    # columns first, so the ligands that step rescues are then complete and kept.
+    desc = [c for c in X.columns if c != "ligand_smiles"]
+    dropped_columns: list[str] = []
+    if keep_columns is not None:
+        want = [c for c in keep_columns if c in desc]
+        dropped_columns = [c for c in desc if c not in set(want)]
+        X = X[["ligand_smiles"] + want]
+        desc = want
+    elif drop_incomplete_columns:
+        gap = [c for c in desc if X[c].isna().any()]
+        dropped_columns = gap
+        X = X.drop(columns=gap)
+        desc = [c for c in desc if c not in set(gap)]
+
+    incomplete = (X[desc].isna().any(axis=1) if desc
+                  else pd.Series(False, index=X.index))
+    record = {
+        "source": "uploaded_table",
+        "feature_sets": [],
+        # No database to fingerprint, so the file's own hash carries the
+        # provenance. An edited spreadsheet is visibly a different run.
+        "source_file_sha256_16": file_sha256_16,
+        "descriptor_columns_requested": list(descriptor_columns or []),
+        "descriptor_columns_absent": missing,
+        "chem": chem.fingerprint(),
+        "identity_kind": identity_kind,
+        "unreadable_query_ligands": [],
+        "library_issues": [],
+        "descriptor_groups": {f"{IN_FILE_PREFIX}::all": list(desc)},
+        "descriptor_groups_note": (
+            "One group. A descriptor database declares its own property "
+            "families; a spreadsheet column does not say what it measures, and "
+            "inventing families from the names would be a guess presented as "
+            "metadata. So the swap search offers every other in-file descriptor."),
+        # Nothing here is structure-derived, so these are constants rather than
+        # measurements - stated so nobody reads a folding that never happened.
+        "resolved_via_mirror": {},
+        "n_resolved_via_mirror": 0,
+        "handed_descriptors_blanked": [],
+        "n_ligands_in": int(len(table)),
+        "n_incomplete": int(incomplete.sum()),
+        "dropped_ligands": (X.loc[incomplete, "ligand_smiles"].tolist()
+                            if drop_incomplete else []),
+        "drop_incomplete": drop_incomplete,
+        "drop_incomplete_columns": bool(drop_incomplete_columns),
+        "dropped_columns": dropped_columns,
+        "n_dropped_columns": len(dropped_columns),
+        "columns_pinned_to_saved_model": keep_columns is not None,
+        "gap_policy": ("the columns the saved model was fitted on"
+                       if keep_columns is not None else
+                       "descriptors with a gap were dropped"
+                       if drop_incomplete_columns else
+                       "ligands with a gap were dropped" if drop_incomplete else
+                       "everything kept; gaps filled per fold with the training "
+                       "median"),
+        "built_utc": utc_now(),
+    }
+    if drop_incomplete and incomplete.any():
+        X = X[~incomplete]
+    record["kept_rows"] = X.index.tolist()
+    record["n_ligands_out"] = int(len(X))
+    record["descriptor_columns"] = [c for c in X.columns if c != "ligand_smiles"]
+    record["matrix_hash"] = content_hash({
+        "cols": record["descriptor_columns"],
+        "ligands": X["ligand_smiles"].tolist(),
+        # the file, in place of the database fingerprints
+        "source_file": file_sha256_16,
+    })
+    return X, record
+
+
 def build_matrix(ligands: list[str], set_keys: list[str],
                  drop_incomplete: bool = True,
                  drop_incomplete_columns: bool = False,

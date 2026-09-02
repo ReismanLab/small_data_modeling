@@ -6,6 +6,9 @@ data/sessions/
 data/runs/
 data/cache/
 data/saved_models/
+# Working data moved aside by a "start fresh" - untracked but big, so ignored
+# outright rather than left to be caught by `git add .`.
+data/_archive-*/
 data/calculation_requests/
 data/demo/
 data/features/*_demo/
@@ -39,3 +42,12 @@ notebooks/
 # macOS
 .DS_Store
 **/.DS_Store
+
+# external benchmark suite: manifests are committed, downloaded data is not
+data/benchmarks/raw/*
+!data/benchmarks/raw/.gitkeep
+# Generated from raw/ by make_tables.py - derived third-party data, so it
+# belongs beside the archives rather than in the repository. The INDEX is
+# kept, because it is the description of what the script produces.
+data/benchmarks/tables/*
+!data/benchmarks/tables/INDEX.md

@@ -45,7 +45,13 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
                # "group" belongs here too: without it the rxn/batch columns
                # detection just found were thrown away at upload, so
                # leave-one-group-out had nothing to offer however it was asked.
-               "group": detected.get("group", [])}
+               "group": detected.get("group", []),
+               # Left EMPTY on purpose, though detection offers candidates.
+               # Which numeric columns are descriptors and which are further
+               # measurements is the chemist's call, and pre-ticking them would
+               # quietly decide it - on a BUNNY-style upload every one of these
+               # is a measurement, not a descriptor.
+               "descriptor_columns": []}
     issues, summary = ingest.validate(df, mapping)
     df.to_csv(d / "raw.csv", index=False)
     return {
@@ -54,6 +60,11 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
         "detected": detected,
         "mapping": mapping,
         "mapping_source": "auto-detected",
+        # How this file identifies a ligand, from detection. Structures whenever
+        # anything parses as SMILES; otherwise the identifier column, as text.
+        "identity_kind": detected.get("identity_kind", identity.DEFAULT_KIND),
+        "identity": identity.describe(
+            detected.get("identity_kind", identity.DEFAULT_KIND)),
         "issues": [i.dict() for i in issues],
         "summary": summary,
         "preview": _preview(df),
@@ -242,7 +253,11 @@ def set_mapping(session_id: str, mapping: dict,
     # "group" is here so a detected rxn/batch column survives a user-confirmed
     # mapping. It was omitted, so confirming the mapping silently discarded the
     # only columns leave-one-group-out could have used.
-    for key in ("reference", "notes", "keep_numeric", "group"):
+    for key in ("reference", "notes", "keep_numeric", "group",
+                # `descriptor_columns` must be in BOTH this merge and the upload
+                # whitelist, or it is silently dropped - exactly what happened to
+                # the `group` column twice over, which is recorded in CLAUDE.md.
+                "descriptor_columns"):
         if key in mapping and mapping[key] is not None:
             merged[key] = list(mapping[key])
         merged.setdefault(key, [])

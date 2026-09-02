@@ -3193,6 +3193,184 @@ def test_a_new_p_value_reranks_every_model():
     assert by_id["c"]["rank"] < by_id["d"]["rank"]
 
 
+def test_a_possible_outcome_is_never_offered_as_a_descriptor():
+    """The worst failure this file could produce, and it was live.
+
+    Column detection runs BEFORE the chemist picks the target, so every numeric
+    column - including the target - was in `numeric_other`. Promoting that list
+    to descriptor candidates put `ddG` in the descriptor list of the very dataset
+    whose target is `ddG`. Accepting the defaults would then fit the outcome on
+    itself: R2 = 1, a perfect model, and a leak with no symptom at all.
+    """
+    from backend import ingest
+
+    df = pd.DataFrame({
+        "Label": ["L1", "L2", "L3", "L4", "L5", "L6"],
+        "ddG": [1.0, -0.5, 0.3, 0.9, -1.2, 0.1],       # the target
+        "G_Exp": [10.0, 12.0, 11.0, 9.0, 13.0, 10.5],  # another possible target
+        "Pol": [3.1, 3.4, 2.9, 3.8, 3.0, 3.3],         # a real descriptor
+        "NBON1": [-0.4, -0.5, -0.35, -0.6, -0.45, -0.5],
+    })
+    d = ingest.detect_columns(df)
+    cands = d["candidates"]["descriptor_columns"]
+    assert "ddG" not in cands, "the target must never be a descriptor candidate"
+    assert "G_Exp" not in cands, "nor any other column that could be the target"
+    assert set(cands) == {"Pol", "NBON1"}, cands
+    # and it says which columns it withheld, so a chemist whose descriptor really
+    # is called `ddG_calc` can put it back deliberately
+    held = d["candidates"]["descriptor_columns_excluded_as_possible_outcomes"]
+    assert set(held) == {"ddG", "G_Exp"}, held
+
+    # an ee/yield column is withheld on the same grounds
+    df2 = pd.DataFrame({"lig": ["a", "b", "c", "d"], "ee": [90.0, 10.0, 50.0, 30.0],
+                        "V_Bur": [30.0, 32.0, 31.0, 33.0]})
+    d2 = ingest.detect_columns(df2)
+    assert d2["candidates"]["descriptor_columns"] == ["V_Bur"]
+
+    # nothing is pre-ticked at upload either: which numeric columns are
+    # descriptors and which are further measurements is the chemist's call, and
+    # on a BUNNY-style upload every one of them is a measurement
+    assert d["descriptor_columns"] == []
+
+
+def test_the_published_doyle_model_is_reproduced():
+    """The point of all of this: a published model, recovered from the published
+    data through the app's own ingest.
+
+    `chemsci F` / `robert B` is the cleanest test in the benchmark suite, because
+    the three descriptors in the deposited file *are* the three terms of the
+    published equation - so there is no selection step to get wrong and no way to
+    reach the number by searching for it. Lau, Doyle et al., *JACS* 2021 report
+    **adjusted R2 = 0.74** for their 3-term MVLR on the L*Ni(p-tolyl)Cl
+    representation over 29 ligands.
+
+    Skips when `data/benchmarks/raw/` is absent - it is gitignored third-party
+    data, so this cannot be a hard requirement of the suite.
+    """
+    raw = (Path(__file__).resolve().parent.parent / "data" / "benchmarks" /
+           "raw" / "chemsci" / "F" / "F.csv")
+    if not raw.exists():
+        return                                  # archive not downloaded here
+    from backend import ingest, identity
+
+    df = pd.read_csv(raw)
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+
+    # detection has to find all three parts on its own, or the reproduction is
+    # only a reproduction of a hand-written mapping
+    d = ingest.detect_columns(df)
+    assert d["ligand"] == "LNiArCl", d["ligand"]
+    assert d["identity_kind"] == "name", "no column here parses as SMILES"
+    assert d["candidates"]["outcome_other"][:1] == ["ddG"]
+    desc = d["candidates"]["descriptor_columns"]
+    assert sorted(desc) == ["NBOC4", "NBON1", "Pol"], desc
+    assert "ddG" not in desc, "the target must never be offered as a descriptor"
+
+    # the published statistic, on the published rows: ordinary least squares
+    X = df[["Pol", "NBON1", "NBOC4"]].to_numpy(float)
+    y = df["ddG"].to_numpy(float)
+    n, p = X.shape
+    assert n == 29, n
+    A = np.column_stack([np.ones(n), X])
+    beta, *_ = np.linalg.lstsq(A, y, rcond=None)
+    resid = y - A @ beta
+    r2 = 1.0 - (resid ** 2).sum() / ((y - y.mean()) ** 2).sum()
+    adj = 1.0 - (1.0 - r2) * (n - 1) / (n - p - 1)
+    assert abs(adj - 0.74) < 0.01, (
+        f"adjusted R2 {adj:.4f} against the published 0.74 - if this has moved, "
+        f"either the deposited file changed or the arithmetic did")
+
+    # and it goes through the app's ingest, keyed on the identifier
+    clean, rep = ingest.build_clean_table(
+        df, {"ligand": "LNiArCl", "ee": "ddG", "descriptor_columns": desc},
+        replicate_policy="none", identity_kind="name")
+    assert len(clean) == 29 and rep["identity_kind"] == "name"
+    assert rep["identity_collisions"]["n_merged"] == 0, (
+        "29 distinct ligand identifiers must stay 29 ligands")
+    assert set(desc) <= set(clean.columns)
+    # the chemistry-dependent features are OFF and say so, rather than silently
+    # not having happened
+    assert not identity.supports("name", "fold_enantiomers")
+    assert len(rep["identity"]["unavailable"]) == 5
+
+
+def test_descriptors_already_in_the_spreadsheet_reach_a_model():
+    """`X` only ever came from a curated feature library. An uploaded table's
+    numeric columns were recorded as `ingest.numeric_other` - written once and
+    read nowhere - so "my descriptors are already in my spreadsheet" was
+    impossible, and none of the fourteen published benchmark datasets could be
+    opened at all.
+
+    The rejected alternative was a placeholder feature library with invented
+    SMILES: no code changes, and `matrix_hash`, `diagnose_absent`, enantiomer
+    folding and the scaffold split all then describe a molecule that is not the
+    ligand. Provenance over convenience, so the file is the source and its own
+    hash carries the provenance.
+    """
+    from backend import features, ingest, pipeline
+
+    df = pd.DataFrame({
+        "Label": [f"L{i}" for i in range(12)],
+        "ddG": np.linspace(-1.2, 1.4, 12),
+        "d1": np.linspace(0.0, 1.0, 12) * 3.0,
+        "d2": np.linspace(1.0, 0.0, 12) * 50.0,      # deliberately different units
+    })
+    clean, _rep = ingest.build_clean_table(
+        df, {"ligand": "Label", "ee": "ddG", "descriptor_columns": ["d1", "d2"]},
+        replicate_policy="none", identity_kind="name")
+    assert {"d1", "d2"} <= set(clean.columns), (
+        "descriptor columns must survive into the tidy table - `keep_numeric` "
+        "reached clean.csv and was never seen by the matrix builder")
+
+    X, rec = features.matrix_from_table(clean, ["d1", "d2"],
+                                        file_sha256_16="abc123",
+                                        identity_kind="name")
+    # same contract as `build_matrix`, so everything downstream is unchanged
+    assert list(X.columns) == ["ligand_smiles", "file::d1", "file::d2"]
+    for k in ("matrix_hash", "descriptor_columns", "n_ligands_out", "kept_rows",
+              "gap_policy", "dropped_columns", "descriptor_groups"):
+        assert k in rec, k
+    # provenance rests on the FILE, since there is no database to fingerprint
+    assert rec["feature_sets"] == [] and rec["source"] == "uploaded_table"
+    assert rec["source_file_sha256_16"] == "abc123"
+    # a different file is a different matrix, or an edited spreadsheet would be
+    # indistinguishable from the original
+    _X2, rec2 = features.matrix_from_table(clean, ["d1", "d2"],
+                                           file_sha256_16="different")
+    assert rec2["matrix_hash"] != rec["matrix_hash"]
+    # one group, because a spreadsheet column does not say what it measures
+    assert list(rec["descriptor_groups"]) == ["file::all"]
+    assert rec["n_resolved_via_mirror"] == 0, "nothing here is structure-derived"
+
+    # the gap policies behave as `build_matrix`'s do
+    gappy = clean.copy()
+    gappy.loc[0, "d1"] = np.nan
+    Xa, ra = features.matrix_from_table(gappy, ["d1", "d2"], drop_incomplete=True)
+    assert ra["n_ligands_out"] == 11 and ra["n_incomplete"] == 1
+    Xb, rb = features.matrix_from_table(gappy, ["d1", "d2"],
+                                        drop_incomplete_columns=True)
+    assert rb["n_ligands_out"] == 12 and rb["dropped_columns"] == ["file::d1"]
+
+    # an empty or unmatched list refuses, naming the fix
+    for bad in ([], ["nope"]):
+        try:
+            features.matrix_from_table(clean, bad)
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError as e:
+            assert "Data step" in str(e) or "database" in str(e), str(e)
+
+    # and the two sources are mutually exclusive, refused UP FRONT: a library
+    # column is looked up by ligand identity while a file column is read off the
+    # row, so one matrix holding both carries two provenance chains
+    try:
+        pipeline.run(clean, {"outcome": "ee", "identity_kind": "name",
+                             "descriptor_columns": ["d1"],
+                             "feature_sets": ["bunny_nih2"], "use_cache": False})
+        raise AssertionError("mixing a database and file columns must be refused")
+    except ValueError as e:
+        assert "Pick one" in str(e), str(e)
+
+
 def test_one_function_computes_the_identity_key_on_both_sides():
     """When a table has no structures, ligands are matched on their identifier -
     and the load-bearing property is that ONE function computes the key for both

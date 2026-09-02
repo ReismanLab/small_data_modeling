@@ -41,6 +41,19 @@ PATTERNS = {
               r"\bset\b", r"\bclass\b", r"\btype\b", r"\bgroup\b",
               r"\bligand[_ ]?class\b"],
 }
+PATTERNS["outcome_other"] = [
+    # Free energies and barriers, which is what most of the published
+    # selectivity datasets carry as their target.
+    r"ddg", r"dd?g[_ ]?exp", r"\bg[_ ]?exp\b", r"\bd\s?g\b", r"dg[\u2260\u2021]", r"d[\s_]?g$",
+    r"delta.?delta.?g", r"barrier", r"activation",
+    # rates and equilibria
+    r"\bk[_ ]?act\b", r"\blog[_ ]?k\b", r"\brate\b", r"\bkobs\b",
+    # generic targets used by the benchmark sets
+    r"\boutcome\b", r"\btarget\b", r"\bobserved\b", r"\bmeasured\b",
+    r"\bresponse\b", r"selectivity", r"integral",
+    r"\bquantum[_ ]?yield\b", r"\bqy\b", r"\bsolubility\b", r"\bemission\b",
+    r"\blifetime\b", r"\bconversion\b",
+]
 OUTCOME_KINDS = ("ee", "yield")
 # Derived, never mapped from a column. ΔΔG‡ is the modelling target this
 # literature works in (CLAUDE.md), so it is offered as an outcome alongside the
@@ -242,6 +255,7 @@ def detect_columns(df: pd.DataFrame) -> dict:
         if frac > 0.5 or (name_hit and frac > 0.2):
             scores[col] = frac + (0.5 if name_hit else 0.0)
     result["candidates"]["ligand"] = sorted(scores, key=scores.get, reverse=True)
+    result["identity_kind"] = identity.DEFAULT_KIND
     if scores:
         best = max(scores, key=scores.get)
         result["ligand"] = best
@@ -249,6 +263,44 @@ def detect_columns(df: pd.DataFrame) -> dict:
             f"{chem.smiles_fraction(df[best].tolist()):.0%} of values parse as SMILES"
             + ("" if chem.rdkit_available() else " (heuristic; RDKit not installed)")
         )
+    else:
+        # Nothing parses as a structure. That used to be the end of it - no
+        # ligand column, a blocking issue, and no tidy table ever written - which
+        # is why not one of the fourteen ROBERT and Chem. Sci. benchmark sets
+        # could be opened: they are all keyed on identifiers like `TPMANMe2`,
+        # `L9`, `Rh19`. An identifier column is a usable key, so offer it and say
+        # plainly that it is text matching.
+        def _mostly_distinct(col):
+            return (df[col].astype(str).nunique(dropna=True)
+                    >= max(2, int(0.8 * len(df))))
+
+        # A column whose NAME says it is an identifier counts even when its
+        # values are numeric: `robert/F` keys on `Name` holding 1, 2, 3..., and
+        # a numeric-share test excluded the one column that said what it was.
+        # Still requires the values to be mostly distinct, so a numeric
+        # DESCRIPTOR called `id_energy` is not mistaken for the key.
+        named = [c for c in df.columns
+                 if (_match(c, "ligand") or _match(c, "ligand_name"))
+                 and (_numeric_share(df[c]) < 0.9 or _mostly_distinct(c))]
+        # A label-shaped column: mostly distinct, non-numeric values. Preferred
+        # in first-seen order, since a spreadsheet's identifier is nearly always
+        # its first column.
+        shaped = [c for c in df.columns
+                  if c not in named and _numeric_share(df[c]) < 0.5
+                  and _mostly_distinct(c)]
+        by_name = named + shaped
+        result["candidates"]["ligand"] = by_name
+        if by_name:
+            result["ligand"] = by_name[0]
+            result["identity_kind"] = "name"
+            n_uniq = df[by_name[0]].astype(str).nunique(dropna=True)
+            result["evidence"]["ligand"] = (
+                f"no column parses as SMILES, so ligands are identified by the "
+                f"'{by_name[0]}' column as text - {n_uniq} distinct identifiers "
+                f"over {len(df)} rows. Matched exactly after trimming and case "
+                f"folding; nothing chemical can be inferred from a name, so "
+                f"enantiomer folding, the scaffold split, structure drawing and "
+                f"the stereochemistry checks are unavailable.")
 
     # -- outcome columns ---------------------------------------------------- #
     for kind in OUTCOME_KINDS:
@@ -258,6 +310,16 @@ def detect_columns(df: pd.DataFrame) -> dict:
         if hits:
             result[kind] = hits[0]
             result["evidence"][kind] = f"column name matches '{kind}' and values are numeric"
+
+    # A published target very often matches none of the name patterns: the
+    # benchmark sets call theirs `G_Exp`, `ddG`, `Spectral_Integral`, `Outcome`.
+    # Offered as candidates rather than chosen, because guessing which numeric
+    # column is the measurement and which are descriptors is exactly the guess
+    # that should be the chemist's.
+    result["candidates"]["outcome_other"] = [
+        c for c in df.columns
+        if c != result["ligand"] and c not in (result["ee"], result["yield"])
+        and _numeric_share(df[c]) > 0.5 and _match(c, "outcome_other")]
 
     # -- supporting columns ------------------------------------------------- #
     used = {result["ligand"], result["ee"], result["yield"]}
@@ -290,6 +352,31 @@ def detect_columns(df: pd.DataFrame) -> dict:
     numeric_extra = [c for c in df.columns
                      if c not in used and _numeric_share(df[c]) > 0.8]
     result["numeric_other"] = numeric_extra
+    # The same list under the name that now reaches a model. `numeric_other` was
+    # written once and read nowhere, so a table whose descriptors were already in
+    # it had no way to model them - and "my descriptors are already in my
+    # spreadsheet" is a real workflow, arguably commoner than owning a curated
+    # library. Offered, not selected: which numeric columns are descriptors and
+    # which are further measurements is the chemist's call.
+    # NEVER offer a column that could be the outcome. Detection runs before the
+    # chemist picks the target, so the candidate target columns are still in
+    # `numeric_extra` - and `ddG` was in the descriptor candidates for the very
+    # dataset whose target is `ddG`. Accepting the defaults would then fit the
+    # outcome on itself: a perfect model, a leak with no symptom, and the worst
+    # failure this file could produce.
+    never = (set(result["group"]) | set(result["reference"])
+             | set(result["candidates"].get("outcome_other") or [])
+             | {result["ee"], result["yield"], result["ligand"]}
+             | set(result["candidates"].get("ee") or [])
+             | set(result["candidates"].get("yield") or []))
+    result["candidates"]["descriptor_columns"] = [
+        c for c in numeric_extra if c not in never]
+    result["candidates"]["descriptor_columns_excluded_as_possible_outcomes"] = [
+        c for c in numeric_extra
+        if c in (set(result["candidates"].get("outcome_other") or [])
+                 | set(result["candidates"].get("ee") or [])
+                 | set(result["candidates"].get("yield") or []))]
+    result["descriptor_columns"] = []
     result["all_columns"] = list(df.columns)
     return result
 
@@ -488,6 +575,13 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
             out[col] = df[col]
     for col in mapping.get("keep_numeric", []):
         if col in df.columns:
+            out[col] = pd.to_numeric(df[col], errors="coerce")
+    # Descriptors that are already in the spreadsheet. Carried through under
+    # their own name so `features.matrix_from_table` can read them off the tidy
+    # table - `keep_numeric` reached `clean.csv` and was never seen by the matrix
+    # builder, which is why "my descriptors are in my file" was impossible.
+    for col in mapping.get("descriptor_columns", []):
+        if col in df.columns and col not in out.columns:
             out[col] = pd.to_numeric(df[col], errors="coerce")
 
     out["source_row"] = [i + 2 for i in range(len(df))]

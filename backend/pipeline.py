@@ -63,6 +63,15 @@ DEFAULT_SPEC = {
     # SMILES reports every ligand as unreadable while reading SMILES as
     # identifiers splits one ligand written two ways into two.
     "identity_kind": identity.DEFAULT_KIND,
+    # Descriptors that are already columns of the uploaded spreadsheet, instead
+    # of a curated database. Mutually exclusive with `feature_sets`, refused up
+    # front rather than mixed: a library column is looked up by ligand identity
+    # while a file column is read off the row, so one matrix holding both would
+    # carry two provenance chains with no way to tell which is which.
+    "descriptor_columns": [],
+    # The upload's own hash, which is what provenance rests on when there is no
+    # database version to fingerprint.
+    "file_sha256_16": None,
     # The train/validation split is repeated over several fold assignments and
     # averaged. It is deliberately NOT tuned: choosing the assignment that scores
     # best is how an optimistic estimate is made, and on 13 ligands the choice was
@@ -192,6 +201,18 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
     # the manifest naming a metric the run did not rank by.
     spec["metric"] = workflows.clean_metric(spec.get("metric"))
     spec["identity_kind"] = identity.clean_kind(spec.get("identity_kind"))
+    # `models` is a list of registry KEYS. Given dicts instead, `grid_for` fails
+    # deep inside with "unhashable type: 'dict'", the run folder is written with
+    # a malformed spec, and every later reader of the run list - the screening
+    # catalogue included - inherits the same crash. Refuse here, where the cause
+    # is still visible.
+    bad_models = [m for m in (spec.get("models") or []) if not isinstance(m, str)]
+    if bad_models:
+        raise ValueError(
+            f"spec['models'] must be a list of model keys like "
+            f"{modeling.default_models()[:2]}, but {len(bad_models)} entry(ies) "
+            f"are {type(bad_models[0]).__name__}. Hyperparameters are not set "
+            f"here - the whole grid is scored and then ranked.")
     spec["workflows"] = spec["workflows"] or workflows.default_workflows()
     spec["models"] = spec["models"] or modeling.default_models()
     spec["test_size"] = workflows.clean_test_size(spec.get("test_size"))
@@ -229,22 +250,51 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # ---- 1. descriptor matrix -------------------------------------------- #
     prog("features", 0, 1, "Assembling descriptors")
     ligands = table["ligand_smiles"].tolist()
+    in_file = [c for c in (spec.get("descriptor_columns") or [])]
+    if in_file and spec["feature_sets"]:
+        raise ValueError(
+            f"This run asks for descriptors from BOTH the uploaded file "
+            f"({len(in_file)} column(s)) and {len(spec['feature_sets'])} "
+            f"descriptor database(s). Pick one: a library column is looked up by "
+            f"ligand identity while a file column is read off the row, so mixing "
+            f"them silently mixes two provenance chains in one matrix. Clear the "
+            f"descriptor columns on the Data step, or untick the databases.")
+    if not in_file and not spec["feature_sets"]:
+        raise ValueError(
+            "No descriptors. Either tick a descriptor database on the "
+            "Descriptors step, or - if your descriptors are already columns of "
+            "your spreadsheet - choose them on the Data step.")
+
     with man.step("build_feature_matrix", feature_sets=spec["feature_sets"],
+                  descriptor_columns=in_file,
                   drop_incomplete=spec["drop_incomplete"],
                   drop_incomplete_columns=spec["drop_incomplete_columns"]) as st:
         st.inputs = {"table_hash": frame_hash(table), "n_ligands": len(ligands)}
-        (X_raw, feat_record), st.cached, key = cache.memo(
-            "build_feature_matrix",
-            # `drop_cols` is part of the key: the two policies produce genuinely
-            # different matrices from the same ligands, and a cache that could
-            # not tell them apart would hand back the wrong one.
-            {"sets": spec["feature_sets"], "drop": spec["drop_incomplete"],
-             "drop_cols": spec["drop_incomplete_columns"]},
-            {"ligands": ligands},
-            lambda: features.build_matrix(ligands, spec["feature_sets"],
-                                          spec["drop_incomplete"],
-                                          spec["drop_incomplete_columns"]),
-            spec["use_cache"])
+        if in_file:
+            # Descriptors already in the spreadsheet. Not cached through
+            # `cache.memo`: the key would have to carry every descriptor VALUE
+            # to be correct - they come from the table, not from a versioned
+            # database - and hashing the table to look up a matrix built from
+            # that same table saves nothing.
+            X_raw, feat_record = features.matrix_from_table(
+                table, in_file, spec["drop_incomplete"],
+                spec["drop_incomplete_columns"],
+                file_sha256_16=spec.get("file_sha256_16"),
+                identity_kind=spec["identity_kind"])
+            st.cached, key = False, None
+        else:
+            (X_raw, feat_record), st.cached, key = cache.memo(
+                "build_feature_matrix",
+                # `drop_cols` is part of the key: the two policies produce
+                # genuinely different matrices from the same ligands, and a cache
+                # that could not tell them apart would hand back the wrong one.
+                {"sets": spec["feature_sets"], "drop": spec["drop_incomplete"],
+                 "drop_cols": spec["drop_incomplete_columns"]},
+                {"ligands": ligands},
+                lambda: features.build_matrix(ligands, spec["feature_sets"],
+                                              spec["drop_incomplete"],
+                                              spec["drop_incomplete_columns"]),
+                spec["use_cache"])
         st.outputs = {"matrix_hash": feat_record["matrix_hash"],
                       "n_ligands": feat_record["n_ligands_out"],
                       "n_descriptors": len(feat_record["descriptor_columns"]),
