@@ -3416,6 +3416,90 @@ def test_screening_can_predict_from_an_unsaved_kept_model():
         shutil.rmtree(SAVED_MODELS_DIR / saved["folder"], ignore_errors=True)
 
 
+def test_the_screening_ee_display_shares_the_backends_constants():
+    """The screening view can re-express a ddG prediction as % ee for reading. It
+    is display only - but a *second* copy of the gas constant in the interface is
+    the drift to fear, because the paper truncated R to 0.001987 while ours is the
+    SI-exact value, and a third version in `app.jsx` would be undetectable by eye.
+
+    So: the constants must be SERVED, the interface must not carry its own, and
+    the formula must be the true inverse of the one the modelling used. There is
+    no node here to execute the JSX, so the arithmetic is re-implemented from the
+    served constants and checked against `thermo` - which is the property that
+    would actually break.
+    """
+    import math
+    import re
+    from backend import thermo, main as backend_main
+
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
+
+    # 1. no hard-coded gas constant in the interface's CODE. Comments are
+    #    stripped first: a constant named in prose cannot drift into arithmetic,
+    #    and the comment explaining exactly this hazard has to be allowed to
+    #    quote the number it warns about.
+    code = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    code = re.sub(r"(?m)^\s*//.*$", " ", code)
+    code = re.sub(r"(?m)\s//[^\n\"\']*$", " ", code)
+    for bad in ("0.001987", "1.987", "8.3144", "0.0019872"):
+        assert bad not in code, (
+            f"{bad!r} is hard-coded in app.jsx - the constant must come from "
+            f"catalog.thermo or it can drift from the value the run used")
+
+    # 2. the conversion reads the served constants rather than inventing them
+    i = src.index("function ddgToEe(")
+    body = src[i:i + 900]
+    assert "thermo.r_kcal" in body and "thermo.temperature_k" in body, body[:200]
+    # and it must clamp rather than overflow: JS Math.exp goes Infinity past ~709
+    assert "return 100;" in body and "return -100;" in body, (
+        "the conversion must saturate rather than return Infinity - a linear "
+        "model has no ceiling and has predicted -18.8 kcal/mol on real data")
+
+    # 3. the served constants ARE the modelling constants. Read through the real
+    #    endpoint, decoding its JSONResponse body, so a projection that dropped
+    #    the field would fail here rather than in the browser.
+    resp = backend_main.workflow_catalog()
+    payload = _json.loads(bytes(resp.body).decode())
+    served = (payload.get("data") or payload)["thermo"]
+    assert served["r_kcal"] == thermo.R_KCAL
+    assert served["temperature_k"] == thermo.DEFAULT_TEMPERATURE_K
+
+    # 4. the formula in the interface is the true inverse, at those constants
+    def js_ddg_to_ee(ddg):
+        z = ddg / (served["r_kcal"] * served["temperature_k"])
+        if z > 40:
+            return 100.0
+        if z < -40:
+            return -100.0
+        e = math.exp(z)
+        return 100.0 * (e - 1.0) / (e + 1.0)
+
+    for ee in (71.0, -79.0, 12.0, 99.0, -99.0, 0.0):
+        ddg = thermo.ee_to_ddg(ee).ddg_kcal
+        assert abs(js_ddg_to_ee(ddg) - ee) < 1e-9, (ee, ddg, js_ddg_to_ee(ddg))
+        # and against the backend's own inverse, which is what a chemist would
+        # get if they asked the API instead of reading the table
+        assert abs(js_ddg_to_ee(ddg) - thermo.ddg_to_ee(ddg)) < 1e-9
+
+    # 5. monotone, so switching the display never reorders the table - the whole
+    #    reason this is safe to offer as a view
+    xs = [-3.0, -1.5, -0.4, 0.0, 0.4, 1.5, 3.0]
+    ys = [js_ddg_to_ee(x) for x in xs]
+    assert ys == sorted(ys), ys
+
+    # 6. and it saturates instead of exploding on a nonsense prediction. -18.8
+    #    kcal/mol - a real value from a linear model on a real selection - sits
+    #    inside the clamp, so it is genuinely computed and lands at -100 to 12
+    #    decimals; the clamp only catches the values that would overflow exp.
+    assert js_ddg_to_ee(-18.8) < -99.999
+    assert js_ddg_to_ee(1e6) == 100.0
+    assert js_ddg_to_ee(-1e6) == -100.0
+    # the display rounds to one decimal, so both read as the rail and must be
+    # marked rather than shown as if measured
+    assert round(js_ddg_to_ee(-18.8), 1) == -100.0
+
+
 def test_a_null_sorts_last_in_both_directions():
     """Most of the screening table's columns are legitimately absent for most rows -
     COBRA runs on some models, the permutation test on a few. A comparator that

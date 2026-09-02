@@ -57,6 +57,49 @@ const OUTCOME_LABELS = {
 const outcomeLabel = (o) => OUTCOME_LABELS[o] || o || "outcome";
 const outcomeShort = (o) => (o === "ddg" ? "\u0394\u0394G\u2021" : o);
 
+/* ee <-> ddG for DISPLAY only. Nothing here touches a prediction: the models are
+   fitted on and predict whatever the run modelled, and this only re-expresses
+   the number in the unit a chemist reads.
+
+   Two properties worth knowing. The transform is monotone, so switching the
+   display never reorders the table - the ranking a chemist is reading stays the
+   ranking the model produced. And it saturates rather than breaking: a linear
+   model has no ceiling and can predict a ddG no chemistry supports (-18.8
+   kcal/mol has been seen on a real selection), which comes out as -100.0% ee.
+   That is honest - it IS a prediction of complete selectivity - so the caller
+   flags a saturated value rather than this function hiding it.
+
+   The constants come from `catalog.thermo`, not from a copy here: the paper
+   truncated R to 0.001987 and ours is the SI-exact value, so a hard-coded third
+   version is exactly the drift to avoid. */
+function ddgToEe(ddg, thermo) {
+  if (ddg === null || ddg === undefined || !isFinite(ddg) || !thermo) return null;
+  const z = ddg / (thermo.r_kcal * thermo.temperature_k);
+  // exp overflows above ~709; past |z| = 40 the ee is already 100 to more
+  // decimals than anyone reports, so clamp rather than return Infinity
+  if (z > 40) return 100;
+  if (z < -40) return -100;
+  const e = Math.exp(z);
+  return 100 * (e - 1) / (e + 1);
+}
+
+/* Whether a converted ee has hit the rail. |ee| >= 99.95 rounds to 100.0 at one
+   decimal, and exactly 100% is refused as a detection limit on the way IN - so
+   showing it without a mark on the way out would present a saturated
+   extrapolation as a measurement-grade number. */
+const eeSaturated = (ee) => ee !== null && Math.abs(ee) >= 99.95;
+
+/* One place that decides how a modelled value is shown, so the table, the map
+   summary and the distributions cannot disagree. `as` is "native" or "ee". */
+function showOutcome(value, outcome, as, thermo, dp = 2) {
+  if (value === null || value === undefined) return { text: "-", saturated: false };
+  if (as !== "ee" || outcome !== "ddg")
+    return { text: (+value).toFixed(dp), saturated: false };
+  const ee = ddgToEe(+value, thermo);
+  if (ee === null) return { text: "-", saturated: false };
+  return { text: ee.toFixed(1), saturated: eeSaturated(ee) };
+}
+
 /* --------------------------------------------------------------- widgets --- */
 
 /* A structure beside its SMILES. A pasted-in wrong ligand or a stereocentre
@@ -3346,7 +3389,7 @@ model's verdict and therefore its place in the table.">
     {busy ? "testing..." : "test it"}</button>;
 }
 
-function Screening({ session, setError }) {
+function Screening({ session, setError, catalog }) {
   const [origins, setOrigins] = useState(null);
   const [origin, setOrigin] = useState("");
   const [sets, setSets] = useState([]);
@@ -3364,6 +3407,10 @@ function Screening({ session, setError }) {
   const [ligSort, setLigSort] = useState({ key: "mean_prediction", dir: "desc" });
   const [proj, setProj] = useState(null);
   const [showCorr, setShowCorr] = useState(false);
+  // How to SHOW a modelled value, not what to model. "native" is whatever the
+  // run used; "ee" re-expresses a ddG prediction in the unit that goes in a
+  // paper. The models are untouched either way.
+  const [showAs, setShowAs] = useState("native");
 
   useEffect(() => {
     api("/api/screening/origins").then(d => {
@@ -3716,6 +3763,14 @@ under the same git commit." />
         <div className="row" style={{ margin: "10px 0" }}>
           <button className="ghost" onClick={() => setDrawn(!drawn)}>
             {drawn ? "Hide the structures" : "Draw the structures"}</button>
+          {/* Display only. Offered for ddG runs alone, because for an ee or a
+              yield run there is nothing to convert to. */}
+          {res.outcome === "ddg" && <button className="ghost"
+            title={"Re-express every predicted value as % ee. The models and the "
+              + "predictions are unchanged - this is the same number in the other "
+              + "unit, and the transform is monotone so the ranking does not move."}
+            onClick={() => setShowAs(showAs === "ee" ? "native" : "ee")}>
+            {showAs === "ee" ? "Show \u0394\u0394G\u2021 (kcal/mol)" : "Show as % ee"}</button>}
           {res.models.filter(m => m.folder).map(m => (
             <button key={m.key} className="ghost" disabled={busy}
                     onClick={() => download(m.folder)}>
@@ -3725,6 +3780,14 @@ under the same git commit." />
             download its full table.</span>}
         </div>
 
+        {showAs === "ee" && <p className="hint">
+          Predicted values are shown as <b>% ee</b>, converted from the
+          {" "}&Delta;&Delta;G&Dagger; the models predict. Nothing about the models
+          or the predictions changed &mdash; the transform is monotone, so this
+          ordering is the ordering the models produced. Values marked
+          {" "}&asymp; have saturated: past about 3 kcal/mol, ee cannot
+          distinguish predictions that the free energy still separates, so read
+          those in kcal/mol. Hover any cell for its underlying value.</p>}
         <div className="scroll">
           <table className="grid">
             <thead><tr>
@@ -3757,18 +3820,43 @@ models cannot agree about it." /></>}
                 <td className="smiles">{r.ligand_smiles}</td>
                 {res.models.map(m => {
                   const p = r.predictions[m.key] || {};
+                  const sh = showOutcome(p.value, res.outcome, showAs,
+                                         (catalog || {}).thermo);
                   return <td key={m.key}
-                    title={p.within_training_range === false
-                      ? "Outside the range this model was trained on - an extrapolation."
-                      : ""}>
-                    {num(p.value, 2)}
+                    title={[
+                      p.within_training_range === false
+                        ? "Outside the range this model was trained on - an extrapolation."
+                        : "",
+                      showAs === "ee" && p.value !== null && p.value !== undefined
+                        ? `${(+p.value).toFixed(3)} kcal/mol` : "",
+                      sh.saturated
+                        ? "Saturated: this is past the point where ee can "
+                          + "distinguish values, so the underlying free energy is "
+                          + "the informative number."
+                        : "",
+                    ].filter(Boolean).join(" ")}>
+                    {sh.text}
+                    {sh.saturated && <span className="muted"> \u2248</span>}
                     {p.within_training_range === false &&
-                      <span className="muted"> ↑</span>}</td>;
+                      <span className="muted"> \u2191</span>}</td>;
                 })}
                 {res.models.length > 1 && averaged && <>
-                  <td><b>{num(r.mean_prediction, 2)}</b></td>
+                  {/* The mean is averaged in the MODELLED unit and then converted,
+                      which is the right order: ddG is what the descriptors act on
+                      and is roughly linear in them, so the mean of several ddG
+                      predictions is meaningful where a mean of ee values would
+                      average a bounded ratio. */}
+                  <td><b>{showOutcome(r.mean_prediction, res.outcome, showAs,
+                                      (catalog || {}).thermo).text}</b></td>
                   <td className="muted">{r.n_models}</td>
-                  <td>{num(r.spread_across_models, 2)}</td></>}
+                  {/* A spread is a DIFFERENCE, and ee is non-linear, so a spread
+                      in ee has no single value - it depends where on the curve it
+                      sits. Left in the modelled unit, and labelled. */}
+                  <td title={showAs === "ee"
+                    ? "Kept in kcal/mol: the ee transform is non-linear, so a "
+                      + "spread converts differently depending on where it sits."
+                    : ""}>{num(r.spread_across_models, 2)}
+                    {showAs === "ee" && <span className="muted"> kcal</span>}</td></>}
                 <td>{r.in_training_set
                   ? <span className="tag">trained on it</span>
                   : r.already_measured
@@ -3793,11 +3881,19 @@ models cannot agree about it." /></>}
           candidates at their predicted value.</p>
         <div className="metrics">
           {proj.measured_summary && <div className="metric">
-            <b>{proj.measured_summary.min} to {proj.measured_summary.max}</b>
-            <span>measured, over {proj.measured_summary.n} molecules</span></div>}
+            <b>{showOutcome(proj.measured_summary.min, res.outcome, showAs,
+                            (catalog || {}).thermo).text} to {
+                showOutcome(proj.measured_summary.max, res.outcome, showAs,
+                            (catalog || {}).thermo).text}</b>
+            <span>measured, over {proj.measured_summary.n} molecules
+              {showAs === "ee" ? " (% ee)" : ""}</span></div>}
           {proj.prediction_summary && <div className="metric">
-            <b>{proj.prediction_summary.min} to {proj.prediction_summary.max}</b>
-            <span>predicted, over {proj.prediction_summary.n} candidates</span></div>}
+            <b>{showOutcome(proj.prediction_summary.min, res.outcome, showAs,
+                            (catalog || {}).thermo).text} to {
+                showOutcome(proj.prediction_summary.max, res.outcome, showAs,
+                            (catalog || {}).thermo).text}</b>
+            <span>predicted, over {proj.prediction_summary.n} candidates
+              {showAs === "ee" ? " (% ee)" : ""}</span></div>}
           {proj.prediction_summary && <div className="metric">
             <b>{proj.prediction_summary.median}</b>
             <span>median prediction (measured
@@ -4257,7 +4353,8 @@ identical step recurs. Clearing it costs time, never results.">
                 Back to Workflows</button>
             </div>)}
         {step === 4 && runId && <StepResults runId={runId} setError={setError} />}
-        {step === 5 && <Screening session={session} setError={setError} />}
+        {step === 5 && <Screening session={session} setError={setError}
+                                  catalog={catalog} />}
         {step === 6 && <Library setError={setError}
           openRun={(id) => { setRunId(id); setStep(4); }}
           goScreening={() => setStep(5)} />}

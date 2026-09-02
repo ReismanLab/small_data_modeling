@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (cache, chem, depict, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime,
-               sessions, store, validity, workflows)
+               sessions, store, thermo, validity, workflows)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable
 
@@ -553,6 +553,14 @@ def request_calc(body: dict):
 @app.get("/api/workflows")
 def workflow_catalog():
     return ok({**workflows.catalog(),
+               # Served rather than written into `app.jsx`, so the screening
+               # view's ee <-> ddG display switch cannot drift from the constants
+               # the modelling actually used. The paper truncated R to 0.001987;
+               # ours is the SI-exact value over the thermochemical calorie, and
+               # a hard-coded copy in the interface would be a third version.
+               "thermo": {"r_kcal": thermo.R_KCAL,
+                          "temperature_k": thermo.DEFAULT_TEMPERATURE_K,
+                          "ee_refuse": thermo.EE_REFUSE},
                "models": modeling.catalog(),
                "default_workflows": workflows.default_workflows(),
                "default_models": modeling.default_models(),
