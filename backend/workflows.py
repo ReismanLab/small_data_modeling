@@ -14,7 +14,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from . import chem
+from . import identity, chem
 
 # =========================================================================== #
 # 1. splitting
@@ -53,6 +53,9 @@ SPLITS: dict[str, dict] = {
         "params": {"test_size": 0.2, "seed": 0, "n_bins": 4},
     },
     "scaffold": {
+        # Needs a structure; refused under a name key rather than silently
+        # degenerating into one group per ligand.
+        "needs_identity": "smiles",
         "label": "Scaffold split (hardest)",
         "description": "Test ligands share no Bemis-Murcko scaffold with training "
                        "ligands. Measures extrapolation to new ligand families.",
@@ -270,13 +273,24 @@ def _standardised_by_molecule(X: np.ndarray, by_ligand: dict) -> tuple[np.ndarra
 
 
 def make_split(strategy: str, params: dict, table: pd.DataFrame,
-               X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Return (train_idx, test_idx, record)."""
+               X: np.ndarray, y: np.ndarray,
+               identity_kind: str = identity.DEFAULT_KIND
+               ) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Return (train_idx, test_idx, record).
+
+    `identity_kind` is an explicit parameter rather than something read off the
+    table, because the only place to hang it on a DataFrame is `.attrs`, which
+    pandas does not carry reliably through slicing and concatenation - a split
+    would then read `"smiles"` for a name-keyed table and quietly do the wrong
+    thing, which is precisely the failure this guard exists to prevent.
+    """
     cfg = {**SPLITS[strategy]["params"], **(params or {})}
+    identity_kind = identity.clean_kind(identity_kind)
     n = len(y)
     rng = np.random.default_rng(int(cfg.get("seed", 0)))
     idx = np.arange(n)
-    record: dict = {"strategy": strategy, "params": cfg, "n_total": n}
+    record: dict = {"strategy": strategy, "params": cfg, "n_total": n,
+                    "identity_kind": identity_kind}
 
     # A hold-out of exactly zero means zero, for every strategy. Each of the
     # fraction-honouring branches below computes `max(1, round(f * n))`, so a zero
@@ -402,6 +416,12 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
             "manufacture a correlation.")
 
     elif strategy == "scaffold":
+        # A Bemis-Murcko scaffold comes from a structure. Under a name key the
+        # "scaffolds" would be the identifiers themselves, giving one group per
+        # ligand and a split that is random while claiming to be the hardest one
+        # available - a plausible-looking wrong answer, which is the case this
+        # repo refuses rather than warns about.
+        identity.require(identity_kind, "scaffold_split", "The scaffold split")
         scaffolds = [chem.murcko_scaffold(s) for s in table["ligand_smiles"]]
         groups: dict[str, list[int]] = {}
         for i, sc in enumerate(scaffolds):
@@ -1338,6 +1358,9 @@ def catalog() -> dict:
                  # has to live: supervised means inside every fold.
                  "kind": v.get("kind"),
                  "supervised": v.get("supervised"),
+                 # Which identity mode a strategy needs, so the interface can
+                 # disable it rather than let a run die mid-way.
+                 "needs_identity": v.get("needs_identity"),
                  "steps": v.get("steps")} for k, v in reg.items()]
 
     from .modeling import LOO_MAX_LIGANDS

@@ -3193,6 +3193,140 @@ def test_a_new_p_value_reranks_every_model():
     assert by_id["c"]["rank"] < by_id["d"]["rank"]
 
 
+def test_one_function_computes_the_identity_key_on_both_sides():
+    """When a table has no structures, ligands are matched on their identifier -
+    and the load-bearing property is that ONE function computes the key for both
+    the experimental table and the descriptor database.
+
+    This is the no-text-matching rule turned around. That rule exists because
+    `c1ccncc1` and `C1=CC=CN=C1` are one pyridine and text comparison says
+    otherwise, presenting as "ligand missing from the library" rather than as a
+    broken tool. A name key reintroduces exactly that failure from the other
+    direction if the two sides normalise differently: strip on one side and not
+    the other, and the join finds nothing while blaming the library.
+
+    Asserted on the real benchmark labels, because those are what forced this -
+    all fourteen ROBERT and Chem. Sci. sets key on identifiers and carry no
+    structure column at all.
+    """
+    from backend import identity, ingest
+
+    # 1. real labels from the deposited files, including the BOM that is welded
+    #    to six of their first header cells
+    assert identity.key(" L9 ", "name") == identity.key("l9", "name")
+    assert identity.key("Rh 19", "name") == identity.key("Rh  19", "name")
+    assert identity.key("\ufeffLabel", "name") == "label"
+    assert identity.key("TPMANMe2", "name") == "tpmanme2"
+    assert identity.key(1, "name") == "1", "identifiers are often read as numbers"
+    assert identity.key(2.0, "name") == "2", "and as floats"
+    for blank in (None, "", "   ", float("nan")):
+        assert identity.key(blank, "name") is None
+
+    # 2. NOT over-normalised: guessing a hyphen is noise would be text-matching
+    #    chemistry by another route
+    assert identity.key("L9", "name") != identity.key("L-9", "name")
+
+    # 3. smiles mode is untouched and still canonicalises
+    assert identity.key("c1ccncc1") == identity.key("C1=CC=CN=C1")
+    assert identity.key("c1ccncc1") == identity.key("c1ccncc1", "smiles")
+
+    # 4. an unknown mode is refused, not defaulted. Defaulting is the worse
+    #    failure: names read as SMILES report every ligand unreadable, and SMILES
+    #    read as names split one ligand written two ways into two.
+    for bad in ("id", "label", "text"):
+        try:
+            identity.clean_kind(bad)
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError:
+            pass
+
+    # 5. the capability guards, from ONE list rather than re-stated per site
+    for cap in ("fold_enantiomers", "scaffold_split", "draw_structure",
+                "stereo_checks", "fragment_diagnosis"):
+        assert identity.supports("smiles", cap), cap
+        assert not identity.supports("name", cap), cap
+        try:
+            identity.require("name", cap, "This")
+            raise AssertionError(f"{cap} must be refused under a name key")
+        except ValueError as e:
+            assert str(e), cap
+    assert len(identity.describe("name")["unavailable"]) == 5
+    assert identity.describe("smiles")["unavailable"] == []
+
+    # 6. case folding can merge labels a chemist meant to keep apart, so it is
+    #    REPORTED rather than left to surface as a replicate count nobody ordered
+    c = identity.collisions(["L9", "l9", " L9", "L10", "L-9"], "name")
+    assert c["checked"] is True and c["n_merged"] == 1
+    assert c["merged"]["l9"] == [" L9", "L9", "l9"]
+    assert c["note"] and "case" in c["note"]
+    # under SMILES a collision is the intended effect, so it is not reported
+    assert identity.collisions(["c1ccncc1", "C1=CC=CN=C1"])["checked"] is False
+
+    # 7. end to end: a name-keyed table ingests, and the key column still carries
+    #    the name `ligand_smiles` because every saved model on disk reads it
+    df = pd.DataFrame({"lig": ["L9", " l9 ", "L10", ""], "ee": [50, 52, -20, 5]})
+    clean, rep = ingest.build_clean_table(
+        df, {"ligand": "lig", "ee": "ee"},
+        replicate_policy="mean", identity_kind="name")
+    assert rep["identity_kind"] == "name"
+    assert rep["rows_dropped_reason"] == "blank identifier", (
+        "a blank identifier must not be reported as an unreadable SMILES - that "
+        "names the wrong cause and sends the user after a chemistry problem")
+    assert rep["rows_dropped_unusable_key"] == 1
+    # L9 and " l9 " are one ligand, so they merged as replicates
+    assert list(clean["ligand_smiles"]) == ["l9", "l10"], list(clean["ligand_smiles"])
+    assert clean.loc[clean["ligand_smiles"] == "l9", "ee"].iloc[0] == 51.0
+
+    # 8. the same table read as SMILES gets nothing, which is why the mode must
+    #    be declared rather than guessed
+    _c2, rep2 = ingest.build_clean_table(
+        df, {"ligand": "lig", "ee": "ee"}, identity_kind="smiles")
+    assert rep2["rows_dropped_invalid_smiles"] == len(df)
+
+
+def test_the_scaffold_split_refuses_a_table_with_no_structures():
+    """A Bemis-Murcko scaffold comes from a structure. Under a name key the
+    "scaffolds" would be the identifiers themselves - one group per ligand - so
+    the split would be random while presenting itself as the hardest one
+    available. That is a plausible-looking wrong answer, which this repo refuses
+    rather than warns about.
+
+    Also checks the mode is an explicit parameter and not read off the frame:
+    the only place to hang it on a DataFrame is `.attrs`, which pandas does not
+    carry reliably through slicing, so a split would silently read "smiles"."""
+    from backend import workflows
+    import inspect
+
+    n = 12
+    table = pd.DataFrame({"ligand_smiles": [f"lig{i}" for i in range(n)],
+                          "ee": np.linspace(-80.0, 60.0, n)})
+    X = np.random.default_rng(0).normal(size=(n, 3))
+    y = table["ee"].to_numpy(float)
+
+    try:
+        workflows.make_split("scaffold", {"test_size": 0.25}, table, X, y,
+                             identity_kind="name")
+        raise AssertionError("the scaffold split must refuse a name-keyed table")
+    except ValueError as e:
+        assert "scaffold" in str(e).lower()
+        assert "instead" in str(e).lower(), "a refusal must name the fix"
+
+    # the splits that do not need a structure still work, and record the mode
+    for strategy in ("random", "y_equidistant", "kennard_stone", "all_train"):
+        _tr, _te, rec = workflows.make_split(
+            strategy, {"test_size": 0.25}, table, X, y, identity_kind="name")
+        assert rec["identity_kind"] == "name", strategy
+        assert rec["grouped_by_ligand"] is True, strategy
+
+    # and it is a parameter, not sniffed from the table
+    assert "identity_kind" in inspect.signature(workflows.make_split).parameters
+    # the registry says so too, so the interface can disable rather than let a
+    # run die mid-way
+    reg = {s["key"]: s.get("needs_identity") for s in workflows.catalog()["splits"]}
+    assert reg["scaffold"] == "smiles"
+    assert reg["random"] is None and reg["kennard_stone"] is None
+
+
 def test_rmse_and_r2_rank_identically_within_one_training_set():
     """The scope of the metric choice, asserted rather than assumed.
 

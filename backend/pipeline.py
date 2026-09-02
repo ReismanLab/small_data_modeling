@@ -21,7 +21,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import (cache, cobra, features, ingest, modeling, prefilter, refine,
+from . import (cache, cobra, features, identity, ingest, modeling, prefilter, refine,
                validity, workflows)
 from .paths import RUNS_DIR
 from .provenance import (Manifest, content_hash, frame_hash, new_id,
@@ -56,6 +56,13 @@ DEFAULT_SPEC = {
     # *across* workflows (measured: 18% of random pairs disagree). "mae" is the
     # one option that reorders within a workflow too.
     "metric": workflows.DEFAULT_METRIC,
+    # How a ligand is identified: "smiles" (the default, and the right answer
+    # whenever structures are available) or "name" for a table that carries no
+    # structure column - every ROBERT and Chem. Sci. benchmark set is one. Set
+    # from the session, and refused if unknown, because reading identifiers as
+    # SMILES reports every ligand as unreadable while reading SMILES as
+    # identifiers splits one ligand written two ways into two.
+    "identity_kind": identity.DEFAULT_KIND,
     # The train/validation split is repeated over several fold assignments and
     # averaged. It is deliberately NOT tuned: choosing the assignment that scores
     # best is how an optimistic estimate is made, and on 13 ligands the choice was
@@ -184,6 +191,7 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
     # Refused rather than defaulted: a criterion silently replaced would leave
     # the manifest naming a metric the run did not rank by.
     spec["metric"] = workflows.clean_metric(spec.get("metric"))
+    spec["identity_kind"] = identity.clean_kind(spec.get("identity_kind"))
     spec["workflows"] = spec["workflows"] or workflows.default_workflows()
     spec["models"] = spec["models"] or modeling.default_models()
     spec["test_size"] = workflows.clean_test_size(spec.get("test_size"))
@@ -447,7 +455,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                 wf["split"],
                 workflows.apply_test_size(wf["split"], wf.get("split_params", {}),
                                           spec.get("test_size")),
-                sub, Xd.to_numpy(float), y)
+                sub, Xd.to_numpy(float), y,
+                identity_kind=spec["identity_kind"])
             st.outputs = {"n_train": split_rec["n_train"], "n_test": split_rec["n_test"]}
 
         # The fold count that will actually run, resolved *here* rather than once
@@ -781,6 +790,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # so `rerank` and the interface read it rather than assuming the default -
         # a table sorted by a metric the run never used would be a silent lie.
         "metric": metric,
+        "identity": identity.describe(spec["identity_kind"]),
         "metric_label": workflows.METRICS[metric]["label"],
         "metric_lower_is_better": workflows.METRICS[metric]["lower_is_better"],
         "metric_note": (

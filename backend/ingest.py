@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import chem, thermo
+from . import chem, identity, thermo
 
 # --------------------------------------------------------------------------- #
 # column name patterns
@@ -449,17 +449,32 @@ def validate(df: pd.DataFrame, mapping: dict) -> tuple[list[Issue], dict]:
 # normalisation
 # --------------------------------------------------------------------------- #
 def build_clean_table(df: pd.DataFrame, mapping: dict,
-                      replicate_policy: str = "mean") -> tuple[pd.DataFrame, dict]:
+                      replicate_policy: str = "mean",
+                      identity_kind: str = identity.DEFAULT_KIND
+                      ) -> tuple[pd.DataFrame, dict]:
     """Produce the tidy table the rest of the pipeline uses.
 
-    Columns: ligand_smiles (canonical), ligand_input, ligand_name, ee, yield,
-             plus any reference/notes columns carried through untouched.
+    Columns: ligand_smiles (the identity key), ligand_input, ligand_name, ee,
+             yield, plus any reference/notes columns carried through untouched.
+
+    `identity_kind` is `"smiles"` - the default, and the right answer whenever
+    structures are available - or `"name"` for a table that carries no structure
+    column at all. The key column keeps the name `ligand_smiles` under both,
+    because every saved model, cache entry and run folder on disk reads it; the
+    mode travels beside it as `identity_kind` and the chemistry-dependent
+    features check that rather than sniffing the values. Renaming the column
+    would have been tidier and would have invalidated every model already saved.
     """
     lig = mapping["ligand"]
+    # NOT `kind`: a few lines below, `for kind in OUTCOME_KINDS` rebinds that
+    # name, so reading it after the loop gave "yield".
+    id_kind = identity.clean_kind(identity_kind)
     out = pd.DataFrame(index=df.index)
     out["ligand_input"] = df[lig].astype("object")
-    out["ligand_smiles"] = [chem.canonical_smiles(v) if isinstance(v, str) else None
-                            for v in out["ligand_input"]]
+    # `identity.key` and not a local normalisation: the descriptor store computes
+    # its join key with the same function, and two normalisations differing by a
+    # strip() would join to nothing and present as "every ligand is missing".
+    out["ligand_smiles"] = [identity.key(v, id_kind) for v in out["ligand_input"]]
     if mapping.get("ligand_name"):
         out["ligand_name"] = df[mapping["ligand_name"]].astype("object")
 
@@ -477,7 +492,22 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
 
     out["source_row"] = [i + 2 for i in range(len(df))]
     dropped = out["ligand_smiles"].isna()
+    # Under `name` an unusable cell is a blank one, not an unreadable structure -
+    # reporting "invalid SMILES" for an empty identifier names the wrong cause and
+    # sends the user looking for a chemistry problem they do not have. Both keys
+    # are written so an older reader still finds the one it expects.
+    report["identity_kind"] = id_kind
+    report["identity"] = identity.describe(id_kind)
     report["rows_dropped_invalid_smiles"] = int(dropped.sum())
+    report["rows_dropped_unusable_key"] = int(dropped.sum())
+    report["rows_dropped_reason"] = (
+        "unreadable SMILES" if id_kind == "smiles" else "blank identifier")
+    if id_kind == "name":
+        # Case folding is the one normalisation that can merge labels a chemist
+        # meant to keep apart, and the symptom is a replicate count nobody asked
+        # for. Reported rather than left to be discovered.
+        report["identity_collisions"] = identity.collisions(
+            out["ligand_input"].tolist(), id_kind)
     out = out[~dropped].copy()
 
     numeric = [k for k in OUTCOME_KINDS if k in out.columns]

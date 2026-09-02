@@ -36,7 +36,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import chem
+from . import chem, identity
 from .paths import CACHE_DIR
 from .provenance import content_hash, file_hash, to_jsonable, utc_now
 
@@ -182,7 +182,12 @@ def load(root: Path, ligand_column: str | None = None,
     if problems:
         raise FileNotFoundError("; ".join(problems))
 
-    chem.require_matching("Reading a descriptor store")
+    # The store's own declared identity mode. A database of names has no
+    # structures to match, so requiring RDKit for it would refuse a perfectly
+    # usable table - every ROBERT benchmark set is one.
+    id_kind = identity.clean_kind(index.get("identity_kind"))
+    if id_kind == "smiles":
+        chem.require_matching("Reading a descriptor store")
 
     # The cache key includes each file's size and modification time, so a batch
     # edited in place misses the cache and gets caught by the hash check below
@@ -230,8 +235,23 @@ def load(root: Path, ligand_column: str | None = None,
     # Validate before dropping, and keep the report on the frame: a row whose
     # SMILES cannot be read used to disappear here without trace, and the
     # ligand would later be reported as absent from the library.
-    check = chem.validate_smiles_column(out[id_col], id_col)
-    out["_key"] = check["canonical"]
+    if id_kind == "smiles":
+        check = chem.validate_smiles_column(out[id_col], id_col)
+        out["_key"] = check["canonical"]
+    else:
+        # `identity.key` again, and not a local strip/lower: this is the other
+        # half of the join, and the two sides must normalise identically or the
+        # lookup finds nothing and blames the library.
+        keys = [identity.key(v, id_kind) for v in out[id_col]]
+        blank = [str(out[id_col].iloc[i]) for i, k in enumerate(keys) if k is None]
+        check = {"column": id_col, "n": int(len(keys)),
+                 "n_readable": int(sum(k is not None for k in keys)),
+                 "n_unreadable": len(blank), "unreadable": blank[:20],
+                 "identity_kind": id_kind,
+                 "note": ("Identified by identifier, matched as exact text after "
+                          "trimming and case folding. No structure is read, so "
+                          "nothing chemical is checked.")}
+        out["_key"] = keys
     numeric = [c for c in out.columns
                if c not in (id_col, "_key", "_batch")
                and pd.api.types.is_numeric_dtype(out[c])]
@@ -359,7 +379,8 @@ def compare(saved: dict, current: dict) -> dict | None:
 # --------------------------------------------------------------------------- #
 # writing
 # --------------------------------------------------------------------------- #
-def init_store(root: Path, metadata: dict, ligand_column: str = "ligand_smiles") -> dict:
+def init_store(root: Path, metadata: dict, ligand_column: str = "ligand_smiles",
+               identity_kind: str = identity.DEFAULT_KIND) -> dict:
     """Create an empty store. Safe to call on an existing one (does nothing)."""
     root = Path(root)
     (root / BATCH_DIR).mkdir(parents=True, exist_ok=True)
@@ -371,6 +392,9 @@ def init_store(root: Path, metadata: dict, ligand_column: str = "ligand_smiles")
             "store_format": FORMAT,
             "created_utc": utc_now(),
             "ligand_column": ligand_column,
+            # Recorded on the store, not inferred per read: a database of
+            # identifiers must not be re-read one day as structures.
+            "identity_kind": identity.clean_kind(identity_kind),
             "batches": [],
         }, indent=2))
     return describe(root)
@@ -416,8 +440,8 @@ def add_batch(root: Path, table: pd.DataFrame, note: str = "",
         raise ValueError(f"the new rows have no '{id_col}' column "
                          f"(found: {', '.join(map(str, df.columns[:12]))})")
 
-    canon = [chem.canonical_smiles(v) if isinstance(v, str) else None
-             for v in df[id_col]]
+    ap_kind = identity.clean_kind(index.get("identity_kind"))
+    canon = [identity.key(v, ap_kind) for v in df[id_col]]
     unreadable = [str(df[id_col].iloc[i])
                   for i, c in enumerate(canon) if c is None]
     df = df[[c is not None for c in canon]].copy()
@@ -425,7 +449,9 @@ def add_batch(root: Path, table: pd.DataFrame, note: str = "",
     before = len(df)
     df = df.drop_duplicates(id_col, keep="last").reset_index(drop=True)
     if df.empty:
-        raise ValueError("none of these rows had a readable ligand structure")
+        raise ValueError(
+            "none of these rows had a readable ligand structure" if ap_kind == "smiles"
+            else f"none of these rows had a usable '{id_col}' identifier")
 
     numeric = [c for c in df.columns
                if c != id_col and pd.api.types.is_numeric_dtype(df[c])]

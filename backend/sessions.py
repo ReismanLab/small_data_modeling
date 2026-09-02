@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import ingest
+from . import identity, ingest
 from .paths import SESSIONS_DIR
 from .provenance import (content_hash, file_hash, frame_hash, new_id,
                          to_jsonable, utc_now)
@@ -218,8 +218,17 @@ def group_column_candidates(session_id: str) -> dict:
 
 
 def set_mapping(session_id: str, mapping: dict,
-                replicate_policy: str = "mean") -> dict:
-    """Apply a user-corrected mapping, re-validate, and build the tidy table."""
+                replicate_policy: str = "mean",
+                identity_kind: str | None = None) -> dict:
+    """Apply a user-corrected mapping, re-validate, and build the tidy table.
+
+    `identity_kind` says whether the ligand column holds structures (the default)
+    or identifiers. It is stored on the session because everything downstream -
+    the descriptor join, the scaffold split, structure drawing, the stereo checks
+    - has to know, and because a table of identifiers read as SMILES reports
+    every ligand as unreadable while a table of SMILES read as identifiers splits
+    one ligand written two ways into two.
+    """
     d = _dir(session_id)
     state = get(session_id)
     df = raw_table(session_id)
@@ -247,8 +256,15 @@ def set_mapping(session_id: str, mapping: dict,
     state["blocking_issues"] = blocking
     state["can_proceed"] = not blocking
 
+    id_kind = identity.clean_kind(
+        identity_kind if identity_kind is not None
+        else state.get("identity_kind"))
+    state["identity_kind"] = id_kind
+    state["identity"] = identity.describe(id_kind)
+
     if not blocking:
-        clean, report = ingest.build_clean_table(df, merged, replicate_policy)
+        clean, report = ingest.build_clean_table(df, merged, replicate_policy,
+                                                identity_kind=id_kind)
         clean.to_csv(d / "clean.csv", index=False)
         state["clean"] = {
             **report,

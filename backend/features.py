@@ -33,7 +33,7 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
-from . import chem, featurestore, stereo
+from . import identity, chem, featurestore, stereo
 from .paths import FEATURES_DIR, REQUESTS_DIR
 from .provenance import content_hash, file_hash, new_id, to_jsonable, utc_now
 
@@ -182,6 +182,8 @@ class FeatureSet:
                 raise FileNotFoundError(self.meta_error)
             if self.layout == "append-only-batches":
                 df = featurestore.load(self.root, self.meta.get("ligand_column"))
+                if self.identity_kind == "name" and "_key" in df.columns:
+                    pass    # already keyed by `identity.key` inside the store
             else:
                 if self.data_path is None:
                     raise FileNotFoundError(f"No descriptor table in {self.root}")
@@ -197,8 +199,23 @@ class FeatureSet:
                 # be read used to vanish here, and the ligand it described was
                 # then reported as absent from the library - which reads as
                 # missing data rather than a broken row.
-                check = chem.validate_smiles_column(df[id_col], id_col)
-                df["_key"] = check["canonical"]
+                if self.identity_kind == "smiles":
+                    check = chem.validate_smiles_column(df[id_col], id_col)
+                    df["_key"] = check["canonical"]
+                else:
+                    # The other half of the join, through the same function the
+                    # experimental table used. A local strip/lower here would
+                    # join to nothing and blame the library.
+                    keys = [identity.key(v, self.identity_kind)
+                            for v in df[id_col]]
+                    blank = [str(df[id_col].iloc[i])
+                             for i, k in enumerate(keys) if k is None]
+                    check = {"column": id_col, "n": int(len(keys)),
+                             "n_readable": int(sum(k is not None for k in keys)),
+                             "n_unreadable": len(blank),
+                             "unreadable": blank[:20],
+                             "identity_kind": self.identity_kind}
+                    df["_key"] = keys
                 numeric = [c for c in df.columns
                            if c != id_col and c != "_key"
                            and pd.api.types.is_numeric_dtype(df[c])]
@@ -448,6 +465,16 @@ class FeatureSet:
         """Descriptors whose value depends on the ligand's handedness."""
         return [c for c in self.descriptor_columns if HANDED_DESCRIPTOR.search(c)]
 
+    @property
+    def identity_kind(self) -> str:
+        """How this database identifies a ligand - from its own metadata.
+
+        Declared per database rather than sniffed from the values, so a database
+        of identifiers is never read one day as structures. Defaults to
+        `"smiles"`, which is what every existing database is.
+        """
+        return identity.clean_kind(self.meta.get("identity_kind"))
+
     def resolve(self, keys: Iterable[str]) -> tuple[list[int], dict[str, str]]:
         """Row index per key, plus the ligands that were found via their mirror.
 
@@ -466,9 +493,14 @@ class FeatureSet:
         _ = self.df
         index = self._index or {}
         idx, via_mirror = [], {}
+        # Reflecting an identifier is meaningless, so under a name key this is
+        # exact matching and the fallback is skipped rather than attempted on
+        # text. `coverage` reports the mode so a miss is not mistaken for a
+        # library gap.
+        can_fold = identity.supports(self.identity_kind, "fold_enantiomers")
         for k in keys:
             j = index.get(k, -1)
-            if j < 0 and k:
+            if j < 0 and k and can_fold:
                 mirror = stereo.mirror_smiles(k)
                 if mirror and mirror != k and mirror in index:
                     j = index[mirror]
