@@ -1040,7 +1040,8 @@ def test_every_outer_split_is_grouped_by_ligand():
     table = pd.DataFrame({"ligand_smiles": [f"L{i}" for i in range(8) for _ in range(3)]})
     y = np.repeat(np.linspace(-80, 80, 8), 3)
     X = np.random.default_rng(1).normal(size=(24, 5))
-    for strategy in ("random", "stratified_outcome", "cluster", "scaffold"):
+    for strategy in ("random", "stratified_outcome", "cluster", "scaffold",
+                     "kennard_stone"):
         tr, te, rec = workflows.make_split(strategy, {"seed": 0}, table, X, y)
         a = set(table["ligand_smiles"].iloc[tr])
         b = set(table["ligand_smiles"].iloc[te])
@@ -1935,6 +1936,1945 @@ def test_an_explicit_header_row_is_obeyed_and_recorded(tmp_path=None):
         assert info["header_row"] == 1 and info["header_row_source"] == "given"
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# ΔΔG‡ as a derived outcome
+# --------------------------------------------------------------------------- #
+def _ligand_table(n: int = 12, ee=None, extra=None) -> pd.DataFrame:
+    """A minimal valid upload: n distinct, readable ligands with an ee column."""
+    smiles = ["CCO", "CCN", "CCC", "CCF", "CCCl", "CCBr", "CCI", "CC=O",
+              "c1ccncc1", "c1ccccc1C", "CC(C)N", "CCCCO", "CCCCC", "CO"][:n]
+    ees = ee if ee is not None else [71, -79, 50, 60, 20, 30, -30, 45, 60, -10,
+                                     80, 15, 55, -25][:n]
+    out = {"ligand": smiles, "ee": ees}
+    if extra:
+        out.update({k: v[:n] for k, v in extra.items()})
+    return pd.DataFrame(out)
+
+
+def test_ddg_is_derived_from_ee_and_offered_as_an_outcome():
+    """ΔΔG‡ is the target this literature models, and it was not on offer at all:
+    `available_outcomes` came from OUTCOME_KINDS, which lists only the measured
+    columns. Guards both halves - that the column is computed, and that it is
+    computed with the same constants `thermo` uses rather than a second copy."""
+    from backend import ingest
+    clean, report = ingest.build_clean_table(_ligand_table(), {"ligand": "ligand",
+                                                              "ee": "ee"})
+    assert "ddg" in clean.columns, "ΔΔG‡ was not derived from the ee column"
+    assert "ddg" in ingest.MODELLABLE_OUTCOMES
+    assert "ddg" not in ingest.OUTCOME_KINDS, (
+        "ΔΔG‡ must not be a *detected* column kind, or column detection starts "
+        "hunting for one in the uploaded file")
+    for ee, got in zip(clean["ee"], clean["ddg"]):
+        assert abs(got - thermo.ee_to_ddg(float(ee)).ddg_kcal) < 1e-12
+    assert report["ddg_conversion"]["derived_from"] == "ee"
+    assert report["ddg_conversion"]["n_converted"] == len(clean)
+
+
+def test_a_ddg_column_in_the_file_is_not_modelled():
+    """The published sheets carry their own `ddg`, computed with R truncated to
+    0.001987. One provenance chain is the rule: ours is derived from ee, and
+    theirs is kept under a different name rather than silently overwritten or
+    silently used."""
+    from backend import ingest
+    table = _ligand_table(extra={"ddg": [999.0] * 14})
+    clean, report = ingest.build_clean_table(
+        table, {"ligand": "ligand", "ee": "ee", "keep_numeric": ["ddg"]})
+    assert 999.0 not in list(clean["ddg"]), "the file's ddg column was modelled"
+    assert "ddg_in_file" in clean.columns, "their column was thrown away"
+    assert list(clean["ddg_in_file"])[0] == 999.0
+    assert "ddg_column_renamed" in report, "the rename was not reported"
+
+
+def test_one_hundred_percent_ee_leaves_a_blank_ddg_rather_than_raising():
+    """The transform diverges at 100% ee, which is refused (invariant 5). Deriving
+    a whole column must therefore not blow up the upload: the offending row keeps
+    its ee, loses only its ΔΔG‡, and the refusal is recorded."""
+    from backend import ingest
+    ee = [71, -79, 100, 60, 20, 30, -30, 45, 60, -10, 80, 15]
+    clean, report = ingest.build_clean_table(_ligand_table(ee=ee),
+                                            {"ligand": "ligand", "ee": "ee"})
+    row = clean.index[clean["ee"] == 100][0]
+    assert pd.isna(clean.loc[row, "ddg"]), "100% ee produced a ΔΔG‡ value"
+    assert clean.loc[row, "ee"] == 100, "the ee measurement was discarded too"
+    assert clean["ddg"].notna().sum() == len(clean) - 1
+    assert report["ddg_conversion"]["refused"], "the refusal was not recorded"
+
+
+# --------------------------------------------------------------------------- #
+# bidirectional stepwise MVLR
+# --------------------------------------------------------------------------- #
+def _one_real_descriptor(n=12, p=8, noise=1.2, seed=0):
+    rng = np.random.default_rng(seed)
+    x1 = rng.normal(size=n)
+    X = np.column_stack([x1] + [rng.normal(size=n) for _ in range(p - 1)])
+    return X, 3 * x1 + rng.normal(size=n, scale=noise)
+
+
+def test_press_agrees_with_refitting_leave_one_out():
+    """The closed form is the whole reason this is affordable inside a nested CV,
+    so it has to be the same number as the honest refit. If the hat-matrix
+    algebra is wrong the search still runs and still returns a model, silently
+    ranking by something that is not Q²."""
+    X, y = _one_real_descriptor(n=14, p=3, noise=0.8)
+    A = X[:, :2]
+    M = np.column_stack([np.ones(len(A)), A])
+    pred = np.empty(len(y))
+    for i in range(len(y)):
+        keep = [j for j in range(len(y)) if j != i]
+        beta, *_ = np.linalg.lstsq(M[keep], y[keep], rcond=None)
+        pred[i] = M[i] @ beta
+    brute = 1 - ((y - pred) ** 2).sum() / ((y - y.mean()) ** 2).sum()
+    assert abs(sparse_mlr.press_r2(A, y) - brute) < 1e-9
+
+
+def test_stepwise_stops_before_max_terms_when_press_does_not_improve():
+    """The criterion is the difference between a bidirectional search and a
+    forward one that never stops. Training R² is monotone in terms added, so with
+    it the search takes `max_terms` every time and both the backward step and the
+    collinearity constraint become decoration. Measured here on eight problems
+    where only one descriptor is real."""
+    sizes = {}
+    for crit in ("press", "validation"):
+        got = []
+        for seed in range(8):
+            X, y = _one_real_descriptor(seed=seed)
+            r = sparse_mlr.search(X, y, feature_names=[f"d{i}" for i in range(8)],
+                                  criterion=crit, max_terms=3,
+                                  collinearity_limit=1.0)
+            got.append(len(r["models"][0]["features"]))
+        sizes[crit] = got
+    assert all(n == 3 for n in sizes["validation"]), (
+        f"training R² should always take every term it is allowed: "
+        f"{sizes['validation']}")
+    assert any(n < 3 for n in sizes["press"]), (
+        f"leave-one-out Q² never stopped early, so it is behaving monotonically: "
+        f"{sizes['press']}")
+
+
+def test_stepwise_refuses_a_collinear_pair_inside_one_model():
+    """The intra-model limit is not a global correlation prune: two descriptors
+    correlated at R² = 0.6 may both survive curation but must not appear in the
+    same equation. Without it the coefficients are uninterpretable however good
+    the fit."""
+    rng = np.random.default_rng(3)
+    n = 16
+    a = rng.normal(size=n)
+    b = a + rng.normal(size=n, scale=0.05)        # R² ~ 0.99 with a
+    X = np.column_stack([a, b, rng.normal(size=n), rng.normal(size=n)])
+    y = 2 * a + rng.normal(size=n, scale=0.3)
+    r = sparse_mlr.search(X, y, feature_names=["a", "b", "c", "d"],
+                          criterion="press", max_terms=3,
+                          collinearity_limit=0.5)
+    assert r["n_blocked_by_collinearity"] > 0
+    for m in r["models"]:
+        assert not ("a" in m["features"] and "b" in m["features"]), (
+            "a collinear pair reached one model")
+
+
+def test_the_backward_step_reaches_subsets_the_forward_path_cannot():
+    """The 'bi' in bidirectional, asserted where it is observable.
+
+    Two conditions have to hold before the backward step can find anything, and
+    both are easy to get wrong. It only proposes subsets of size `max_terms - 1`
+    and below, and every subset up to `exhaustive_up_to` has already been
+    enumerated - so with the selector's *default* settings (3 terms, pairs
+    enumerated exhaustively) the backward step provably contributes nothing, and a
+    test written at those settings passes with it deleted. It also needs the beam
+    to be smaller than the number of pairs, or the forward path already covers
+    everything.
+
+    Measured with 60 descriptors and 4 terms, where both conditions bite."""
+    rng = np.random.default_rng(4)
+    n, p = 20, 60
+    X = rng.normal(size=(n, p))
+    y = 2 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(size=n, scale=0.5)
+    names = [f"d{i}" for i in range(p)]
+    kw = dict(feature_names=names, criterion="press", max_terms=4,
+              exhaustive_up_to=2, collinearity_limit=1.0, n_candidates=5)
+    both = sparse_mlr.search(X, y, backward=True, **kw)
+    fwd = sparse_mlr.search(X, y, backward=False, **kw)
+    assert both["bidirectional"] and not fwd["bidirectional"]
+    assert both["n_candidates_evaluated"] > fwd["n_candidates_evaluated"], (
+        f"the backward step scored no subset the forward path missed "
+        f"({both['n_candidates_evaluated']} vs {fwd['n_candidates_evaluated']})")
+
+
+def test_the_backward_step_is_inert_at_the_default_term_limit():
+    """Documents a real limit rather than implying more than is true: at 3 terms
+    with pairs enumerated exhaustively, every subset the backward step can propose
+    has already been scored. Ours differs from the Sigman search here by doing
+    *more* work at size two, not less - they grow pairs from a beam of singles, so
+    their backward step does bite at three terms. If this ever starts failing, the
+    exhaustive stage has changed and the claim above needs revisiting."""
+    rng = np.random.default_rng(4)
+    n, p = 20, 60
+    X = rng.normal(size=(n, p))
+    y = 2 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(size=n, scale=0.5)
+    kw = dict(feature_names=[f"d{i}" for i in range(p)], criterion="press",
+              max_terms=3, exhaustive_up_to=2, collinearity_limit=1.0,
+              n_candidates=5)
+    both = sparse_mlr.search(X, y, backward=True, **kw)
+    fwd = sparse_mlr.search(X, y, backward=False, **kw)
+    assert both["n_candidates_evaluated"] == fwd["n_candidates_evaluated"]
+
+
+def test_stepwise_prescreen_is_recorded_with_the_r_at_the_cut():
+    """The bound on the pool is ours, not the source protocol's, and it discards
+    descriptors that might matter only in combination. So it must never be
+    invisible - and the |r| it cut at is meaningless without the |r| chance alone
+    reaches on this many rows."""
+    from backend import workflows
+    rng = np.random.default_rng(5)
+    n, p = 18, 60
+    X = pd.DataFrame(rng.normal(size=(n, p)), columns=[f"s::d{i}" for i in range(p)])
+    y = 2 * X.iloc[:, 0].to_numpy() + rng.normal(size=n, scale=0.5)
+    _chosen, rec = workflows.select_features(
+        "stepwise_bidirectional", {"prescreen_to": 20}, X, y)
+    assert rec["prescreened_to"] == 20
+    assert 0.0 <= rec["prescreen_r_at_the_cut"] <= 1.0
+    assert rec["prescreen_r_null_95"] is None or rec["prescreen_r_null_95"] > 0
+    assert "chance" in rec["prescreen_note"]
+    # and it must stay quiet when it does not bite
+    _c2, rec2 = workflows.select_features(
+        "stepwise_bidirectional", {"prescreen_to": 500}, X, y)
+    assert "prescreened_to" not in rec2
+
+
+def test_stepwise_reports_the_ensemble_not_only_the_winner():
+    """A descriptor in most of the top ten is a finding and one in a single model
+    is a coincidence. That distinction is the reason to use this selector, and it
+    is lost if only the winning subset is recorded."""
+    from backend import workflows
+    rng = np.random.default_rng(7)
+    n, p = 20, 40
+    X = pd.DataFrame(rng.normal(size=(n, p)), columns=[f"s::d{i}" for i in range(p)])
+    y = (2 * X.iloc[:, 0].to_numpy() - 1.5 * X.iloc[:, 1].to_numpy()
+         + rng.normal(size=n, scale=0.3))
+    chosen, rec = workflows.select_features("stepwise_bidirectional", {}, X, y)
+    assert len(rec["ensemble"]) > 1
+    assert rec["criterion"] == "press"
+    assert rec["beam_width"] == 30, "the Sigman beam width is not being applied"
+    assert rec["descriptor_frequency"], "no descriptor frequency was recorded"
+    assert rec["ensemble"][0]["features"] == chosen
+    assert all("=" in m["equation"] for m in rec["ensemble"])
+
+
+# --------------------------------------------------------------------------- #
+# the COBRA battery: coverage and honesty about what is missing
+# --------------------------------------------------------------------------- #
+def test_cobra_pcs_reports_all_twelve_metrics_or_says_why():
+    """All twelve were always computed and five were shown, so the other seven
+    looked as though they had not been. Guards the count, and guards the thing
+    that made the display wrong: a metric can be None because its test could not
+    run OR because the metric has no denominator, and those must not read the
+    same. `campaign_precision` is None on real data precisely when the model
+    never recommended anything - which is a finding, not a missing test."""
+    from backend import cobra as cobra_mod
+    rng = np.random.default_rng(2)
+    n = 14
+    X = pd.DataFrame(rng.normal(size=(n, 2)), columns=["a", "b"])
+    y = 2 * X["a"].to_numpy() + rng.normal(size=n, scale=0.4)
+    out = cobra_mod.battery("ols", {}, X, y, groups=np.arange(n), seed=0,
+                            n_cycles=12, cycle_repeats=5)
+    assert len(out["pcs"]) == 12, f"{len(out['pcs'])} summary metrics, not 12"
+    assert out["n_pcs_available"] == sum(
+        1 for v in out["pcs"].values() if v is not None)
+
+    # A battery with tests left out is the deterministic case: those metrics are
+    # None, and every one of them must carry a reason. Without this the assertions
+    # below can pass by never running, which is how a display that mislabelled a
+    # missing metric got shipped in the first place.
+    partial = cobra_mod.battery("ols", {}, X, y, groups=np.arange(n), seed=0,
+                                tests=("leave_one_out",))
+    n_missing = sum(1 for v in partial["pcs"].values() if v is None)
+    assert n_missing >= 6, f"only {n_missing} metrics missing from a partial run"
+    assert len(partial["pcs_unavailable"]) == n_missing, (
+        "a metric is None with nothing said about why")
+    assert partial["n_pcs_available"] + len(partial["pcs_unavailable"]) == 12
+    assert all(v["reason"] == "not_requested"
+               for k, v in partial["pcs_unavailable"].items()
+               if k not in ("q2_loo", "mae_loo"))
+
+    for key, value in out["pcs"].items():
+        if value is None:
+            assert key in out["pcs_unavailable"], f"{key} is None with no reason"
+            why = out["pcs_unavailable"][key]
+            assert why["reason"] in ("could_not_run", "undefined", "not_requested")
+            assert len(why["explanation"]) > 20
+    for test in ("leave_one_out", "y_scrambling", "bootstrap", "extrapolate",
+                 "optimisation_cycles"):
+        assert out[test].get("ran") in (True, False), (
+            f"{test} does not say whether it ran, so nothing downstream can tell "
+            f"'no result' from 'no test'")
+
+
+def test_cobra_runs_on_every_kept_model_by_default():
+    """It used to share the permutation test's budget (`i < n_validated`), so it
+    silently covered five models out of a possible several hundred. Guards the
+    default and the two limits, on the spec rather than on a whole run."""
+    from backend import pipeline as pl, runtime as rt
+    spec = {**pl.DEFAULT_SPEC, "cobra": True,
+            "workflows": [{"split": "random", "preprocessing": "standard",
+                           "selection": "forward_bic"}],
+            "models": ["ols"], "n_best": 4, "n_best_scope": "per_workflow"}
+    assert spec["n_cobra"] is None, "the default is no longer 'every kept model'"
+    _per, n_models = rt.cobra_fits(spec, 13, 13, 5)
+    assert n_models == rt.n_kept(spec) == 4
+    _per, n_none = rt.cobra_fits({**spec, "n_cobra": 0}, 13, 13, 5)
+    assert n_none == 0, "0 must mean none eagerly, for the on-demand path"
+    _per, n_two = rt.cobra_fits({**spec, "n_cobra": 2}, 13, 13, 5)
+    assert n_two == 2
+
+
+def test_runtime_estimate_counts_the_cobra_battery_and_the_selection():
+    """Both were unpriced, and both can be the longest stage of a run. An estimate
+    that omits the dominant stage is the failure this project already had with
+    descriptor swapping, where a flat guess was out by fiftyfold and a run
+    advertised as minutes ran for hours."""
+    from backend import runtime as rt
+    spec = {"workflows": [{"split": "random", "preprocessing": "standard",
+                           "selection": "stepwise_bidirectional"}] * 4,
+            "models": ["ols"], "n_best": 5, "n_best_scope": "per_workflow",
+            "cobra": True, "cobra_cycles": 200, "cobra_cycle_repeats": 50,
+            "validate": True, "n_permutations": 50, "n_validated": 5,
+            "refine": False}
+    counts = rt.count_fits(spec, 13, None, 3, None, 13)
+    assert counts["cobra"] > 0 and counts["cobra_fits_per_model"] > 1000, (
+        "the battery is being counted as cheap; it is over a thousand fits per "
+        "model at 200 cycles")
+    assert counts["cobra"] <= counts["total"]
+    sel = counts["selection_calls"]
+    assert sel["per_fold"] > 0 and sel["for_permutations"] > 0, (
+        "selection calls from the permutation test are not counted, and for the "
+        "stepwise selector those dominate")
+    assert sel["total"] == sel["per_fold"] + sel["for_permutations"]
+    off = rt.count_fits({**spec, "cobra": False}, 13, None, 3, None, 13)
+    assert off["cobra"] == 0
+
+
+def test_the_cobra_radar_normalisation_points_outward_for_better():
+    """A radar over twelve incomparable scales is unreadable unless every axis
+    agrees on which way is good. Guards the direction of each family, since
+    getting one backwards makes a bad model look excellent on that spoke."""
+    from backend import plots as plots_mod
+    rows = {r["key"]: r for r in plots_mod.cobra_axis_values(
+        {"adjusted_r2": 0.9, "q2_loo": 0.5, "mae_fit": 0.1, "mae_loo": 0.2,
+         "mae_extrapolated": 9.0, "scaled_r2_max": 0.8, "scaled_r2_mean": 0.1,
+         "mad_bootstrap_predictions": 1.0, "mad_bootstrap_coefficients": None,
+         "campaign_precision": 0.7, "campaign_recall": 0.2,
+         "campaign_accuracy": 0.6}, outcome_range=10.0)}
+    assert rows["adjusted_r2"]["normalised"] == 0.9          # higher is better
+    assert rows["mae_fit"]["normalised"] > rows["mae_loo"]["normalised"]
+    assert rows["mae_extrapolated"]["normalised"] < 0.2      # 9 of a 10 range
+    assert rows["scaled_r2_max"]["normalised"] < rows["scaled_r2_mean"]["normalised"]
+    assert rows["mad_bootstrap_coefficients"]["normalised"] is None
+    for r in rows.values():
+        assert r["normalised"] is None or 0.0 <= r["normalised"] <= 1.0
+        assert r["better"] in ("higher", "lower")
+
+
+# --------------------------------------------------------------------------- #
+# project naming and the run listing
+# --------------------------------------------------------------------------- #
+def test_a_project_name_is_cleaned_but_never_used_as_an_identifier():
+    """A label, not a key: two projects may share a name, and it must not be able
+    to become a path component or an unbounded string in a table cell."""
+    from backend import sessions
+    assert sessions.clean_project_name("  Ni   hydride \n screen ") == "Ni hydride screen"
+    assert sessions.clean_project_name("", "my_file") == "my_file"
+    assert len(sessions.clean_project_name("x" * 500)) == sessions.MAX_PROJECT_NAME
+
+
+def test_list_runs_reports_design_labels_not_registry_keys():
+    """The library listed a run by its id and its outcome, which said nothing
+    about what was tried. The labels have to come from the same registries the
+    Workflows step reads, or the table and the picker disagree about what a
+    strategy is called."""
+    from backend import pipeline as pl, workflows as wf
+    d = pl.design_summary({
+        "workflows": [
+            {"split": "random", "preprocessing": "standard",
+             "selection": "forward_bic"},
+            {"split": "y_equidistant", "preprocessing": "standard",
+             "selection": "stepwise_bidirectional"},
+        ],
+        "models": ["ols"], "max_descriptors": None})
+    assert d["splitting"] == [wf.SPLITS["random"]["label"],
+                              wf.SPLITS["y_equidistant"]["label"]]
+    assert d["preprocessing"] == [wf.PREPROCESSING["standard"]["label"]], (
+        "repeated recipes must collapse, or the cell is unreadable")
+    assert wf.SELECTORS["stepwise_bidirectional"]["label"] in d["selection"]
+    assert d["max_descriptors"] == "auto", (
+        "a blank cap means one descriptor per three rows, not zero")
+    assert pl.design_summary({"workflows": [], "models": [],
+                              "max_descriptors": 7})["max_descriptors"] == "7"
+
+
+def test_the_mvlr_model_is_named_for_what_it_is():
+    """`ols` *is* multivariate linear regression, and chemists were looking for an
+    MVLR entry that was already there. The key must not change, or every saved
+    model and cache entry stops resolving."""
+    from backend import modeling
+    assert "ols" in modeling.MODELS, "the registry key must stay `ols`"
+    assert "MVLR" in modeling.MODELS["ols"]["label"]
+    assert modeling.MODELS["ols"]["default"] is True
+
+
+# --------------------------------------------------------------------------- #
+# the screening map
+# --------------------------------------------------------------------------- #
+def test_the_screening_map_caps_candidates_and_reports_the_omission():
+    """Each point carries its structure as an embedded PNG, so the map has to be
+    capped. A silently truncated map reads as 'these are all the candidates',
+    which is the one thing a screening picture must not imply."""
+    from backend import interactive as it
+    rng = np.random.default_rng(1)
+    feats = ["a", "b", "c"]
+    meas = pd.DataFrame(rng.normal(size=(6, 3)), columns=feats)
+    meas["ligand_smiles"] = ["CCO", "CCN", "CCC", "CCF", "CCBr", "CCI"]
+    cand = pd.DataFrame(rng.normal(size=(40, 3)), columns=feats)
+    cand["ligand_smiles"] = [f"{'C' * (i % 5 + 1)}O" for i in range(40)]
+    preds = {lg: float(v) for lg, v in zip(cand["ligand_smiles"],
+                                           rng.normal(size=40))}
+    out = it.projection(meas, cand, feats, outcome=rng.normal(size=6),
+                        outcome_label="ddg", predictions=preds,
+                        max_candidates=10)
+    assert out["n_candidates"] == 10
+    assert out["n_candidates_omitted"] == 30, (
+        f"40 candidates capped at 10 must report 30 omitted, not "
+        f"{out['n_candidates_omitted']}")
+    assert str(out["n_candidates_omitted"]) in out["omitted_note"]
+    assert "highest-predicted" in out["omitted_note"], (
+        "the note must say the cap kept the best, not an arbitrary slice")
+    assert out["coloured_by"] == "ddg" and out["colour_range"]
+    # and no cap, no note
+    full = it.projection(meas, cand, feats, outcome=rng.normal(size=6),
+                         predictions=preds, max_candidates=500)
+    assert full["n_candidates_omitted"] == 0 and full["omitted_note"] == ""
+
+
+def test_the_screening_map_is_uncoloured_without_predictions():
+    """The colour *is* the prediction. Without predictions there is nothing to
+    encode, and inventing a scale from the descriptor values would look like a
+    prediction and not be one."""
+    from backend import interactive as it
+    rng = np.random.default_rng(2)
+    feats = ["a", "b"]
+    meas = pd.DataFrame(rng.normal(size=(5, 2)), columns=feats)
+    meas["ligand_smiles"] = ["CCO", "CCN", "CCC", "CCF", "CCBr"]
+    cand = pd.DataFrame(rng.normal(size=(7, 2)), columns=feats)
+    cand["ligand_smiles"] = [f"{'C' * (i + 1)}N" for i in range(7)]
+    out = it.projection(meas, cand, feats, outcome=rng.normal(size=5))
+    assert out["coloured_by"] is None and out["colour_range"] is None
+
+
+# --------------------------------------------------------------------------- #
+# the run-level hold-out fraction, scaling, and the selector taxonomy
+# --------------------------------------------------------------------------- #
+def test_one_hold_out_fraction_reaches_every_split_that_can_use_it():
+    """`expandWorkflows` sent `split_params: {}` for every split, so the fraction
+    was whatever the registry default happened to be and changing it in the
+    interface did nothing. The fraction now travels on the spec and the pipeline
+    injects it, so a run configured at 70/30 cannot silently hold out 20%."""
+    from backend import workflows
+    for strategy in ("random", "y_equidistant", "stratified_outcome",
+                     "scaffold", "cluster", "kennard_stone"):
+        got = workflows.apply_test_size(strategy, {}, 0.3)
+        assert got["test_size"] == 0.3, (strategy, got)
+    # an explicit per-split value still wins - the run-level number is a default
+    assert workflows.apply_test_size("random", {"test_size": 0.1}, 0.3
+                                     )["test_size"] == 0.1
+
+
+def test_a_split_that_cannot_follow_the_fraction_is_not_given_one():
+    """A parameter recorded but never acted on is worse than an absent one: the
+    manifest would say 0.2 for a split that held out a third of the rows."""
+    from backend import workflows
+    for strategy in ("leave_group_out", "all_train"):
+        assert "test_size" not in workflows.apply_test_size(strategy, {}, 0.3)
+        assert workflows.honours_test_size(strategy) is False
+
+
+def test_every_split_records_the_fraction_it_actually_achieved():
+    """Whole ligands move together and the training set is never left below five
+    rows, so the requested fraction is a target. Without the achieved figure
+    beside it, a hold-out of 35% reads as the 20% that was asked for."""
+    from backend import workflows
+    n = 24
+    y = np.linspace(-90.0, 20.0, n)
+    table = pd.DataFrame({"ligand_smiles": [f"C{i}" for i in range(n)], "ee": y})
+    X = np.random.default_rng(0).normal(size=(n, 3))
+
+    for strategy in ("random", "y_equidistant", "stratified_outcome"):
+        _tr, te, rec = workflows.make_split(strategy, {"test_size": 0.25},
+                                            table, X, y)
+        assert rec["requested_test_size"] == 0.25
+        assert abs(rec["achieved_test_fraction"] - len(te) / n) < 1e-9
+        assert rec["honours_test_size"] is True
+
+    _tr, te, rec = workflows.make_split("all_train", {}, table, X, y)
+    assert rec["honours_test_size"] is False
+    assert rec["requested_test_size"] is None
+    assert "there is no hold-out" in rec["test_size_note"]
+    assert rec["achieved_test_fraction"] == 0.0
+
+
+def test_the_default_hold_out_is_eighty_twenty():
+    """The number a chemist expects, and the one the interface shows. Also guards
+    the cleaner: a fraction outside 0.05-0.5 makes the hold-out meaningless
+    rather than merely small, so it falls back rather than being obeyed."""
+    from backend import pipeline, workflows
+    assert workflows.DEFAULT_TEST_SIZE == 0.2
+    assert pipeline.DEFAULT_SPEC["test_size"] == 0.2
+    assert pipeline._hold_out_label(0.2) == "80/20"
+    assert workflows.clean_test_size(0.9) == 0.2      # would leave 2 training rows
+    assert workflows.clean_test_size("nonsense") == 0.2
+    assert workflows.clean_test_size(0.3) == 0.3
+    # Zero is legal and means exactly zero - a 100/0 request used to be silently
+    # rewritten to 0.2, so "no hold-out" became an 80/20 one with no record.
+    assert workflows.clean_test_size(0) == 0.0
+    assert pipeline._hold_out_label(0).startswith("100/0")
+
+
+def test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe():
+    """A ridge penalty, a kNN distance and a GP kernel are computed on the
+    descriptor values as they stand, so on an unscaled table the descriptor
+    measured in the largest units decides the answer. That is a different model
+    from the one that was ticked, and it used to be scored and ranked as though
+    it were the same one."""
+    from backend import modeling, workflows
+    assert workflows.recipe_scales("standard") is True
+    assert workflows.recipe_scales("raw") is False
+    # read from the steps, not a flag, so a recipe cannot claim to scale without
+    # a scaling step
+    assert not any(st.get("op") == "scale"
+                   for st in workflows.PREPROCESSING["raw"]["steps"])
+
+    for key in ("ridge", "lasso", "elasticnet", "pls", "knn", "svr",
+                "gaussian_process"):
+        assert modeling.needs_scaling(key), key
+    # least squares is equivariant under rescaling; trees split on order
+    for key in ("ols", "random_forest", "gradient_boosting"):
+        assert not modeling.needs_scaling(key), key
+
+    clashes = workflows.unscaled_combinations(["raw"], ["ridge", "random_forest"])
+    assert [c["model"] for c in clashes] == ["ridge"]
+    assert not workflows.unscaled_combinations(["standard"], ["ridge", "knn"])
+    assert not workflows.unscaled_combinations(["raw"], ["random_forest", "ols"])
+
+
+def test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing():
+    """It ranks descriptors one at a time and cuts, which makes it look like a
+    preprocessing step. It is not, and the deciding property is that it reads the
+    outcome: an unsupervised filter can be fitted once over the whole table
+    because it cannot manufacture a correlation, while this one can. Fitted
+    outside the folds it lifted the CV R2 of a *shuffled* outcome to a median of
+    +0.66. If it is ever moved into PREPROCESSING, that is the failure."""
+    from backend import workflows
+    assert "correlation_top_k" in workflows.SELECTORS
+    assert "correlation_top_k" not in workflows.PREPROCESSING
+    reg = workflows.SELECTORS["correlation_top_k"]
+    assert reg["supervised"] is True
+    assert reg["kind"] == "filter"
+    # every preprocessing step is unsupervised, which is what licenses fitting
+    # the first pass once over every row
+    for key, rec in workflows.PREPROCESSING.items():
+        ops = {st["op"] for st in rec["steps"]}
+        assert ops <= {"drop_constant", "drop_correlated", "scale"}, (key, ops)
+    # and every selector that reads the outcome says so
+    for key, rec in workflows.SELECTORS.items():
+        assert "supervised" in rec, key
+        assert rec["kind"] in ("filter", "embedded", "wrapper",
+                               "manual", "none"), key
+
+
+def test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly():
+    """The plot's marker used to fall between two grid points 0.025 apart while
+    the count shown beside it was computed at the exact threshold, so the two
+    disagreed by a few descriptors for no reason - and the x axis was 1 - |r|
+    while the control beside it read |r|, so raising the threshold moved the
+    marker left."""
+    from backend import interactive, prefilter
+    rng = np.random.default_rng(3)
+    base = rng.normal(size=(30, 4))
+    df = pd.DataFrame(np.hstack([base, base + 0.01 * rng.normal(size=(30, 4))]),
+                      columns=[f"d{i}" for i in range(8)])
+
+    c = prefilter.curve(df, include=0.873)
+    assert 0.873 in [p["threshold"] for p in c["points"]]
+    at = next(p for p in c["points"] if p["threshold"] == 0.873)
+    _kept, rec = prefilter.apply(df, prefilter.DEFAULT_MIN_VARIANCE, 0.873)
+    assert at["n_kept"] == rec["n_out"], (at, rec["n_out"])
+
+    fig = interactive.prefilter_curve(c, 0.873)
+    assert fig["chosen"] == 0.873
+    # the axis is the threshold itself, in the same direction as the control
+    assert "|r|" in fig["div"] or "|r|" in fig["script"]
+    # and the plot is a way of setting it, not only of reading it
+    assert "prefilter-threshold" in fig["script"]
+
+
+# --------------------------------------------------------------------------- #
+# ligand grouping, verified rather than asserted
+# --------------------------------------------------------------------------- #
+def _replicated_table(n_lig=8, reps=3):
+    """A table where every ligand really does occupy several rows.
+
+    Most of the grouping tests in this file used one row per ligand, which means
+    they would pass with the grouping deleted. This is the shape that does not.
+    """
+    lig = [f"L{i}" for i in range(n_lig) for _ in range(reps)]
+    y = np.repeat(np.linspace(-90.0, 60.0, n_lig), reps).astype(float)
+    table = pd.DataFrame({"ligand_smiles": lig, "ee": y,
+                          "rxn": ["A", "B", "C"][:reps] * n_lig})
+    X = np.random.default_rng(0).normal(size=(len(lig), 4))
+    return table, X, y
+
+
+def test_every_split_verifies_grouping_rather_than_asserting_it():
+    """Five of the seven strategies wrote `grouped_by_ligand = True` as a literal,
+    so the flag stated the intention rather than the outcome - and the interface's
+    own "not grouped by ligand" warning, which fires on False, could never appear.
+    `check_grouping` computes the intersection; everything but leave_group_out
+    raises if a ligand spans the split."""
+    from backend import workflows
+    table, X, y = _replicated_table()
+    for strategy in ("random", "y_equidistant", "stratified_outcome",
+                     "scaffold", "cluster", "all_train", "kennard_stone"):
+        tr, te, rec = workflows.make_split(strategy, {"test_size": 0.25},
+                                           table, X, y)
+        a = set(table["ligand_smiles"].iloc[tr])
+        b = set(table["ligand_smiles"].iloc[te])
+        assert not (a & b), f"{strategy} put {sorted(a & b)} on both sides"
+        # and the record must have been *computed*, not asserted
+        assert rec["grouped_by_ligand"] is True, strategy
+        assert rec["n_ligands_on_both_sides"] == 0, strategy
+        assert rec["n_ligands"] == 8, strategy
+
+    # the one strategy where a shared ligand is the question being asked
+    _tr, _te, rec = workflows.make_split(
+        "leave_group_out", {"group_column": "rxn", "held_out_value": "A"},
+        table, X, y)
+    assert rec["grouped_by_ligand"] is False
+    assert rec["n_ligands_on_both_sides"] == 8
+    assert rec.get("warning")
+
+
+def test_check_grouping_detects_a_ligand_on_both_sides():
+    """The helper has to be able to fail, or calling it everywhere proves nothing."""
+    from backend import workflows
+    table, _X, _y = _replicated_table(n_lig=4, reps=3)
+    # row 0 and row 1 are the same ligand, split across the two sides
+    rec = workflows.check_grouping(np.array([0, 2, 3, 4, 5]), np.array([1, 6]), table)
+    assert rec["grouped_by_ligand"] is False
+    assert rec["ligands_on_both_sides"] == ["L0"]
+
+
+def test_weighted_press_equals_leave_one_molecule_out_refitting():
+    """`press_r2` is leave-one-ROW-out from the hat matrix, and leverage cannot be
+    grouped. Because replicate rows of one molecule carry identical descriptors,
+    collapsing to one row per molecule with the mean outcome and weight = the row
+    count makes the same closed form exactly leave-one-molecule-out. This is the
+    whole justification, so it is checked against explicit refitting - with
+    UNEQUAL replicate counts, which is where an unweighted collapse would differ."""
+    from backend import sparse_mlr as sm
+    rng = np.random.default_rng(0)
+    counts = [1, 2, 2, 3, 1, 2, 2, 1, 2, 3, 2, 1]
+    assert len(set(counts)) > 1, "unequal counts are the point"
+    Xm = rng.normal(size=(len(counts), 3))
+    beta = np.array([1.5, -0.8, 0.4])
+    rows, y, g = [], [], []
+    for i, c in enumerate(counts):
+        base = float(Xm[i] @ beta)
+        for _ in range(c):
+            rows.append(Xm[i])
+            y.append(base + rng.normal(0, 0.3))
+            g.append(f"M{i}")
+    A, yv, g = np.array(rows), np.array(y), np.array(g)
+
+    Ac, yc, w, rec = sm.collapse_replicates(A, yv, g)
+    assert rec["n_rows"] == len(yv) and rec["n_molecules"] == len(counts)
+    assert w.tolist() == [float(c) for c in counts]
+    assert rec["equal_replicate_counts"] is False
+
+    # the weighted fit on the collapsed design IS the ordinary fit on the full one
+    b_full = sm.fit(A, yv)
+    b_coll = sm._solve_with_leverage(Ac, yc, w)[0]
+    assert np.allclose(b_full, b_coll, atol=1e-10), (b_full, b_coll)
+
+    # and the closed form IS explicit leave-one-molecule-out refitting
+    preds = []
+    for k in list(dict.fromkeys(g.tolist())):
+        keep = g != k
+        b = sm.fit(A[keep], yv[keep])
+        first = np.flatnonzero(g == k)[0]
+        preds.append(float(np.r_[1.0, A[first]] @ b))
+    preds = np.array(preds)
+    mean_w = float((w * yc).sum() / w.sum())
+    brute = 1.0 - float((w * (yc - preds) ** 2).sum()) / float(
+        (w * (yc - mean_w) ** 2).sum())
+    closed = sm.press_r2(Ac, yc, w)
+    assert abs(closed - brute) < 1e-9, (closed, brute)
+
+    # an UNWEIGHTED collapse is not the same thing, or the weights are decoration
+    assert abs(sm.press_r2(Ac, yc) - brute) > 1e-6
+
+
+def test_the_stepwise_selector_collapses_replicates_and_records_it():
+    """The selector used to be refused outright on a replicated table. It now
+    collapses to molecules for its own criterion only - the rest of the run keeps
+    every row - and says so in the record, including that the Q2 denominator is
+    over the molecule means."""
+    from backend import workflows
+    rng = np.random.default_rng(1)
+    counts = [2] * 8 + [1] * 4
+    Xm = rng.normal(size=(len(counts), 5))
+    beta = np.array([1.4, -0.9, 0.0, 0.0, 0.5])
+    rows, y, g = [], [], []
+    for i, c in enumerate(counts):
+        base = float(Xm[i] @ beta)
+        for _ in range(c):
+            rows.append(Xm[i])
+            y.append(base + rng.normal(0, 0.2))
+            g.append(f"M{i}")
+    X = pd.DataFrame(np.array(rows), columns=[f"d{i}" for i in range(5)])
+    yv, g = np.array(y), np.array(g)
+
+    _cols, rec = workflows.select_features(
+        "stepwise_bidirectional", {"max_terms": 3}, X, yv,
+        max_descriptors=3, groups=g)
+    c = rec["collapsed_replicates"]
+    assert c["n_rows"] == len(yv) and c["n_molecules"] == len(counts)
+    assert c["n_collapsed"] == len(yv) - len(counts)
+    assert "leave-one-MOLECULE-out" in c["note"]
+    assert "molecule means" in c["note"], "the Q2 denominator must be stated"
+    assert rec["weighted"] is True
+    # the fact that was true and unrecorded
+    assert rec["gap_penalty_applied"] is False
+
+    # one row per molecule: nothing to collapse, and no claim that there was
+    _cols2, rec2 = workflows.select_features(
+        "stepwise_bidirectional", {"max_terms": 3},
+        X.iloc[[np.flatnonzero(g == k)[0] for k in dict.fromkeys(g.tolist())]],
+        np.array([yv[np.flatnonzero(g == k)[0]]
+                  for k in dict.fromkeys(g.tolist())]),
+        max_descriptors=3,
+        groups=np.array(list(dict.fromkeys(g.tolist()))))
+    assert "collapsed_replicates" not in rec2
+    assert rec2["weighted"] is False
+
+
+def test_the_selector_never_receives_hold_out_rows():
+    """Asked directly, and worth locking in: descriptor selection uses the
+    training rows only. `select_features` has no parameter through which hold-out
+    data could arrive, both pipeline call sites index by `tr`, and the stepwise
+    branch passes no validation block to `sparse_mlr.search` - so its gap penalty
+    has nothing to act on and is recorded as not applied."""
+    import inspect
+    from backend import pipeline, workflows
+    sig = set(inspect.signature(workflows.select_features).parameters)
+    assert sig == {"method", "params", "Xtr", "ytr", "max_descriptors", "groups"}, sig
+
+    src = (Path(__file__).resolve().parent.parent
+           / "backend" / "pipeline.py").read_text()
+    # the once-per-workflow call and the per-fold call, both training-indexed
+    assert "pool.iloc[tr], y[tr]" in src
+    assert "select_features(_m, _p, Zt, y[rows]" in src
+    assert "rows = _tr[a]" in src, "the fold's rows must be a subset of tr"
+
+    wsrc = (Path(__file__).resolve().parent.parent
+            / "backend" / "workflows.py").read_text()
+    i = wsrc.index("res = sparse_mlr.search(")
+    call = wsrc[i:i + 400]
+    assert "X_validation" not in call and "y_validation" not in call, (
+        "the stepwise search must not be given a validation block")
+    assert 'criterion="press"' in call
+
+
+# --------------------------------------------------------------------------- #
+# what "the best ligand" means on a signed outcome
+# --------------------------------------------------------------------------- #
+_DDG = np.array([-1.26, -0.95, -0.61, -0.30, -0.12, 0.05, 0.22, 0.40,
+                 0.55, 0.71, 0.86, 0.97, 1.04])
+
+
+def _ddg_problem(y=None):
+    y = _DDG if y is None else y
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"d1": y * 0.8 + rng.normal(0, 0.2, len(y)),
+                      "d2": rng.normal(0, 1, len(y))})
+    return X, y
+
+
+def test_the_best_ligands_are_the_most_selective_either_way():
+    """ee and ddG are signed: positive is the (R,R) enantiomer. So the most
+    selective ligand is the largest |value| in EITHER direction, and ranking by
+    the signed value holds out the best (R,R) ligand while training on a more
+    selective (S,S) one. On Case Study I's range that is exactly what happened -
+    it held out +1.04 and trained on -1.26."""
+    from backend import cobra, ingest
+    assert ingest.objective_for("ddg") == "magnitude"
+    assert ingest.objective_for("ee") == "magnitude"
+    assert ingest.objective_for("yield") == "higher"
+
+    X, y = _ddg_problem()
+    signed = cobra.extrapolate("ols", {}, X, y, fraction=0.1, objective="higher")
+    magnitude = cobra.extrapolate("ols", {}, X, y, fraction=0.1,
+                                  objective="magnitude")
+    assert signed["measured"] == [1.04], signed["measured"]
+    assert magnitude["measured"] == [-1.26], magnitude["measured"]
+    # and the genuinely most selective ligand must not be in the training data of
+    # the test that exists to ask whether the model can reach it
+    assert min(magnitude["training_range"]) > -1.26
+    assert magnitude["ranked_by"] == "|outcome|"
+
+    # yield keeps the old meaning
+    y_pos = np.linspace(5.0, 95.0, 13)
+    Xp, yp = _ddg_problem(y_pos)
+    hi = cobra.extrapolate("ols", {}, Xp, yp, fraction=0.15, objective="higher")
+    mg = cobra.extrapolate("ols", {}, Xp, yp, fraction=0.15, objective="magnitude")
+    assert hi["measured"] == mg["measured"], "unsigned outcome: the two agree"
+
+
+def test_the_campaign_threshold_is_not_inverted_by_a_negative_best():
+    """`threshold = cutoff * best_so_far` inverts once the best-so-far is
+    negative: at cutoff 0.8 and a best of -0.30 the bar is -0.24, which is
+    STRICTER than the best ligand ever measured, so nothing can qualify. On the
+    merit scale it is a relaxation, as intended."""
+    from backend import cobra
+    y = np.array([-1.4, -1.2, -1.0, -0.9, -0.8, -0.7, -0.6, -0.5,
+                  -0.45, -0.4, -0.35, -0.3, -0.25])   # all negative
+
+    # The arithmetic, stated directly: a cutoff is meant to RELAX the bar below
+    # the best measured so far. On the signed scale with a negative best it
+    # tightens it instead, so the best ligand seen does not clear its own bar.
+    best = float(y.max())                      # -0.25, the least selective
+    assert 0.8 * best > best, "signed: the bar sits above the best measured"
+    m = cobra.merit(y, "magnitude")
+    best_m = float(m.max())                    # 1.4, the most selective
+    assert 0.8 * best_m < best_m, "magnitude: the bar relaxes below the best"
+
+    X, y = _ddg_problem(y)
+    signed = cobra.optimisation_cycles("ols", {}, X, y, n_cycles=40, seed=0,
+                                       objective="higher")
+    magnitude = cobra.optimisation_cycles("ols", {}, X, y, n_cycles=40, seed=0,
+                                          objective="magnitude")
+    # Under the signed threshold "good" means *less* selective than 0.8x the
+    # least selective ligand measured so far, which almost nothing satisfies -
+    # and what does satisfy it is the wrong end of the range.
+    assert signed["base_rate_good"] < 0.05, signed["base_rate_good"]
+    assert magnitude["base_rate_good"] > 5 * (signed["base_rate_good"] or 0.001), (
+        signed["base_rate_good"], magnitude["base_rate_good"])
+    assert magnitude["judged_on"] == "|outcome|"
+    assert signed["judged_on"] == "outcome"
+
+
+def test_cobra_extrapolation_holds_out_whole_ligands():
+    """`extrapolate` took no `groups` at all and ranked rows, so with replicates
+    kept it held out one row of a ligand and fitted on its twin - identical
+    descriptors, so the score was recall. The replicate spread here is comparable
+    to the gap between ligands, which is the real experimental case and the one
+    that makes a row-wise cut straddle a ligand."""
+    from backend import cobra
+    rng = np.random.default_rng(3)
+    lig = np.array([f"L{i}" for i in range(10) for _ in range(3)])
+    base = np.array([-1.5, -1.2, -0.9, -0.4, -0.1, 0.1, 0.4, 0.9, 1.2, 1.5])
+    y = np.repeat(base, 3) + rng.normal(0, 0.25, 30)
+    X = pd.DataFrame({"d1": y * 0.9 + rng.normal(0, 0.2, 30),
+                      "d2": rng.normal(0, 1, 30)})
+
+    def leaked(groups):
+        r = cobra.extrapolate("ols", {}, X, y, fraction=0.2, seed=0,
+                              groups=groups, objective="magnitude")
+        te = set(r["held_out_index"])
+        tr = set(range(30)) - te
+        held = set(lig[i] for i in te)
+        return sorted(l for l in held if any(lig[i] == l for i in tr)), r
+
+    bad, _ = leaked(None)
+    good, rec = leaked(lig)
+    assert bad, "this dataset must expose the row-wise cut, or the test is empty"
+    assert not good, f"grouped extrapolation still leaked {good}"
+    assert rec["grouped_by_ligand"] is True
+    # whole ligands: every held-out ligand contributes all three of its rows
+    assert rec["n_rows_held_out"] % 3 == 0
+
+
+def test_the_campaign_never_trains_on_a_replicate_of_a_ligand_it_scores():
+    """The campaign drew bags of *rows*, so a bag could contain one row of a
+    ligand whose twin was already in the training set. Checked by recording the
+    training rows every fit is actually given."""
+    from backend import cobra
+    rng = np.random.default_rng(5)
+    lig = np.array([f"L{i}" for i in range(9) for _ in range(2)])
+    y = np.repeat(np.linspace(-1.2, 1.2, 9), 2) + rng.normal(0, 0.2, 18)
+    X = pd.DataFrame({"d1": y * 0.9 + rng.normal(0, 0.2, 18),
+                      "d2": rng.normal(0, 1, 18)})
+    by_row = {tuple(np.round(X.to_numpy(float)[i], 12)): i for i in range(18)}
+
+    seen: list[tuple[set, set]] = []
+    real = cobra._predict
+
+    def spy(model_key, hp, Xtr, ytr, Xte, seed=0):
+        rows_tr = {by_row[tuple(np.round(r, 12))] for r in np.atleast_2d(Xtr)}
+        rows_te = {by_row[tuple(np.round(r, 12))] for r in np.atleast_2d(Xte)}
+        seen.append((rows_tr, rows_te))
+        return real(model_key, hp, Xtr, ytr, Xte, seed)
+
+    cobra._predict = spy
+    try:
+        cobra.optimisation_cycles("ols", {}, X, y, n_cycles=6, seed=1,
+                                  groups=lig, objective="magnitude")
+    finally:
+        cobra._predict = real
+
+    assert seen, "the campaign never fitted anything"
+    for rows_tr, rows_te in seen:
+        ligs_tr = {lig[i] for i in rows_tr}
+        ligs_te = {lig[i] for i in rows_te}
+        assert not (ligs_tr & ligs_te), (
+            f"scored ligand(s) {sorted(ligs_tr & ligs_te)} were already in "
+            f"training")
+
+
+# --------------------------------------------------------------------------- #
+# the two cross-validation numbers, and the fold count
+# --------------------------------------------------------------------------- #
+def test_cv_r2_uses_one_row_set_for_both_sums():
+    """`sst` spanned every row while `sse` covered only the rows that received an
+    out-of-fold prediction, so a row that never landed in a validation fold
+    inflated R2 - in one direction only. Tested on `pooled_r2` directly, because
+    reaching that state through `cv_scores` needs a degenerate fold: the situation
+    is rare, which is exactly why it wants a test rather than a comment."""
+    from backend import modeling
+    y = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    oof = np.array([1.1, 2.1, 2.9, np.nan, np.nan, 6.2])
+    r2, n_ok = modeling.pooled_r2(y, oof)
+    assert n_ok == 4, "only the predicted rows count"
+
+    ok = ~np.isnan(oof)
+    yk = y[ok]
+    same_rows = 1.0 - (((yk - oof[ok]) ** 2).sum() / ((yk - yk.mean()) ** 2).sum())
+    all_rows = 1.0 - (((yk - oof[ok]) ** 2).sum() / ((y - y.mean()) ** 2).sum())
+    assert abs(r2 - same_rows) < 1e-12, (r2, same_rows)
+    # the old arithmetic was strictly more flattering here, which is the point
+    assert all_rows > same_rows
+    assert r2 < all_rows, "R2 must not be referenced to rows it never predicted"
+
+    # too few predictions to score at all, rather than a number from two points
+    assert modeling.pooled_r2(y, np.array([1.0, np.nan, np.nan, np.nan,
+                                           np.nan, np.nan]))[0] is None
+
+    # and on a healthy run the shortfall is absent and the RMSE shares the R2's
+    # repeats rather than coming from one arbitrary fold assignment
+    rng = np.random.default_rng(0)
+    n = 24
+    lig = np.array([f"L{i}" for i in range(12) for _ in range(2)])
+    yy = np.repeat(np.linspace(-1.2, 1.0, 12), 2) + rng.normal(0, 0.05, n)
+    X = np.column_stack([yy * 0.9 + rng.normal(0, 0.2, n), rng.normal(0, 1, n)])
+    rep = modeling.cv_scores("ols", {}, X, yy, 5, 0, lig, None, n_repeats=3)
+    assert rep["n_scored"] == rep["n_rows"] == n
+    assert "scoring_note" not in rep
+    assert rep["n_repeats"] == 3 and rep["rmse"] is not None
+
+
+def test_the_reported_fold_count_is_the_count_that_ran():
+    """`choose_cv` is asked about every ligand in the table, but `cv_folds` clamps
+    k to the ligands in the TRAINING split - so a 17-ligand dataset with 3 held
+    out ran 14 folds while the banner said 17. Verified on a real run before the
+    fix: cross_validation.folds 17, every model's cv.folds 14."""
+    from backend import modeling
+    n_lig = 17
+    # Two rows per ligand, as the real run had: with one row each, `cv_folds`'
+    # opening clamp to the ROW count already caps k and the ligand clamp is
+    # invisible - which is how the first version of this test passed on reversion.
+    lig = np.array([f"L{i}" for i in range(n_lig) for _ in range(2)])
+    y = np.repeat(np.linspace(-1.0, 1.0, n_lig), 2)
+    folds, _repeats, _reason = modeling.choose_cv(n_lig, None)
+    assert folds == n_lig, "below 26 ligands the automatic choice is LOO"
+
+    # hold three ligands out, as a split would: 14 ligands over 28 rows
+    keep = np.array([i for i, k in enumerate(lig)
+                     if k not in {"L0", "L1", "L2"}])
+    assert len(keep) == 28 and len(set(lig[keep])) == 14
+    _f, ran, grouped = modeling.cv_folds(len(keep), folds, 0, lig[keep], y[keep])
+    assert grouped is True
+    assert ran == 14, f"folds must clamp to the training ligands, got {ran}"
+    assert ran != folds, "the clamp must be observable, or there is nothing to report"
+
+
+# --------------------------------------------------------------------------- #
+# missing descriptors: how much, and which of the three things to do about it
+# --------------------------------------------------------------------------- #
+def test_missing_descriptor_percentages_count_absent_ligands_too():
+    """`coverage_for` skips the gap scan for a ligand with no row at all, so an
+    absent ligand contributes to no column count - deriving an overall figure from
+    `blank_columns` would under-report badly. The percentages come from the
+    boolean matrix itself, and the two kinds of gap are reported apart because
+    they need different remedies."""
+    from backend import features
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    fs = features.get_set("bunny_nih2")
+    present = list(fs.df["_key"])[:3]
+    c = fs.coverage_for(present + ["not-a-real-ligand"])
+    n_desc = c["n_descriptors"]
+    assert c["n_cells"] == 4 * n_desc
+    # the absent ligand's whole row is missing, and it is attributed to *absent*
+    assert c["n_cells_missing"] == n_desc, c["n_cells_missing"]
+    assert c["n_cells_missing_absent_ligands"] == n_desc
+    assert c["n_cells_missing_partial_ligands"] == 0
+    assert c["pct_cells_missing"] == 25.0
+    # ...and it contributes to no column count, which is the trap
+    assert c["blank_columns"] == {}
+    worst = c["per_ligand_missing"][0]
+    assert worst["ligand"] == "not-a-real-ligand"
+    assert worst["reason"] == "absent" and worst["pct_missing"] == 100.0
+
+
+def test_dropping_incomplete_descriptors_keeps_every_ligand():
+    """The only choice used to be losing the ligands or median-filling them. On
+    BUNNY the commonest gap is the 48 handed octant/quadrant columns blanked for a
+    mirror-resolved ligand, so dropping 4 of 17 ligands to protect 48 of 515
+    columns is the wrong trade - and there was no way to make the other one. The
+    column pass runs *before* the row mask, so the ligands it rescues are kept."""
+    from backend import features, stereo
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    fs = features.get_set("bunny_nih2")
+    keys = list(fs.df["_key"])[:12]
+    # three ligands served by their mirror image, which blanks the handed columns
+    ligs = [stereo.mirror_smiles(k) or k for k in keys[:3]] + keys[3:12]
+
+    by_ligand, _ = features.build_matrix(ligs, ["bunny_nih2"],
+                                         drop_incomplete=True)
+    by_column, rec_c = features.build_matrix(ligs, ["bunny_nih2"],
+                                             drop_incomplete=False,
+                                             drop_incomplete_columns=True)
+    assert len(by_ligand) < len(ligs), "the mirror case must cost some ligands"
+    assert len(by_column) == len(ligs), "dropping columns must keep every ligand"
+    assert rec_c["n_dropped_columns"] == len(fs.handed_columns()), (
+        rec_c["n_dropped_columns"], len(fs.handed_columns()))
+    # every dropped column is a handed one, and nothing else went
+    assert all("octant" in c.lower() or "quadrant" in c.lower()
+               for c in rec_c["dropped_columns"])
+    # and no gap survives, so nothing is median-filled
+    assert not by_column.drop(columns=["ligand_smiles"]).isna().any().any()
+    assert "descriptors with a gap were dropped" in rec_c["gap_policy"]
+
+
+def test_the_column_discard_is_part_of_the_cache_key():
+    """The two policies build genuinely different matrices from the same ligands.
+    A cache that could not tell them apart would hand back the wrong one, which is
+    the silent-failure shape this project keeps finding."""
+    from backend import pipeline
+    src = (Path(__file__).resolve().parent.parent
+           / "backend" / "pipeline.py").read_text()
+    i = src.index('cache.memo(')
+    params = src[i:i + 600]
+    assert '"drop_cols"' in params, (
+        "drop_incomplete_columns must be part of the memo key")
+    assert "drop_incomplete_columns" in pipeline.DEFAULT_SPEC
+    assert pipeline.DEFAULT_SPEC["drop_incomplete_columns"] is False
+
+
+def test_a_saved_model_is_predicted_with_the_columns_it_was_fitted_on():
+    """A model fitted after the columns were dropped must never be handed the
+    dropped ones back, and a candidate whose only gaps are in columns the model
+    does not use must still be predictable - unpinned, it was discarded for a gap
+    that could not affect it."""
+    from backend import features, stereo
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    fs = features.get_set("bunny_nih2")
+    keys = list(fs.df["_key"])
+    # the training set itself had a mirror-resolved ligand, so the handed columns
+    # are the ones this model was *not* fitted on
+    train = [stereo.mirror_smiles(keys[0]) or keys[0]] + keys[1:10]
+    _X, rec = features.build_matrix(train, ["bunny_nih2"],
+                                    drop_incomplete=False,
+                                    drop_incomplete_columns=True)
+    fitted_cols = rec["descriptor_columns"]
+    assert rec["n_dropped_columns"] == len(fs.handed_columns())
+
+    # a candidate whose only gaps are the handed columns this model dropped
+    cand = [stereo.mirror_smiles(k) or k for k in keys[20:24]]
+    pinned, prec = features.build_matrix(cand, ["bunny_nih2"],
+                                         drop_incomplete=True,
+                                         keep_columns=fitted_cols)
+    assert prec["columns_pinned_to_saved_model"] is True
+    assert prec["descriptor_columns"] == fitted_cols, "exactly the saved columns"
+    assert len(pinned) == len(cand), (
+        "a gap in a column the model never used must not lose the candidate")
+
+    unpinned, _ = features.build_matrix(cand, ["bunny_nih2"],
+                                        drop_incomplete=True)
+    assert len(unpinned) < len(cand), (
+        "without the pin these candidates are dropped, or the test proves nothing")
+
+
+# --------------------------------------------------------------------------- #
+# collinearity inside one finished model
+# --------------------------------------------------------------------------- #
+def test_collinearity_reports_a_high_vif_when_no_pair_is_correlated():
+    """The failure a pairwise number cannot see: one descriptor predicted by the
+    others *together*. A model can have every pair below the 0.5 limit the
+    stepwise search enforces and still have a VIF of 80, and that is exactly when
+    the coefficients must not be read as separate physical effects."""
+    from backend import collinearity
+    rng = np.random.default_rng(0)
+    n = 40
+    # orthogonalised, so no pair is correlated at all
+    Q, _ = np.linalg.qr(rng.normal(size=(n, 3)))
+    a, b, c = Q[:, 0], Q[:, 1], Q[:, 2]
+    X = pd.DataFrame({"a": a, "b": b, "c": c,
+                      "d": a + b + c + rng.normal(0, 0.03, n)})
+    r = collinearity.assess(X)
+    assert r["worst_pair_r2"] < r["pairwise_limit_r2"], r["worst_pair_r2"]
+    assert r["n_pairs_over_limit"] == 0
+    assert r["max_vif"] > collinearity.VIF_SEVERE, r["max_vif"]
+    assert r["verdict"] == "inflated", r["verdict"]
+    assert "together" in r["summary"]
+
+    # and a plainly correlated pair is still caught by the pairwise test
+    X2 = X.copy()
+    X2["d"] = X2["a"] * 0.98 + rng.normal(0, 0.05, n)
+    r2 = collinearity.assess(X2)
+    assert r2["n_pairs_over_limit"] >= 1 and r2["verdict"] == "collinear"
+
+    # clean data gets a clean verdict, or the check is a rubber stamp
+    r3 = collinearity.assess(pd.DataFrame(
+        {"a": a, "b": b, "c": c}))
+    assert r3["verdict"] == "ok" and r3["max_vif"] < collinearity.VIF_WARN
+
+
+def test_the_collinearity_limit_is_the_one_the_search_enforces():
+    """Using the stepwise search's own intra-model limit rather than inventing a
+    number means a model is judged by the rule that built it."""
+    from backend import collinearity, sparse_mlr
+    assert collinearity.MAX_INTRA_MODEL_R2 == sparse_mlr.MAX_INTRA_MODEL_R2
+    r = collinearity.assess(pd.DataFrame({"a": [1.0, 2, 3, 4, 5]}))
+    assert r["verdict"] == "ok" and r["worst_pair_r2"] is None
+    assert "single descriptor" in r["note"]
+
+
+# --------------------------------------------------------------------------- #
+# what the interface says about the protocol and the swaps
+# --------------------------------------------------------------------------- #
+def test_an_explicit_leave_one_ligand_out_is_not_read_as_auto():
+    """The interface sent 0 for "leave one ligand out", which landed in the same
+    bucket as None/""/"auto" and was read as *decide for me*. Below 26 ligands the
+    automatic choice happens to be leave-one-out, so it was invisible - but at 26
+    and above an explicit request silently returned 5-fold, the opposite."""
+    from backend import modeling
+    folds, repeats, reason = modeling.choose_cv(40, modeling.LOO_REQUEST)
+    assert folds == 40 and repeats == 1, (folds, repeats)
+    assert "as you asked" in reason
+    # auto on the same dataset is 5-fold, so the two are genuinely distinguishable
+    auto_folds, _r, _why = modeling.choose_cv(40, None)
+    assert auto_folds == 5, auto_folds
+    # the old sentinel still means what it used to mean, for saved specs
+    assert modeling.choose_cv(40, 0)[0] == 40
+    # and a clamp is recorded rather than applied in silence
+    _f, _r, why = modeling.choose_cv(8, 10)
+    assert "you asked for 10" in why, why
+
+
+def test_nothing_to_swap_names_the_cause_that_applies():
+    """The note blamed a recipe that prunes nothing, always. On a real run the
+    recipe had pruned 340 columns and 94 survivors had a twin - the selector had
+    simply chosen two descriptors that were never the survivor of a correlated
+    pair. Two causes, two messages."""
+    from backend import refine
+    # cause 1: nothing was pruned anywhere
+    _c, r1 = refine.swap_candidates("correlated_twins", ["a", "b"], {}, {},
+                                    ["a", "b", "c"])
+    assert r1["nothing_to_swap_because"] == "nothing was pruned"
+    assert "no descriptor was pruned" in r1["note"]
+
+    # cause 2: plenty pruned, but not of this model's descriptors
+    twin_of = {"x1": "c", "x2": "c", "x3": "d"}
+    _c, r2 = refine.swap_candidates(
+        "correlated_twins", ["a", "b"], {}, twin_of,
+        ["a", "b", "c", "d", "x1", "x2", "x3"])
+    assert r2["nothing_to_swap_because"] == "this model's descriptors have no twin"
+    assert r2["n_pruned_with_a_twin_recorded"] == 3
+    assert r2["n_descriptors_with_a_pruned_twin"] == 2
+    assert "not because nothing was pruned" in r2["note"]
+    assert "descriptors this model chose" in r2["note"]
+
+    # and when there *is* something to swap, no note at all
+    _c, r3 = refine.swap_candidates(
+        "correlated_twins", ["c"], {}, twin_of,
+        ["a", "b", "c", "d", "x1", "x2", "x3"])
+    assert "note" not in r3 and r3["n_candidates_total"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# settling an "untested" model after the run
+# --------------------------------------------------------------------------- #
+def test_the_permutation_test_searches_the_pool_the_run_searched():
+    """The eager test is handed the fully augmented matrix - every pruned twin -
+    because it redoes the whole descriptor selection on each shuffle.
+    `rebuild_model_matrix` re-adds only the twins THIS model's feature list names,
+    which is right for COBRA and wrong here: a narrower pool gives the null less
+    room to find a good fit, and so an optimistically small p-value."""
+    from backend import pipeline
+    src = (Path(__file__).resolve().parent.parent
+           / "backend" / "pipeline.py").read_text()
+    i = src.index("def validate_on_demand(")
+    body = src[i:i + 4000]
+    assert 'built["Xp_aug"]' in body, (
+        "the permutation test must search the augmented pool, not Xp")
+    assert 'built["Xp"]' not in body.split("return")[0], (
+        "validate_on_demand must not hand the null the model-specific matrix")
+    # and the rebuild must actually offer both
+    assert "Xp_aug" in src[src.index("def rebuild_model_matrix("):]
+
+
+def test_a_new_p_value_reranks_every_model():
+    """`rank` is verdict first, cross-validated R2 second. An "untested" model
+    becoming a "pass" is promoted above every pass with a lower score, and one
+    becoming a "fail" drops below every untested one - so a single on-demand test
+    can move every other row, and the numbering is meaningless unless the run's own
+    ordering is re-applied."""
+    from backend import pipeline
+    results = {"models": [
+        {"candidate_id": "a", "cv_r2": 0.90, "validity": {"verdict": "pass"}},
+        {"candidate_id": "b", "cv_r2": 0.50, "validity": {"verdict": "pass"}},
+        {"candidate_id": "c", "cv_r2": 0.80, "validity": {"verdict": "untested"}},
+        {"candidate_id": "d", "cv_r2": 0.70, "validity": {"verdict": "fail"}},
+    ]}
+    # `rerank` sorts in place, so address models by id, not by position: after one
+    # call the indices no longer mean what they did.
+    by_id = {m["candidate_id"]: m for m in results["models"]}
+    order = [m["candidate_id"] for m in pipeline.rerank(results)]
+    assert order == ["a", "b", "c", "d"], order   # untested below every pass
+
+    # now c is tested and passes: it must overtake b, which scores lower
+    by_id["c"]["validity"] = {"verdict": "pass"}
+    order = [m["candidate_id"] for m in pipeline.rerank(results)]
+    assert order == ["a", "c", "b", "d"], order
+    assert [m["rank"] for m in results["models"]] == [1, 2, 3, 4]
+
+    # and if it fails instead, it drops below every untested model
+    by_id["c"]["validity"] = {"verdict": "fail"}
+    by_id["b"]["validity"] = {"verdict": "untested"}
+    order = [m["candidate_id"] for m in pipeline.rerank(results)]
+    assert order == ["a", "b", "c", "d"], order
+    # c has the higher score of the two failures, so it leads that tier - the
+    # point is that it now sits *below* the untested b despite scoring 0.80
+    assert by_id["a"]["rank"] == 1
+    assert by_id["c"]["rank"] > by_id["b"]["rank"]
+    assert by_id["c"]["rank"] < by_id["d"]["rank"]
+
+
+def test_an_empty_null_distribution_leaves_the_verdict_untested():
+    """If every permutation fails there is no p-value, and `assess` must keep the
+    verdict at `untested` rather than inventing a pass. "Ran and could not be
+    scored" is a different fact from "not run", and the interface has to be able to
+    tell them apart or the button invites being clicked forever."""
+    from backend import validity
+    # everything else passing, so the p-value is the only thing in question
+    # (min_samples_per_feature is 5.0, so 4.0 would hard-fail on its own and the
+    # verdict would be "borderline" for a reason that has nothing to do with this)
+    model = {"cv_r2": 0.8, "samples_per_feature": 6.0,
+             "test": {"q2_external": 0.5, "r2": 0.5}}
+    collapsed = {"p_value": None, "n_permutations": 0, "n_failed": 30,
+                 "note": "every permutation failed"}
+    v = validity.assess(model, {}, collapsed)
+    assert v["verdict"] == "untested", v["verdict"]
+    assert v["tested_against_chance"] is False
+    # a real p-value does settle it
+    v2 = validity.assess(model, {}, {"p_value": 0.01, "n_permutations": 30,
+                                     "observed_cv_r2": 0.8})
+    assert v2["verdict"] == "pass", v2["verdict"]
+
+
+# --------------------------------------------------------------------------- #
+# finding the models fitted on a given file, and screening with them
+# --------------------------------------------------------------------------- #
+def test_a_data_origin_is_the_file_not_the_project_name():
+    """A project name is free text and editable, and `sessions.py` says outright
+    that two projects may share one - so grouping runs by it silently splits or
+    merges datasets when someone renames a project. A session id is exact but too
+    narrow: re-uploading one file mints a new session, and one file here spans
+    several. The origin is the file's own hash."""
+    from backend import catalogue, sessions
+    # Two uploads of ONE file, differently named, plus a different file that
+    # happens to share a project name. The grouping has to follow the bytes.
+    a = {"session_id": "ds-1", "file_sha256_16": "aaaa", "project_name": "case study"}
+    b = {"session_id": "ds-2", "file_sha256_16": "aaaa", "project_name": "renamed"}
+    c = {"session_id": "ds-3", "file_sha256_16": "bbbb", "project_name": "case study"}
+    assert catalogue.origin_key(a) == catalogue.origin_key(b), (
+        "two uploads of one file are one origin, whatever they were called")
+    assert catalogue.origin_key(a) != catalogue.origin_key(c), (
+        "two different files are two origins, even under one project name")
+    # a session whose file hash is unknown must not silently join another origin
+    assert catalogue.origin_key({"session_id": "ds-4"}) == catalogue.UNKNOWN
+
+    # and `list_sessions` has to expose the hash for that join to be possible
+    ses = sessions.list_sessions()
+    if ses:
+        assert "file_sha256_16" in ses[0]
+        assert "table_hash" in ses[0]
+
+    got = catalogue.origins()
+    assert "origins" in got and "n_origins" in got
+    for o in got["origins"]:
+        # every origin is screenable: a completed run, and the sessions behind it
+        assert o["n_runs"] >= 1
+        assert isinstance(o["sessions"], list)
+
+
+def test_the_model_catalogue_is_exhaustive_and_says_when_outcomes_are_mixed():
+    """The table is ranked by CV R2, and CV R2 for an ee model and a ddG model are
+    not comparable. Truncating the list would also make a sort a claim about a
+    sample rather than about the runs, so nothing is dropped here - the interface
+    sorts."""
+    from backend import catalogue
+    src = (Path(__file__).resolve().parent.parent
+           / "backend" / "catalogue.py").read_text()
+    i = src.index("def models_for(")
+    body = src[i:]
+    assert "[:20]" not in body and "[:50]" not in body, "nothing may be truncated"
+    assert "mixed_outcomes" in body
+
+    got = catalogue.models_for(None, None, None)
+    assert got["n_models"] == len(got["models"])
+    assert got["mixed_outcomes"] == (len(got["outcomes"]) > 1)
+    if got["models"]:
+        m = got["models"][0]
+        # the columns the screening table needs, flattened where it sorts on them
+        for k in ("cv_r2", "test_q2", "test_r2", "verdict", "saved", "split",
+                  "split_strategy", "split_n_train", "split_achieved",
+                  "run_id", "candidate_id", "features"):
+            assert k in m, k
+        # filtering by one outcome must leave exactly one
+        one = catalogue.models_for(None, None, m["outcome"])
+        assert one["outcomes"] == [m["outcome"]], one["outcomes"]
+        assert one["mixed_outcomes"] is False
+
+
+def test_screening_can_predict_from_an_unsaved_kept_model():
+    """Screening was limited to models explicitly saved to disk, so an exhaustive
+    table would have offered rows it could not act on. The estimator is refitted
+    from the run's own artifacts, and the prediction must be identical to the one a
+    saved copy gives - otherwise the table is offering a different model from the
+    one it describes."""
+    from backend import chem, features, pipeline, store
+    if not chem.rdkit_available():
+        return
+    runs = [r for r in pipeline.list_runs() if r.get("status") == "completed"]
+    target = None
+    for r in runs[:25]:
+        try:
+            res = pipeline.load_results(r["run_id"])
+        except Exception:
+            continue
+        if res.get("models") and (res.get("spec") or {}).get("feature_sets"):
+            target = (r["run_id"], res)
+            break
+    if target is None:
+        return                      # no finished run on this machine
+    run_id, res = target
+    cid = res["models"][0]["candidate_id"]
+
+    vs = features.virtual_space(res["spec"]["feature_sets"],
+                                res["dataset"]["ligands"])
+    cands = vs["candidates"][:25]
+    if not cands:
+        return
+    unsaved = store.predict_from_run(run_id, cid, cands)
+    assert unsaved["n_predicted"] > 0
+    assert unsaved["model"]["saved"] is False
+    assert unsaved["model"]["outcome"] == res["outcome"]
+
+    saved = store.save(run_id, cid, "test-unsaved-parity", "temporary, deleted below")
+    try:
+        viafolder = store.predict(saved["folder"], cands)
+        a = {p["ligand_smiles"]: p["prediction"] for p in unsaved["predictions"]}
+        b = {p["ligand_smiles"]: p["prediction"] for p in viafolder["predictions"]}
+        assert a.keys() == b.keys(), "the two paths must score the same ligands"
+        worst = max(abs(a[k] - b[k]) for k in a) if a else 0.0
+        assert worst < 1e-9, f"unsaved and saved predictions differ by {worst}"
+    finally:
+        import shutil
+        from backend.paths import SAVED_MODELS_DIR
+        shutil.rmtree(SAVED_MODELS_DIR / saved["folder"], ignore_errors=True)
+
+
+def test_a_null_sorts_last_in_both_directions():
+    """Most of the screening table's columns are legitimately absent for most rows -
+    COBRA runs on some models, the permutation test on a few. A comparator that
+    puts `null` first in one direction fills the top of the table with blanks and
+    hides the ranking the sort was asked for. Mirrors `bySortKey` in app.jsx."""
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text()
+    i = src.index("function bySortKey(")
+    body = src[i:i + 700]
+    assert "if (xn) return 1;" in body, "nulls must sort last regardless of dir"
+    assert "if (yn) return -1;" in body
+    # and the direction must not be applied to the null branch
+    null_part = body[body.index("if (xn && yn)"):body.index("if (typeof x")]
+    assert "dir" not in null_part, (
+        "the null ordering must not depend on the sort direction")
+
+
+def test_samples_per_feature_counts_molecules_not_rows():
+    """The only units error in this app that changed a VERDICT rather than a
+    caption. Replicate rows of one molecule carry identical descriptors, so they
+    add no degrees of freedom against overfitting - counting them inflated this
+    figure by exactly the replication factor, and `validity.assess` checks it
+    against 5.0. On a 30-row / 17-molecule table with 4 descriptors that was 7.5,
+    a pass, where the honest 4.25 is a fail."""
+    from backend import modeling, validity
+    rng = np.random.default_rng(0)
+    # 17 molecules over 30 rows, 4 descriptors
+    lig = np.array([f"L{i}" for i in range(17)] + [f"L{i}" for i in range(13)])
+    y = rng.normal(size=30)
+    X = pd.DataFrame(rng.normal(size=(30, 4)), columns=list("abcd"))
+    r = modeling.evaluate("ols", {}, X, y, None, None, 5, 0, lig, None)
+
+    assert r["n_molecules_train"] == 17 and r["n_train"] == 30
+    assert r["samples_per_feature"] == 4.25, r["samples_per_feature"]
+    assert r["rows_per_feature"] == 7.5, r["rows_per_feature"]
+    assert r["samples_per_feature_unit"] == "molecules per descriptor"
+
+    # and the verdict follows the honest figure
+    spf = next(c for c in validity.assess(r, {}, None)["checks"]
+               if c["check"] == "samples_per_feature")
+    assert spf["value"] == 4.25
+    assert spf["passed"] is False, "4.25 molecules per descriptor must not pass"
+    assert "molecules" in spf["explanation"]
+    # the row figure would have passed, which is the point
+    assert r["rows_per_feature"] >= spf["threshold"]
+
+    # one row per molecule: the two agree, and nothing changes
+    r2 = modeling.evaluate("ols", {}, X.iloc[:17], y[:17], None, None, 5, 0,
+                           lig[:17], None)
+    assert r2["samples_per_feature"] == r2["rows_per_feature"]
+
+
+def test_a_hundred_zero_hold_out_leaves_no_test_set():
+    """A 100/0 request must hold out nothing, for every strategy - not one whole
+    molecule. Each fraction-honouring branch computes `max(1, round(f * n))`, so a
+    zero used to round up to one, and for `y_equidistant` that is the single most
+    extreme molecule - a Q2 over one point."""
+    from backend import workflows
+    n_lig, reps = 10, 2
+    lig = [f"L{i}" for i in range(n_lig) for _ in range(reps)]
+    y = np.repeat(np.linspace(-90.0, 60.0, n_lig), reps).astype(float)
+    table = pd.DataFrame({"ligand_smiles": lig, "ee": y,
+                          "rxn": ["A", "B"] * n_lig})
+    X = np.random.default_rng(0).normal(size=(len(lig), 4))
+
+    for strategy in ("random", "y_equidistant", "stratified_outcome",
+                     "scaffold", "cluster", "all_train", "kennard_stone"):
+        params = workflows.apply_test_size(strategy, {}, 0.0)
+        tr, te, rec = workflows.make_split(strategy, params, table, X, y)
+        assert len(te) == 0, f"{strategy} held out {len(te)} rows for a 100/0 split"
+        assert rec["n_train"] == len(y)
+        assert rec["achieved_test_fraction"] == 0.0
+        if strategy != "all_train":
+            assert rec["no_hold_out"] is True
+            assert "nothing to do" in rec["note"], strategy
+
+    # and a normal fraction still holds something out, or the guard is vacuous
+    _tr, te, _rec = workflows.make_split(
+        "random", workflows.apply_test_size("random", {}, 0.2), table, X, y)
+    assert len(te) > 0
+
+
+# --------------------------------------------------------------------------- #
+# the screening table, and two display bugs
+# --------------------------------------------------------------------------- #
+def test_the_curve_hover_only_attaches_to_sources_that_have_its_fields():
+    """A HoverTool with no `renderers` attaches to every glyph on the figure, and
+    any glyph whose source lacks the tooltip's @fields renders them as "???". The
+    chosen-threshold marker was drawn from plain lists, so its private source held
+    only x and y - and it is the glyph a reader is most likely to hover, being the
+    threshold they just picked."""
+    from bokeh.models import GlyphRenderer, HoverTool
+    from backend import interactive
+    curve = {"n_in": 200, "n_rows": 17, "points": [
+        {"threshold": round(0.5 + 0.05 * i, 3),
+         "independence": round(0.5 - 0.05 * i, 3),
+         "n_kept": 200 - 5 * i, "n_dropped": 5 * i} for i in range(11)]}
+
+    grabbed = {}
+    real = interactive.components
+
+    def spy(fig, *a, **k):
+        grabbed["fig"] = fig
+        return real(fig, *a, **k)
+
+    interactive.components = spy
+    try:
+        interactive.prefilter_curve(curve, 0.873)
+    finally:
+        interactive.components = real
+    fig = grabbed["fig"]
+
+    hovers = [t for t in fig.tools if isinstance(t, HoverTool)]
+    assert len(hovers) == 1, f"{len(hovers)} hovers would stack tooltips"
+    assert hovers[0].renderers != "auto", (
+        "the hover must name its renderers, or it attaches to every glyph")
+
+    wanted = {"n_kept", "threshold", "independence", "n_dropped"}
+    for r in hovers[0].renderers:
+        have = set(r.data_source.data)
+        assert wanted <= have, f"{type(r.glyph).__name__} lacks {wanted - have}"
+    # and every glyph that IS hoverable is one of them, so nothing shows ???
+    glyphs = [r for r in fig.renderers if isinstance(r, GlyphRenderer)]
+    assert len(glyphs) == 3, glyphs
+    assert len(hovers[0].renderers) == 3, "the marker must be hoverable too"
+
+
+def test_a_projection_leaves_out_the_molecules_it_cannot_place():
+    """`np.linalg.svd` on a matrix with a NaN raises "SVD did not converge", which
+    tells a reader nothing. Only the candidate rows were filtered - safe while the
+    descriptors came from one model over its own databases, and not once a
+    projection unions several models' descriptors, since no molecule then carries
+    every column."""
+    from backend import interactive
+    rng = np.random.default_rng(0)
+    feats = ["a", "b", "c"]
+    meas = pd.DataFrame(rng.normal(size=(9, 3)), columns=feats)
+    meas.loc[0, "c"] = np.nan          # a molecule missing one descriptor
+    meas.loc[3, "a"] = np.nan
+    meas["ligand_smiles"] = [f"C{'C' * i}O" for i in range(9)]
+    cand = pd.DataFrame(rng.normal(size=(6, 3)), columns=feats)
+    cand["ligand_smiles"] = [f"N{'C' * i}O" for i in range(6)]
+
+    out = interactive.projection(meas, cand, feats,
+                                 outcome=rng.normal(size=9))
+    assert out["n_measured_omitted"] == 2, out["n_measured_omitted"]
+    assert out["n_measured"] == 7
+    assert "not on this map" in out["measured_omitted_note"]
+
+    # nothing missing: nothing claimed
+    clean = meas.dropna()
+    out2 = interactive.projection(clean, cand, feats,
+                                  outcome=rng.normal(size=len(clean)))
+    assert out2["n_measured_omitted"] == 0
+    assert out2["measured_omitted_note"] is None
+
+    # and too few left is a message, not a linear-algebra error. Three is the
+    # floor: the SVD still runs on three points, so the guard is against the crash
+    # rather than a judgement about how many make a projection meaningful.
+    bad = meas.copy()
+    bad.loc[:6, "b"] = np.nan          # leaves 2
+    try:
+        interactive.projection(bad, cand, feats)
+    except ValueError as exc:
+        assert "different descriptor databases" in str(exc), str(exc)
+    else:
+        raise AssertionError("a near-empty measured block must be refused")
+
+
+def test_near_duplicate_models_are_distinguished_by_their_hyperparameters():
+    """The complaint was rows that looked identical and scored differently. They
+    were not identical: the table was not showing the hyperparameters. On real runs
+    ridge alpha over {0.01 ... 100} spans CV R2 0.076 to 0.430 with the same
+    descriptors, split and folds."""
+    from backend import catalogue
+    assert catalogue.hyperparameter_label({"alpha": 10.0}) == "alpha=10.0"
+    assert catalogue.hyperparameter_label(
+        {"n_neighbors": 2, "weights": "distance"}) == "n_neighbors=2, weights=distance"
+    assert catalogue.hyperparameter_label({}) == ""
+    assert catalogue.hyperparameter_label(None) == ""
+
+    got = catalogue.models_for(None, None, None)
+    if got["models"]:
+        m = got["models"][0]
+        for k in ("hyperparameters", "hyperparameters_label", "code", "labels",
+                  "fitted_on"):
+            assert k in m, k
+
+
+def test_collapsing_repeats_groups_only_identical_configurations():
+    """Strict on purpose. Grouping on the visible columns alone would average a
+    barely-penalised ridge with a heavily-penalised one and report a number
+    describing neither - which is exactly what "just average them" would have
+    done."""
+    from backend import catalogue
+    base = {"outcome": "ddg", "model": "ridge", "selection": "forward_bic",
+            "preprocessing": "standard", "n_features": 2, "split_strategy": "random",
+            "cv_folds": 5, "table_hash": "t1", "code": "c1",
+            "features": ["a", "b"], "test_q2": None, "test_r2": None,
+            "cv_rmse": None, "p_value": None, "saved": False,
+            "saved_folder": None, "saved_name": None, "run_id": "r",
+            "created_utc": "2026-01-01"}
+    same = [{**base, "hyperparameters_label": "alpha=1.0", "cv_r2": 0.80,
+             "run_id": "r1"},
+            {**base, "hyperparameters_label": "alpha=1.0", "cv_r2": 0.84,
+             "run_id": "r2"}]
+    out = catalogue.collapse_repeats(same)
+    assert out["n_models"] == 1 and out["n_groups_merged"] == 1
+    m = out["models"][0]
+    assert m["n_repeats"] == 2
+    assert m["cv_r2"] == 0.82, m["cv_r2"]          # the mean
+    assert m["cv_r2_spread"] == 0.04
+    assert sorted(m["repeat_runs"]) == ["r1", "r2"]
+
+    # a different hyperparameter is a different model and must NOT merge
+    diff = [same[0], {**base, "hyperparameters_label": "alpha=100.0",
+                      "cv_r2": 0.11, "run_id": "r3"}]
+    out2 = catalogue.collapse_repeats(diff)
+    assert out2["n_models"] == 2, "different alphas must not be averaged"
+    assert out2["n_groups_merged"] == 0
+    # nor a different split, nor a different code fingerprint
+    for field, value in (("split_strategy", "y_equidistant"), ("code", "c2"),
+                         ("cv_folds", 10), ("table_hash", "t2")):
+        pair = [same[0], {**same[0], field: value, "run_id": "rX"}]
+        assert catalogue.collapse_repeats(pair)["n_models"] == 2, field
+
+
+def test_the_verdict_order_is_the_same_in_the_table_and_the_ranking():
+    """One rule, in one place. A plain string comparator sorts alphabetically -
+    borderline, fail, pass, untested - which puts a measured failure above a
+    tested pass."""
+    from backend import pipeline
+    assert pipeline.VERDICT_ORDER == {"pass": 0, "untested": 1,
+                                      "borderline": 2, "fail": 3}
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text()
+    assert "const VERDICT_ORDER = { pass: 0, untested: 1, borderline: 2, fail: 3 }" in src
+    # and `rerank` uses the constant rather than a second copy
+    psrc = (Path(__file__).resolve().parent.parent
+            / "backend" / "pipeline.py").read_text()
+    assert psrc.count('{"pass": 0, "untested": 1, "borderline": 2, "fail": 3}') == 1
+
+
+def test_a_refit_on_all_rows_is_marked_and_its_equation_matches_its_estimator():
+    """Screening refits on every measured row, so the estimator that predicts is
+    not the fit the scores describe. `equation` must be recomputed from it - copied
+    from the run it would contradict the estimator in the same file - and
+    `fitted_on` must travel so the table never ranks a refitted model against a
+    train-only one."""
+    from backend import modeling, sparse_mlr, store
+    rng = np.random.default_rng(0)
+    n = 24
+    Xp = pd.DataFrame(rng.normal(size=(n, 3)), columns=["a", "b", "c"])
+    y = Xp.to_numpy() @ np.array([1.5, -0.7, 0.2]) + rng.normal(0, 0.2, n)
+    tr, te = np.arange(18), np.arange(18, n)
+    model = {"model": "ols", "hyperparameters": {}, "features": ["a", "b", "c"]}
+
+    est, rec = store._fit_for_prediction(model, Xp, y, tr, te, 0)
+    assert rec["fitted_on"] == "train+test"
+    assert rec["n_fitted_rows"] == n and rec["n_train_rows"] == 18
+    assert "no hold-out left" in rec["note"]
+
+    # the equation must be the estimator's own, not the train-only one
+    refit = modeling.coefficients(est, model["features"])
+    train_only, _ = store._fit_for_prediction(model, Xp, y, tr, np.array([], int), 0)
+    onlys = modeling.coefficients(train_only, model["features"])
+    worst = max(abs(refit["terms"][k] - onlys["terms"][k]) for k in refit["terms"])
+    assert worst > 1e-6, "the two fits must actually differ, or this proves nothing"
+
+    # no hold-out: the same fit, and it says so
+    _e, rec2 = store._fit_for_prediction(model, Xp, y, tr, np.array([], int), 0)
+    assert rec2["fitted_on"] == "train"
+    assert "same fit the scores describe" in rec2["note"]
+
+
+# --------------------------------------------------------------------------- #
+# the first pass, the split plot, and the candidate cap
+# --------------------------------------------------------------------------- #
+def test_the_first_pass_is_estimated_on_molecules_not_rows():
+    """Both filters are estimates over rows, and a molecule's replicate rows carry
+    *identical* descriptors - so keeping them reweights every variance and every
+    correlation toward whichever molecules happened to be repeated, and inflates
+    the sample size the |r| is judged against, without adding one bit of
+    information about the descriptors. On a real 30-row / 17-molecule table this
+    was the difference between keeping 185 descriptors and keeping 189."""
+    from backend import prefilter
+    assert prefilter.one_row_per_molecule(["a", "b", "a", "c", "b", "a"]) == [0, 1, 3]
+    assert prefilter.one_row_per_molecule([]) == []
+
+    rng = np.random.default_rng(0)
+    # 6 molecules, 3 of them duplicated; the duplicates share a descriptor pattern
+    # that is NOT shared by the singletons, so counting them twice changes |r|
+    base = rng.normal(size=(6, 4))
+    rows, lig = [], []
+    for i in range(6):
+        reps = 3 if i < 3 else 1
+        for _ in range(reps):
+            rows.append(base[i])
+            lig.append(f"M{i}")
+    df = pd.DataFrame(np.array(rows), columns=[f"d{i}" for i in range(4)])
+    basis = prefilter.one_row_per_molecule(lig)
+    assert len(basis) == 6 and len(df) == 12
+
+    _k, all_rows = prefilter.apply(df, 1e-4, 0.9)
+    _k, per_mol = prefilter.apply(df, 1e-4, 0.9, fit_rows=basis)
+    assert all_rows["n_rows_used"] == 12
+    assert per_mol["n_rows_used"] == 6
+    assert "one per molecule" in per_mol["fitted_on"]
+
+    # the curve must share the basis, or it answers a different question from the
+    # count shown beside it
+    c = prefilter.curve(df, 1e-4, include=0.9, fit_rows=basis)
+    assert c["n_rows_used"] == 6 and c["n_rows"] == 12
+    at = next(p for p in c["points"] if p["threshold"] == 0.9)
+    assert at["n_kept"] == per_mol["n_out"], (at["n_kept"], per_mol["n_out"])
+
+
+def test_the_candidate_cap_keeps_the_most_selective_not_the_most_positive():
+    """ee and ddG are signed, so the candidates worth drawing are the largest in
+    magnitude. Ranking by the signed value threw away the strongly (S,S)-selective
+    predictions first - exactly the ones a chemist wants to see - and said
+    "highest-predicted" while doing it."""
+    from backend import interactive
+    rng = np.random.default_rng(0)
+    feats = ["a", "b"]
+    meas = pd.DataFrame(rng.normal(size=(12, 2)), columns=feats)
+    meas["ligand_smiles"] = [f"C{'C' * i}O" for i in range(12)]
+    cand = pd.DataFrame(rng.normal(size=(40, 2)), columns=feats)
+    cand["ligand_smiles"] = [f"N{'C' * i}O" for i in range(40)]
+    # straddling zero, with the extremes at both ends
+    vals = np.linspace(-3.0, 1.0, 40)
+    preds = {lg: float(v) for lg, v in zip(cand["ligand_smiles"], vals)}
+
+    hi = interactive.projection(meas, cand, feats, outcome=rng.normal(size=12),
+                                predictions=preds, max_candidates=8,
+                                objective="higher")
+    mg = interactive.projection(meas, cand, feats, outcome=rng.normal(size=12),
+                                predictions=preds, max_candidates=8,
+                                objective="magnitude")
+    assert hi["ranked_by"] == "prediction"
+    assert mg["ranked_by"] == "|prediction|"
+    assert "highest-predicted" in hi["omitted_note"]
+    assert "most selective" in mg["omitted_note"]
+
+    # under "higher" the most negative candidate is dropped; under "magnitude" it
+    # is the first one kept
+    lo = min(preds.values())
+    assert lo == -3.0
+    assert hi["colour_range"][0] > lo, "signed ranking must drop the -3.0 end"
+    assert mg["colour_range"][0] == lo, "magnitude ranking must keep it"
+
+
+def test_the_split_plot_names_the_molecules_and_hovers_only_on_points():
+    """The static version could answer "is the hold-out spread reasonably" and not
+    "*which* molecules did it take", which on 17 molecules is the question. And the
+    hover must not attach to the median lines, whose source has no ligand - that is
+    what produced `???` on the descriptor curve."""
+    from bokeh.models import GlyphRenderer, HoverTool
+    from backend import interactive, pipeline
+    from backend.paths import RUNS_DIR
+    import json as _json
+    target = None
+    for d in sorted(RUNS_DIR.iterdir(), reverse=True):
+        p = d / "results.json"
+        if not p.exists():
+            continue
+        try:
+            r = _json.loads(p.read_text())
+        except Exception:
+            continue
+        g = r.get("grouping") or {}
+        if g.get("n_rows", 0) > g.get("n_ligands", 0) and r.get("workflows"):
+            target = d
+            break
+    if target is None:
+        return                                    # no replicated run on this machine
+
+    grabbed = {}
+    real = interactive.components
+
+    def spy(fig, *a, **k):
+        grabbed["fig"] = fig
+        return real(fig, *a, **k)
+
+    interactive.components = spy
+    try:
+        out = interactive.split_composition(target)
+    finally:
+        interactive.components = real
+
+    assert out["n_train_molecules"] <= out["n_train"]
+    assert out["n_train_molecules"] < out["n_train"], (
+        "this run has replicates, so molecules must be fewer than rows")
+
+    fig = grabbed["fig"]
+    hovers = [t for t in fig.tools if isinstance(t, HoverTool)]
+    assert len(hovers) == 1
+    assert hovers[0].renderers != "auto", (
+        "the hover must name its renderers, or it attaches to the median lines "
+        "too and shows ??? on them")
+    wanted = {"ligand", "structure", "n_rows", "value", "side"}
+    for r in hovers[0].renderers:
+        assert wanted <= set(r.data_source.data), set(r.data_source.data)
+    # the median lines carry only x/y and must be excluded
+    glyphs = [g for g in fig.renderers if isinstance(g, GlyphRenderer)]
+    assert len(glyphs) > len(hovers[0].renderers), (
+        "the median lines must not be hoverable")
+
+
+def test_a_correlation_map_puts_the_number_in_the_cell():
+    """A colour says "quite correlated"; only the figure says whether a pair is
+    past the R2 = 0.5 limit the stepwise search enforces, which is the decision the
+    map exists to inform."""
+    from backend import interactive
+    rng = np.random.default_rng(0)
+    Q, _ = np.linalg.qr(rng.normal(size=(25, 3)))
+    X = pd.DataFrame({"s::x": Q[:, 0], "s::y": Q[:, 1], "s::z": Q[:, 2]})
+    X["s::w"] = X["s::x"] * 0.95 + rng.normal(0, 0.1, 25)
+
+    grabbed = {}
+    real = interactive.components
+
+    def spy(fig, *a, **k):
+        grabbed["fig"] = fig
+        return real(fig, *a, **k)
+
+    interactive.components = spy
+    try:
+        out = interactive.correlation_map(X)
+    finally:
+        interactive.components = real
+
+    assert out["n_descriptors"] == 4 and out["n_rows"] == 25
+    w = out["worst_pair"]
+    assert {w["a"], w["b"]} == {"x", "w"}, w
+    assert w["r2"] > 0.7
+
+    # The numbers must be a GLYPH, not merely a field in the hover: "label" appears
+    # in the serialised script either way, so asserting on the text was vacuous.
+    from bokeh.models import GlyphRenderer
+    kinds = {type(g.glyph).__name__ for g in grabbed["fig"].renderers
+             if isinstance(g, GlyphRenderer)}
+    assert "Text" in kinds, f"no text glyph, so no numbers in the cells: {kinds}"
+    assert "Rect" in kinds, kinds
+    # a single descriptor is refused with a message, not an empty plot
+    try:
+        interactive.correlation_map(X[["s::x"]])
+    except ValueError as exc:
+        assert "at least two" in str(exc)
+    else:
+        raise AssertionError("one descriptor should be refused")
+
+
+def test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out():
+    """The point of Kennard-Stone: the training set covers the descriptor space as
+    evenly as the data allow, so the hold-out lies *inside* it. That is the opposite
+    of the scaffold split, and a chemist expecting "hard" would be misled - so the
+    property is asserted numerically rather than described.
+
+    Also guards the two things that would silently break it: it must standardise
+    (a Euclidean-distance method on raw descriptors is decided by whichever column
+    has the largest units), and it must walk over MOLECULES (replicate rows sit at
+    distance zero from each other, so a row-wise walk would spend its first picks
+    on duplicates)."""
+    from backend import workflows
+
+    # a tight cluster plus three far corners: "spread" is then checkable by eye
+    M = np.array([[0.0, 0.0], [0.1, 0.0], [0.0, 0.1], [0.1, 0.1],
+                  [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]])
+    order = workflows.kennard_stone_order(M)
+    assert sorted(order[:4]) == [0, 4, 5, 6], (
+        f"the first picks must be the extremes, got {order[:4]}")
+    assert order == workflows.kennard_stone_order(M), "must be deterministic"
+    assert sorted(order) == list(range(len(M))), "every molecule must appear once"
+    assert workflows.kennard_stone_order(M[:1]) == [0]
+
+    # standardisation: descriptors in wildly different units must not let one
+    # column decide the split on its own
+    rng = np.random.default_rng(0)
+    n_lig, reps = 12, 2
+    lig = [f"L{i}" for i in range(n_lig) for _ in range(reps)]
+    base = rng.normal(size=(n_lig, 5)) * np.array([1, 100, 0.01, 5, 1000])
+    X = np.repeat(base, reps, axis=0)
+    y = np.repeat(np.linspace(-90.0, 60.0, n_lig), reps).astype(float)
+    table = pd.DataFrame({"ligand_smiles": lig, "ee": y})
+
+    tr, te, rec = workflows.make_split("kennard_stone", {"test_size": 0.25},
+                                       table, X, y)
+    assert rec["standardised"] is True and rec["deterministic"] is True
+    Ms, _keys = workflows._standardised_by_molecule(
+        X, workflows.ligand_groups(table))
+    assert np.allclose(Ms.std(axis=0), 1.0, atol=1e-9), (
+        "every column must carry equal weight after standardising")
+
+    # molecules, not rows
+    a = set(table["ligand_smiles"].iloc[tr])
+    b = set(table["ligand_smiles"].iloc[te])
+    assert not (a & b)
+    assert rec["n_train_ligands"] == len(a) and rec["n_test_ligands"] == len(b)
+    assert rec["n_train"] == len(a) * reps, "whole molecules move together"
+
+    # the claim: held-out molecules are CLOSER to the training set than training
+    # molecules are to each other, i.e. the hold-out is interpolated
+    keys = list(workflows.ligand_groups(table))
+    trk = [i for i, k in enumerate(keys) if k in a]
+    tek = [i for i, k in enumerate(keys) if k in b]
+
+    def dists(P, Q):
+        return np.sqrt(((P[:, None, :] - Q[None, :, :]) ** 2).sum(-1))
+
+    test_to_train = dists(Ms[tek], Ms[trk]).min(axis=1).mean()
+    train_spacing = np.sort(dists(Ms[trk], Ms[trk]), axis=1)[:, 1].mean()
+    assert test_to_train < train_spacing, (
+        f"the hold-out should sit inside the training coverage: "
+        f"{test_to_train:.3f} vs {train_spacing:.3f}")
+
+    # It only aims at the fraction, so when it misses, the note must give ITS OWN
+    # reason. The three "approximate" splits shared one hard-coded phrase - "whole
+    # groups move together" - which is true of scaffold and cluster and simply
+    # false here: nothing groups these molecules, the count is rounded.
+    lig7 = [f"M{i}" for i in range(7) for _ in range(3)]
+    X7 = np.repeat(np.random.default_rng(1).normal(size=(7, 4)), 3, axis=0)
+    y7 = np.repeat(np.linspace(-9.0, 6.0, 7), 3).astype(float)
+    t7 = pd.DataFrame({"ligand_smiles": lig7, "ee": y7})
+    _tr, _te, r7 = workflows.make_split("kennard_stone", {"test_size": 0.2},
+                                        t7, X7, y7)
+    assert abs(r7["achieved_test_fraction"] - 3 / 21) < 1e-3
+    note = r7["test_size_note"]
+    assert "target number of molecules" in note, note
+    assert "scaffold" not in note and "cluster" not in note, note
+    for other in ("scaffold", "cluster"):
+        assert other in workflows.SPLITS[other]["test_size_note"], (
+            f"{other} must keep its own reason")
+
+
+def test_kennard_stone_survives_a_degenerate_descriptor_matrix():
+    """A constant column, a missing value and a wholly-absent column all reach this
+    from a real table - `drop_incomplete=False` keeps NaNs, and the split runs
+    before any preprocessing. None of them may raise, and none may warn: an
+    all-NaN molecule makes `nanmean` complain while returning exactly the value the
+    mean-substitution wants."""
+    import warnings as _w
+    from backend import workflows
+    rng = np.random.default_rng(0)
+    lig = [f"L{i}" for i in range(10)]
+    table = pd.DataFrame({"ligand_smiles": lig, "ee": np.linspace(-9.0, 6.0, 10)})
+    y = table["ee"].to_numpy(float)
+
+    X = rng.normal(size=(10, 5))
+    X[:, 1] = 3.5             # constant
+    X[:, 3] = np.nan          # wholly absent
+    X[2, 0] = np.nan          # one gap
+    X[5, :] = np.nan          # a molecule with no descriptors at all
+
+    with _w.catch_warnings():
+        _w.simplefilter("error", RuntimeWarning)
+        _tr, _te, rec = workflows.make_split("kennard_stone", {"test_size": 0.2},
+                                             table, X, y)
+    assert rec["n_train_ligands"] + rec["n_test_ligands"] == 10
+    assert rec["grouped_by_ligand"] is True
+
+    # one descriptor is still a usable distance
+    _tr, _te, rec1 = workflows.make_split(
+        "kennard_stone", {"test_size": 0.2}, table,
+        rng.normal(size=(10, 1)), y)
+    assert rec1["n_test_ligands"] == 2
 
 
 # --------------------------------------------------------------------------- #

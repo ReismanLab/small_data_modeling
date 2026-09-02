@@ -60,8 +60,24 @@ checkable by hand, the notebook says how.
 ## 2. Break it on purpose
 
 This is the most valuable thing you can do, and it takes twenty minutes. Make
-each change, run `python tests/test_layer.py`, and confirm the *named* test
-fails. **A mutation that does not break a test means that test is decoration.**
+each change, run `./.venv/bin/python tests/test_layer.py`, and confirm the
+*named* test fails. **A mutation that does not break a test means that test is decoration.**
+
+Three of the rows below were added *because* the first version of their test
+survived its own mutation. Two are worth knowing about: `n_candidates` had to be
+mutated in the selector registry rather than in `sparse_mlr.DEFAULT_BEAM_WIDTH`,
+because the registry literal is the real default; and the backward-step test had
+to be rewritten at 4 terms with a small beam, because at the selector's default
+of 3 terms with pairs enumerated exhaustively the backward step provably cannot
+contribute and *any* test written there passes with it deleted.
+
+Three of the rows below were added *because* the first version of their test
+survived its own mutation. Two are worth knowing about: `n_candidates` had to be
+mutated in the selector registry rather than in `sparse_mlr.DEFAULT_BEAM_WIDTH`,
+because the registry literal is the real default; and the backward-step test had
+to be rewritten at 4 terms with a small beam, because at the selector's default
+of 3 terms with pairs enumerated exhaustively the backward step provably cannot
+contribute and *any* test written there passes with it deleted.
 
 | Change | File | Test that must fail |
 |---|---|---|
@@ -93,6 +109,14 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `_header_likeness`, score the rows below instead of the boundary | `ingest.py` | `test_a_text_entry_in_the_first_data_row_does_not_move_the_header` |
 | in the `manual` branch, let the rows/3 cap trim the list | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
 | in the `manual` branch, drop the `not_available` warning | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in the `manual` branch, let the rows/3 cap trim the list | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in the `manual` branch, drop the `not_available` warning | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_taken_from_the_group_sizes` |
+| in the `manual` branch, let the rows/3 cap trim the list | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
+| in the `manual` branch, drop the `not_available` warning | `workflows.py` | `test_a_chemists_descriptor_list_is_used_exactly_as_given` |
 | in `swap_trials`, return the flat `refine_trials_estimate` | `runtime.py` | `test_the_swap_trial_count_is_measured_not_guessed` |
 | in `n_kept`, ignore `n_best_scope` | `runtime.py` | `test_the_swap_trial_count_is_measured_not_guessed` |
 | in `apply`, return `_minmax(df[cols])` instead of `df[cols]` | `prefilter.py` | `test_the_variance_filter_returns_unscaled_descriptors` |
@@ -111,6 +135,242 @@ fails. **A mutation that does not break a test means that test is decoration.**
 | in `selection_pool`, return `Xp` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
 | in `prefilter.apply`, record `twin_of` as `{}` | `prefilter.py` | `test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives` |
 | in `transform_extra`, skip the rescaling | `workflows.py` | `test_the_chemists_pick_of_a_pruned_twin_reaches_the_model` |
+| in `apply`, return `_minmax(df[cols])` instead of `df[cols]` | `prefilter.py` | `test_the_variance_filter_returns_unscaled_descriptors` |
+| in `apply`, set `dropped_const = []` (keep only the scaled-variance rule) | `prefilter.py` | `test_the_two_variance_rules_catch_different_failures` |
+| in `swap_candidates`, fall back to `groups` for `correlated_twins` | `refine.py` | `test_swaps_come_from_the_pruned_near_duplicates_not_the_whole_group` |
+| in `transform_extra`, rescale on the rows given rather than the fitted stats | `workflows.py` | `test_a_pruned_descriptor_comes_back_on_the_training_scale` |
+| in `leave_one_out`, key on the row index instead of `groups` | `cobra.py` | `test_cobra_leaves_out_a_ligand_not_a_row` |
+| in `extrapolate`, hold out a random few instead of `argsort(y)[-k:]` | `cobra.py` | `test_cobra_extrapolation_holds_out_the_best_not_a_random_few` |
+| in `y_scrambling`, permute a descriptor column instead of `y` | `cobra.py` | `test_cobra_y_scrambling_permutes_the_outcome_and_nothing_else` |
+| in `cv_folds`, skip the balanced branch (back to bare `GroupKFold`) | `modeling.py` | `test_the_inner_cv_is_grouped_balanced_and_depends_on_the_seed` |
+| in `cv_folds`, rotate the deal instead of shuffling inside blocks | `modeling.py` | `test_a_repeated_cv_reports_its_own_spread` |
+| in `choose_cv`, always return 5-fold | `modeling.py` | `test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip` |
+| in `y_equidistant`, permute the ligands instead of ordering by outcome | `workflows.py` | `test_the_y_equidistant_split_is_not_the_binned_one` |
+| in `refine_model`, set `min_gain = 0.005` | `refine.py` | `test_refinement_will_not_accept_a_gain_smaller_than_its_own_noise` |
+| in `selection_pool`, return `Xp_aug` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `selection_pool`, return `Xp` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `prefilter.apply`, record `twin_of` as `{}` | `prefilter.py` | `test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives` |
+| in `transform_extra`, skip the rescaling | `workflows.py` | `test_the_chemists_pick_of_a_pruned_twin_reaches_the_model` |
+| in `cv_folds`, skip the balanced branch (back to bare `GroupKFold`) | `modeling.py` | `test_the_inner_cv_is_grouped_balanced_and_depends_on_the_seed` |
+| in `cv_folds`, rotate the deal instead of shuffling inside blocks | `modeling.py` | `test_a_repeated_cv_reports_its_own_spread` |
+| in `choose_cv`, always return 5-fold | `modeling.py` | `test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip` |
+| in `y_equidistant`, permute the ligands instead of ordering by outcome | `workflows.py` | `test_the_y_equidistant_split_is_not_the_binned_one` |
+| in `refine_model`, set `min_gain = 0.005` | `refine.py` | `test_refinement_will_not_accept_a_gain_smaller_than_its_own_noise` |
+| in `selection_pool`, return `Xp_aug` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `selection_pool`, return `Xp` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `prefilter.apply`, record `twin_of` as `{}` | `prefilter.py` | `test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives` |
+| in `transform_extra`, skip the rescaling | `workflows.py` | `test_the_chemists_pick_of_a_pruned_twin_reaches_the_model` |
+| in `selection_pool`, return `Xp_aug` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `selection_pool`, return `Xp` for every method | `pipeline.py` | `test_an_automatic_selector_is_not_offered_the_pruned_twins` |
+| in `prefilter.apply`, record `twin_of` as `{}` | `prefilter.py` | `test_only_surviving_descriptors_are_offered_and_their_twins_are_the_alternatives` |
+| in `transform_extra`, skip the rescaling | `workflows.py` | `test_the_chemists_pick_of_a_pruned_twin_reaches_the_model` |
+| in `build_clean_table`, `if "ee" in out.columns:` → `if False and ...` | `ingest.py` | `test_ddg_is_derived_from_ee_and_offered_as_an_outcome` |
+| `MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES` → `= OUTCOME_KINDS` | `ingest.py` | `test_ddg_is_derived_from_ee_and_offered_as_an_outcome` |
+| drop the `ddg` → `ddg_in_file` rename | `ingest.py` | `test_a_ddg_column_in_the_file_is_not_modelled` |
+| in the stepwise branch, `criterion="press"` → `"validation"` | `workflows.py` | `test_stepwise_reports_the_ensemble_not_only_the_winner` |
+| in `score_subset`, `q2 = _press_from(...)` → `q2 = r2(y_tr, fitted)` | `sparse_mlr.py` | `test_stepwise_stops_before_max_terms_when_press_does_not_improve` |
+| in `_solve_with_leverage`, return `np.zeros(len(y))` for the leverage | `sparse_mlr.py` | `test_press_agrees_with_refitting_leave_one_out` |
+| in `search`, `if backward:` → `if False:` | `sparse_mlr.py` | `test_the_backward_step_reaches_subsets_the_forward_path_cannot` |
+| in `consider`, the `collinear(...)` guard → `if False:` | `sparse_mlr.py` | `test_stepwise_refuses_a_collinear_pair_inside_one_model` |
+| in the stepwise branch, `record["prescreened_to"]` → `record["_prescreened_to"]` | `workflows.py` | `test_stepwise_prescreen_is_recorded_with_the_r_at_the_cut` |
+| selector params `"n_candidates": 30` → `7` | `workflows.py` | `test_stepwise_reports_the_ensemble_not_only_the_winner` |
+| in `battery`, `out["pcs_unavailable"] = unavailable` → `= {}` | `cobra.py` | `test_cobra_pcs_reports_all_twelve_metrics_or_says_why` |
+| drop `"ran": True` from `bootstrap`'s return | `cobra.py` | `test_cobra_pcs_reports_all_twelve_metrics_or_says_why` |
+| `"n_cobra": None` → `5` in `DEFAULT_SPEC` | `pipeline.py` | `test_cobra_runs_on_every_kept_model_by_default` |
+| in `count_fits`, `cobra_per_model, n_cobra_models = 0, 0` | `runtime.py` | `test_runtime_estimate_counts_the_cobra_battery_and_the_selection` |
+| in `selection_calls`, `perms = 0` | `runtime.py` | `test_runtime_estimate_counts_the_cobra_battery_and_the_selection` |
+| in `cobra_axis_values`, error norm `1 - v/range` → `v/range` | `plots.py` | `test_the_cobra_radar_normalisation_points_outward_for_better` |
+| in `clean_project_name`, `return text[:MAX]` → `return text` | `sessions.py` | `test_a_project_name_is_cleaned_but_never_used_as_an_identifier` |
+| in `_labels_for`, `label = registry.get(k)...` → `label = k` | `pipeline.py` | `test_list_runs_reports_design_labels_not_registry_keys` |
+| `ols` label → `"Linear regression (OLS)"` | `modeling.py` | `test_the_mvlr_model_is_named_for_what_it_is` |
+| in `apply_test_size`, `return dict(params or {})` (never inject the fraction) | `workflows.py` | `test_one_hold_out_fraction_reaches_every_split_that_can_use_it` |
+| in `apply_test_size`, drop the `honours_test_size(...) is False` guard | `workflows.py` | `test_a_split_that_cannot_follow_the_fraction_is_not_given_one` |
+| in `make_split`, delete the `honours_test_size` / `achieved_test_fraction` block | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `clean_test_size`, drop the `MIN_TEST_SIZE <= v <= MAX_TEST_SIZE` check | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `recipe_scales`, `return True` immediately | `workflows.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"needs_scaling": True` from `ridge` | `modeling.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"kind"` / `"supervised"` from `correlation_top_k` | `workflows.py` | `test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing` |
+| in `curve`, ignore the `include` argument | `prefilter.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `prefilter_curve`, delete the `js_on_event("tap", ...)` callback | `interactive.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `check_grouping`, set `shared = []` before returning | `workflows.py` | `test_every_split_verifies_grouping_rather_than_asserting_it`, `test_check_grouping_detects_a_ligand_on_both_sides` |
+| in `merit`, `return np.abs(v) if ... else v` → `return v` | `cobra.py` | `test_the_best_ligands_are_the_most_selective_either_way`, `test_the_campaign_threshold_is_not_inverted_by_a_negative_best` |
+| in `extrapolate`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_cobra_extrapolation_holds_out_whole_ligands` |
+| in `optimisation_cycles`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_the_campaign_never_trains_on_a_replicate_of_a_ligand_it_scores` |
+| in `pooled_r2`, `sst` over `y` instead of `yk` | `modeling.py` | `test_cv_r2_uses_one_row_set_for_both_sums` |
+| in `cv_folds`, `k = min(n_folds, len(uniq))` → `k = n_folds` | `modeling.py` | `test_the_reported_fold_count_is_the_count_that_ran` |
+| in `check_selector_grouping`, `return` before the row/ligand test | `pipeline.py` | `test_a_row_wise_press_criterion_is_refused_when_replicates_are_kept` |
+| in `coverage_for`, `n_absent_cells = 0` | `features.py` | `test_missing_descriptor_percentages_count_absent_ligands_too` |
+| in `build_matrix`, `elif drop_incomplete_columns:` → `elif False:` | `features.py` | `test_dropping_incomplete_descriptors_keeps_every_ligand` |
+| in `build_matrix`, ignore `keep_columns` | `features.py` | `test_a_saved_model_is_predicted_with_the_columns_it_was_fitted_on` |
+| drop `"drop_cols"` from the `build_feature_matrix` memo params | `pipeline.py` | `test_the_column_discard_is_part_of_the_cache_key` |
+| in `assess`, `vifs = _vif(A)` → `vifs = [1.0 ...]` | `collinearity.py` | `test_collinearity_reports_a_high_vif_when_no_pair_is_correlated` |
+| add `"loo"` to `AUTO_REQUESTS` | `modeling.py` | `test_an_explicit_leave_one_ligand_out_is_not_read_as_auto` |
+| in `swap_candidates`, `if not n_pruned_total:` → `if True:` | `refine.py` | `test_nothing_to_swap_names_the_cause_that_applies` |
+| in `apply_test_size`, `return dict(params or {})` (never inject the fraction) | `workflows.py` | `test_one_hold_out_fraction_reaches_every_split_that_can_use_it` |
+| in `apply_test_size`, drop the `honours_test_size(...) is False` guard | `workflows.py` | `test_a_split_that_cannot_follow_the_fraction_is_not_given_one` |
+| in `make_split`, delete the `honours_test_size` / `achieved_test_fraction` block | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `clean_test_size`, drop the `MIN_TEST_SIZE <= v <= MAX_TEST_SIZE` check | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `recipe_scales`, `return True` immediately | `workflows.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"needs_scaling": True` from `ridge` | `modeling.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"kind"` / `"supervised"` from `correlation_top_k` | `workflows.py` | `test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing` |
+| in `curve`, ignore the `include` argument | `prefilter.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `prefilter_curve`, delete the `js_on_event("tap", ...)` callback | `interactive.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `check_grouping`, set `shared = []` before returning | `workflows.py` | `test_every_split_verifies_grouping_rather_than_asserting_it`, `test_check_grouping_detects_a_ligand_on_both_sides` |
+| in `merit`, `return np.abs(v) if ... else v` → `return v` | `cobra.py` | `test_the_best_ligands_are_the_most_selective_either_way`, `test_the_campaign_threshold_is_not_inverted_by_a_negative_best` |
+| in `extrapolate`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_cobra_extrapolation_holds_out_whole_ligands` |
+| in `optimisation_cycles`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_the_campaign_never_trains_on_a_replicate_of_a_ligand_it_scores` |
+| in `pooled_r2`, `sst` over `y` instead of `yk` | `modeling.py` | `test_cv_r2_uses_one_row_set_for_both_sums` |
+| in `cv_folds`, `k = min(n_folds, len(uniq))` → `k = n_folds` | `modeling.py` | `test_the_reported_fold_count_is_the_count_that_ran` |
+| in `check_selector_grouping`, `return` before the row/ligand test | `pipeline.py` | `test_a_row_wise_press_criterion_is_refused_when_replicates_are_kept` |
+| in `coverage_for`, `n_absent_cells = 0` | `features.py` | `test_missing_descriptor_percentages_count_absent_ligands_too` |
+| in `build_matrix`, `elif drop_incomplete_columns:` → `elif False:` | `features.py` | `test_dropping_incomplete_descriptors_keeps_every_ligand` |
+| in `build_matrix`, ignore `keep_columns` | `features.py` | `test_a_saved_model_is_predicted_with_the_columns_it_was_fitted_on` |
+| drop `"drop_cols"` from the `build_feature_matrix` memo params | `pipeline.py` | `test_the_column_discard_is_part_of_the_cache_key` |
+| in `assess`, `vifs = _vif(A)` → `vifs = [1.0 ...]` | `collinearity.py` | `test_collinearity_reports_a_high_vif_when_no_pair_is_correlated` |
+| add `"loo"` to `AUTO_REQUESTS` | `modeling.py` | `test_an_explicit_leave_one_ligand_out_is_not_read_as_auto` |
+| in `swap_candidates`, `if not n_pruned_total:` → `if True:` | `refine.py` | `test_nothing_to_swap_names_the_cause_that_applies` |
+| in `apply_test_size`, `return dict(params or {})` (never inject the fraction) | `workflows.py` | `test_one_hold_out_fraction_reaches_every_split_that_can_use_it` |
+| in `apply_test_size`, drop the `honours_test_size(...) is False` guard | `workflows.py` | `test_a_split_that_cannot_follow_the_fraction_is_not_given_one` |
+| in `make_split`, delete the `honours_test_size` / `achieved_test_fraction` block | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `clean_test_size`, drop the `MIN_TEST_SIZE <= v <= MAX_TEST_SIZE` check | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `recipe_scales`, `return True` immediately | `workflows.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"needs_scaling": True` from `ridge` | `modeling.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"kind"` / `"supervised"` from `correlation_top_k` | `workflows.py` | `test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing` |
+| in `curve`, ignore the `include` argument | `prefilter.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `prefilter_curve`, delete the `js_on_event("tap", ...)` callback | `interactive.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `check_grouping`, set `shared = []` before returning | `workflows.py` | `test_every_split_verifies_grouping_rather_than_asserting_it`, `test_check_grouping_detects_a_ligand_on_both_sides` |
+| in `merit`, `return np.abs(v) if ... else v` → `return v` | `cobra.py` | `test_the_best_ligands_are_the_most_selective_either_way`, `test_the_campaign_threshold_is_not_inverted_by_a_negative_best` |
+| in `extrapolate`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_cobra_extrapolation_holds_out_whole_ligands` |
+| in `optimisation_cycles`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_the_campaign_never_trains_on_a_replicate_of_a_ligand_it_scores` |
+| in `pooled_r2`, `sst` over `y` instead of `yk` | `modeling.py` | `test_cv_r2_uses_one_row_set_for_both_sums` |
+| in `cv_folds`, `k = min(n_folds, len(uniq))` → `k = n_folds` | `modeling.py` | `test_the_reported_fold_count_is_the_count_that_ran` |
+| in `check_selector_grouping`, `return` before the row/ligand test | `pipeline.py` | `test_a_row_wise_press_criterion_is_refused_when_replicates_are_kept` |
+| in `coverage_for`, `n_absent_cells = 0` | `features.py` | `test_missing_descriptor_percentages_count_absent_ligands_too` |
+| in `build_matrix`, `elif drop_incomplete_columns:` → `elif False:` | `features.py` | `test_dropping_incomplete_descriptors_keeps_every_ligand` |
+| in `build_matrix`, ignore `keep_columns` | `features.py` | `test_a_saved_model_is_predicted_with_the_columns_it_was_fitted_on` |
+| drop `"drop_cols"` from the `build_feature_matrix` memo params | `pipeline.py` | `test_the_column_discard_is_part_of_the_cache_key` |
+| in `assess`, `vifs = _vif(A)` → `vifs = [1.0 ...]` | `collinearity.py` | `test_collinearity_reports_a_high_vif_when_no_pair_is_correlated` |
+| add `"loo"` to `AUTO_REQUESTS` | `modeling.py` | `test_an_explicit_leave_one_ligand_out_is_not_read_as_auto` |
+| in `swap_candidates`, `if not n_pruned_total:` → `if True:` | `refine.py` | `test_nothing_to_swap_names_the_cause_that_applies` |
+| in `apply_test_size`, `return dict(params or {})` (never inject the fraction) | `workflows.py` | `test_one_hold_out_fraction_reaches_every_split_that_can_use_it` |
+| in `apply_test_size`, drop the `honours_test_size(...) is False` guard | `workflows.py` | `test_a_split_that_cannot_follow_the_fraction_is_not_given_one` |
+| in `make_split`, delete the `honours_test_size` / `achieved_test_fraction` block | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `clean_test_size`, drop the `MIN_TEST_SIZE <= v <= MAX_TEST_SIZE` check | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `recipe_scales`, `return True` immediately | `workflows.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"needs_scaling": True` from `ridge` | `modeling.py` | `test_a_model_that_needs_scaling_is_refused_an_unscaled_recipe` |
+| drop `"kind"` / `"supervised"` from `correlation_top_k` | `workflows.py` | `test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing` |
+| in `curve`, ignore the `include` argument | `prefilter.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `prefilter_curve`, delete the `js_on_event("tap", ...)` callback | `interactive.py` | `test_the_correlation_curve_can_be_asked_for_the_chosen_threshold_exactly` |
+| in `check_grouping`, set `shared = []` before returning | `workflows.py` | `test_every_split_verifies_grouping_rather_than_asserting_it`, `test_check_grouping_detects_a_ligand_on_both_sides` |
+| in `merit`, `return np.abs(v) if ... else v` → `return v` | `cobra.py` | `test_the_best_ligands_are_the_most_selective_either_way`, `test_the_campaign_threshold_is_not_inverted_by_a_negative_best` |
+| in `extrapolate`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_cobra_extrapolation_holds_out_whole_ligands` |
+| in `optimisation_cycles`, `_by_ligand(n, groups)` → `_by_ligand(n, None)` | `cobra.py` | `test_the_campaign_never_trains_on_a_replicate_of_a_ligand_it_scores` |
+| in `pooled_r2`, `sst` over `y` instead of `yk` | `modeling.py` | `test_cv_r2_uses_one_row_set_for_both_sums` |
+| in `cv_folds`, `k = min(n_folds, len(uniq))` → `k = n_folds` | `modeling.py` | `test_the_reported_fold_count_is_the_count_that_ran` |
+| in `check_selector_grouping`, `return` before the row/ligand test | `pipeline.py` | `test_a_row_wise_press_criterion_is_refused_when_replicates_are_kept` |
+| in `coverage_for`, `n_absent_cells = 0` | `features.py` | `test_missing_descriptor_percentages_count_absent_ligands_too` |
+| in `build_matrix`, `elif drop_incomplete_columns:` → `elif False:` | `features.py` | `test_dropping_incomplete_descriptors_keeps_every_ligand` |
+| in `build_matrix`, ignore `keep_columns` | `features.py` | `test_a_saved_model_is_predicted_with_the_columns_it_was_fitted_on` |
+| drop `"drop_cols"` from the `build_feature_matrix` memo params | `pipeline.py` | `test_the_column_discard_is_part_of_the_cache_key` |
+| in `assess`, `vifs = _vif(A)` → `vifs = [1.0 ...]` | `collinearity.py` | `test_collinearity_reports_a_high_vif_when_no_pair_is_correlated` |
+| add `"loo"` to `AUTO_REQUESTS` | `modeling.py` | `test_an_explicit_leave_one_ligand_out_is_not_read_as_auto` |
+| in `swap_candidates`, `if not n_pruned_total:` → `if True:` | `refine.py` | `test_nothing_to_swap_names_the_cause_that_applies` |
+| in `validate_on_demand`, `built["Xp_aug"]` → `built["Xp"]` | `pipeline.py` | `test_the_permutation_test_searches_the_pool_the_run_searched` |
+| in `rerank`, delete the `models.sort(...)` call | `pipeline.py` | `test_a_new_p_value_reranks_every_model` |
+| in `assess`, `elif not tested_vs_chance:` → `elif False:` | `validity.py` | `test_an_empty_null_distribution_leaves_the_verdict_untested` |
+| in `origin_key`, return `project_name` (or `session_id`) instead of the file hash | `catalogue.py` | `test_a_data_origin_is_the_file_not_the_project_name` |
+| drop `file_sha256_16` from `list_sessions` | `sessions.py` | `test_a_data_origin_is_the_file_not_the_project_name` |
+| in `models_for`, truncate `rows` to the first 20 | `catalogue.py` | `test_the_model_catalogue_is_exhaustive_and_says_when_outcomes_are_mixed` |
+| in `bundle_from_run`, refit with a different seed or a scaled y | `store.py` | `test_screening_can_predict_from_an_unsaved_kept_model` |
+| in `bySortKey`, make the null branch depend on `dir` | `app.jsx` | `test_a_null_sorts_last_in_both_directions` |
+| in `prefilter_curve`, drop `renderers=` from the `HoverTool` | `interactive.py` | `test_the_curve_hover_only_attaches_to_sources_that_have_its_fields` |
+| in `projection`, `meas_ok = np.ones(len(M), bool)` | `interactive.py` | `test_a_projection_leaves_out_the_molecules_it_cannot_place` |
+| in `_solve_with_leverage`, drop the `sqrt(w)` row scaling | `sparse_mlr.py` | `test_weighted_press_equals_leave_one_molecule_out_refitting` |
+| in the stepwise branch, `if groups is not None and ...` → `if False:` | `workflows.py` | `test_the_stepwise_selector_collapses_replicates_and_records_it` |
+| in the stepwise branch, pass `X_validation`/`y_validation` to `search` | `workflows.py` | `test_the_selector_never_receives_hold_out_rows` |
+| `samples_per_feature` back to `len(ytr) / len(cols)` | `modeling.py` | `test_samples_per_feature_counts_molecules_not_rows` |
+| in `make_split`, drop the `test_size == 0` branch | `workflows.py` | `test_a_hundred_zero_hold_out_leaves_no_test_set` |
+| in `clean_test_size`, remove the `v == 0` case | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `hyperparameter_label`, `return ""` always | `catalogue.py` | `test_near_duplicate_models_are_distinguished_by_their_hyperparameters` |
+| shorten `REPEAT_KEYS` to the visible columns | `catalogue.py` | `test_collapsing_repeats_groups_only_identical_configurations` |
+| reintroduce a second copy of the verdict order in `rerank` | `pipeline.py` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| reorder `VERDICT_ORDER` in `app.jsx` to put untested last | `app.jsx` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| in `_fit_for_prediction`, `rows = tr` | `store.py` | `test_a_refit_on_all_rows_is_marked_and_its_equation_matches_its_estimator` |
+| in `prefilter_curve`, drop `renderers=` from the `HoverTool` | `interactive.py` | `test_the_curve_hover_only_attaches_to_sources_that_have_its_fields` |
+| in `projection`, `meas_ok = np.ones(len(M), bool)` | `interactive.py` | `test_a_projection_leaves_out_the_molecules_it_cannot_place` |
+| in `_solve_with_leverage`, drop the `sqrt(w)` row scaling | `sparse_mlr.py` | `test_weighted_press_equals_leave_one_molecule_out_refitting` |
+| in the stepwise branch, `if groups is not None and ...` → `if False:` | `workflows.py` | `test_the_stepwise_selector_collapses_replicates_and_records_it` |
+| in the stepwise branch, pass `X_validation`/`y_validation` to `search` | `workflows.py` | `test_the_selector_never_receives_hold_out_rows` |
+| `samples_per_feature` back to `len(ytr) / len(cols)` | `modeling.py` | `test_samples_per_feature_counts_molecules_not_rows` |
+| in `make_split`, drop the `test_size == 0` branch | `workflows.py` | `test_a_hundred_zero_hold_out_leaves_no_test_set` |
+| in `clean_test_size`, remove the `v == 0` case | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `hyperparameter_label`, `return ""` always | `catalogue.py` | `test_near_duplicate_models_are_distinguished_by_their_hyperparameters` |
+| shorten `REPEAT_KEYS` to the visible columns | `catalogue.py` | `test_collapsing_repeats_groups_only_identical_configurations` |
+| reintroduce a second copy of the verdict order in `rerank` | `pipeline.py` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| reorder `VERDICT_ORDER` in `app.jsx` to put untested last | `app.jsx` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| in `_fit_for_prediction`, `rows = tr` | `store.py` | `test_a_refit_on_all_rows_is_marked_and_its_equation_matches_its_estimator` |
+| in `prefilter_curve`, drop `renderers=` from the `HoverTool` | `interactive.py` | `test_the_curve_hover_only_attaches_to_sources_that_have_its_fields` |
+| in `projection`, `meas_ok = np.ones(len(M), bool)` | `interactive.py` | `test_a_projection_leaves_out_the_molecules_it_cannot_place` |
+| in `_solve_with_leverage`, drop the `sqrt(w)` row scaling | `sparse_mlr.py` | `test_weighted_press_equals_leave_one_molecule_out_refitting` |
+| in the stepwise branch, `if groups is not None and ...` → `if False:` | `workflows.py` | `test_the_stepwise_selector_collapses_replicates_and_records_it` |
+| in the stepwise branch, pass `X_validation`/`y_validation` to `search` | `workflows.py` | `test_the_selector_never_receives_hold_out_rows` |
+| `samples_per_feature` back to `len(ytr) / len(cols)` | `modeling.py` | `test_samples_per_feature_counts_molecules_not_rows` |
+| in `make_split`, drop the `test_size == 0` branch | `workflows.py` | `test_a_hundred_zero_hold_out_leaves_no_test_set` |
+| in `clean_test_size`, remove the `v == 0` case | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `hyperparameter_label`, `return ""` always | `catalogue.py` | `test_near_duplicate_models_are_distinguished_by_their_hyperparameters` |
+| shorten `REPEAT_KEYS` to the visible columns | `catalogue.py` | `test_collapsing_repeats_groups_only_identical_configurations` |
+| reintroduce a second copy of the verdict order in `rerank` | `pipeline.py` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| reorder `VERDICT_ORDER` in `app.jsx` to put untested last | `app.jsx` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| in `_fit_for_prediction`, `rows = tr` | `store.py` | `test_a_refit_on_all_rows_is_marked_and_its_equation_matches_its_estimator` |
+| in `prefilter_curve`, drop `renderers=` from the `HoverTool` | `interactive.py` | `test_the_curve_hover_only_attaches_to_sources_that_have_its_fields` |
+| in `projection`, `meas_ok = np.ones(len(M), bool)` | `interactive.py` | `test_a_projection_leaves_out_the_molecules_it_cannot_place` |
+| in `_solve_with_leverage`, drop the `sqrt(w)` row scaling | `sparse_mlr.py` | `test_weighted_press_equals_leave_one_molecule_out_refitting` |
+| in the stepwise branch, `if groups is not None and ...` → `if False:` | `workflows.py` | `test_the_stepwise_selector_collapses_replicates_and_records_it` |
+| in the stepwise branch, pass `X_validation`/`y_validation` to `search` | `workflows.py` | `test_the_selector_never_receives_hold_out_rows` |
+| `samples_per_feature` back to `len(ytr) / len(cols)` | `modeling.py` | `test_samples_per_feature_counts_molecules_not_rows` |
+| in `make_split`, drop the `test_size == 0` branch | `workflows.py` | `test_a_hundred_zero_hold_out_leaves_no_test_set` |
+| in `clean_test_size`, remove the `v == 0` case | `workflows.py` | `test_the_default_hold_out_is_eighty_twenty` |
+| in `hyperparameter_label`, `return ""` always | `catalogue.py` | `test_near_duplicate_models_are_distinguished_by_their_hyperparameters` |
+| shorten `REPEAT_KEYS` to the visible columns | `catalogue.py` | `test_collapsing_repeats_groups_only_identical_configurations` |
+| reintroduce a second copy of the verdict order in `rerank` | `pipeline.py` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| reorder `VERDICT_ORDER` in `app.jsx` to put untested last | `app.jsx` | `test_the_verdict_order_is_the_same_in_the_table_and_the_ranking` |
+| in `_fit_for_prediction`, `rows = tr` | `store.py` | `test_a_refit_on_all_rows_is_marked_and_its_equation_matches_its_estimator` |
+| in `curve`, `basis = df` (ignore `fit_rows`) | `prefilter.py` | `test_the_first_pass_is_estimated_on_molecules_not_rows` |
+| in `one_row_per_molecule`, `return list(range(len(ligands)))` | `prefilter.py` | `test_the_first_pass_is_estimated_on_molecules_not_rows` |
+| in `projection`, `merit = cand_val` (ignore the objective) | `interactive.py` | `test_the_candidate_cap_keeps_the_most_selective_not_the_most_positive` |
+| in `split_composition`, drop `renderers=` from the `HoverTool` | `interactive.py` | `test_the_split_plot_names_the_molecules_and_hovers_only_on_points` |
+| in `correlation_map`, delete the `fig.text(...)` glyph | `interactive.py` | `test_a_correlation_map_puts_the_number_in_the_cell` |
+| in `projection`, `if len(cand_lig) > int(max_candidates):` → `if False:` | `interactive.py` | `test_the_screening_map_caps_candidates_and_reports_the_omission` |
+| in `projection`, `if predictions and finite.size:` → `if finite.size:` | `interactive.py` | `test_the_screening_map_is_uncoloured_without_predictions` |
+| in `kennard_stone_order`, `max(remaining, key=...)` → `min(...)` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
+| in the `kennard_stone` branch, walk `X` directly instead of `_standardised_by_molecule` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
+| in `_standardised_by_molecule`, `return np.nan_to_num(M), keys` before the divide | `workflows.py` | `test_kennard_stone_survives_a_degenerate_descriptor_matrix` |
+| drop `test_size_note` from the `kennard_stone` registry entry | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `kennard_stone_order`, `max(remaining, key=...)` → `min(...)` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
+| in the `kennard_stone` branch, walk `X` directly instead of `_standardised_by_molecule` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
+| in `_standardised_by_molecule`, `return np.nan_to_num(M), keys` before the divide | `workflows.py` | `test_kennard_stone_survives_a_degenerate_descriptor_matrix` |
+| drop `test_size_note` from the `kennard_stone` registry entry | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `build_clean_table`, `if "ee" in out.columns:` → `if False and ...` | `ingest.py` | `test_ddg_is_derived_from_ee_and_offered_as_an_outcome` |
+| `MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES` → `= OUTCOME_KINDS` | `ingest.py` | `test_ddg_is_derived_from_ee_and_offered_as_an_outcome` |
+| drop the `ddg` → `ddg_in_file` rename | `ingest.py` | `test_a_ddg_column_in_the_file_is_not_modelled` |
+| in the stepwise branch, `criterion="press"` → `"validation"` | `workflows.py` | `test_stepwise_reports_the_ensemble_not_only_the_winner` |
+| in `score_subset`, `q2 = _press_from(...)` → `q2 = r2(y_tr, fitted)` | `sparse_mlr.py` | `test_stepwise_stops_before_max_terms_when_press_does_not_improve` |
+| in `_solve_with_leverage`, return `np.zeros(len(y))` for the leverage | `sparse_mlr.py` | `test_press_agrees_with_refitting_leave_one_out` |
+| in `search`, `if backward:` → `if False:` | `sparse_mlr.py` | `test_the_backward_step_reaches_subsets_the_forward_path_cannot` |
+| in `consider`, the `collinear(...)` guard → `if False:` | `sparse_mlr.py` | `test_stepwise_refuses_a_collinear_pair_inside_one_model` |
+| in the stepwise branch, `record["prescreened_to"]` → `record["_prescreened_to"]` | `workflows.py` | `test_stepwise_prescreen_is_recorded_with_the_r_at_the_cut` |
+| selector params `"n_candidates": 30` → `7` | `workflows.py` | `test_stepwise_reports_the_ensemble_not_only_the_winner` |
+| in `battery`, `out["pcs_unavailable"] = unavailable` → `= {}` | `cobra.py` | `test_cobra_pcs_reports_all_twelve_metrics_or_says_why` |
+| drop `"ran": True` from `bootstrap`'s return | `cobra.py` | `test_cobra_pcs_reports_all_twelve_metrics_or_says_why` |
+| `"n_cobra": None` → `5` in `DEFAULT_SPEC` | `pipeline.py` | `test_cobra_runs_on_every_kept_model_by_default` |
+| in `count_fits`, `cobra_per_model, n_cobra_models = 0, 0` | `runtime.py` | `test_runtime_estimate_counts_the_cobra_battery_and_the_selection` |
+| in `selection_calls`, `perms = 0` | `runtime.py` | `test_runtime_estimate_counts_the_cobra_battery_and_the_selection` |
+| in `cobra_axis_values`, error norm `1 - v/range` → `v/range` | `plots.py` | `test_the_cobra_radar_normalisation_points_outward_for_better` |
+| in `clean_project_name`, `return text[:MAX]` → `return text` | `sessions.py` | `test_a_project_name_is_cleaned_but_never_used_as_an_identifier` |
+| in `_labels_for`, `label = registry.get(k)...` → `label = k` | `pipeline.py` | `test_list_runs_reports_design_labels_not_registry_keys` |
+| `ols` label → `"Linear regression (OLS)"` | `modeling.py` | `test_the_mvlr_model_is_named_for_what_it_is` |
+| in `projection`, `if len(cand_lig) > int(max_candidates):` → `if False:` | `interactive.py` | `test_the_screening_map_caps_candidates_and_reports_the_omission` |
+| in `projection`, `if predictions and finite.size:` → `if finite.size:` | `interactive.py` | `test_the_screening_map_is_uncoloured_without_predictions` |
 
 `git checkout -- backend/` puts everything back.
 

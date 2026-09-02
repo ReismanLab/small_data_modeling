@@ -9,6 +9,8 @@ so a fitted workflow can be replayed exactly.
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 
@@ -22,6 +24,7 @@ SPLITS: dict[str, dict] = {
         "label": "Random hold-out",
         "description": "Shuffle and keep a fraction aside. The usual baseline.",
         "default": True,
+        "honours_test_size": True,
         "params": {"test_size": 0.2, "seed": 0},
     },
     "y_equidistant": {
@@ -32,6 +35,7 @@ SPLITS: dict[str, dict] = {
                        "Deterministic - the seed only shifts where the count "
                        "starts.",
         "default": True,
+        "honours_test_size": True,
         "params": {"test_size": 0.2, "seed": 0},
     },
     # Kept because past runs name it, and because it is a reasonable split - but
@@ -45,6 +49,7 @@ SPLITS: dict[str, dict] = {
                        "even intervals. Prefer y-equidistant, which is the "
                        "published procedure.",
         "default": False,
+        "honours_test_size": True,
         "params": {"test_size": 0.2, "seed": 0, "n_bins": 4},
     },
     "scaffold": {
@@ -52,12 +57,35 @@ SPLITS: dict[str, dict] = {
         "description": "Test ligands share no Bemis-Murcko scaffold with training "
                        "ligands. Measures extrapolation to new ligand families.",
         "default": False,
+        # Whole scaffolds move together, so the fraction is a target the group
+        # sizes may not hit; the record reports what was achieved.
+        "honours_test_size": "approximate",
+        "test_size_note": "whole scaffolds move together",
         "params": {"test_size": 0.2, "seed": 0},
+    },
+    "kennard_stone": {
+        "label": "Kennard-Stone (training set maximally spread)",
+        "description": "Grow the training set by always adding the molecule "
+                       "furthest from everything already in it, and hold out the "
+                       "rest. The training set then covers the descriptor space as "
+                       "evenly as the data allow, and the hold-out sits *inside* "
+                       "it - so this measures interpolation among the ligands you "
+                       "have, not extrapolation to new families. Deterministic: "
+                       "there is no seed, and it gives the same split every time.",
+        "default": False,
+        # It picks a target number of molecules, and their row counts follow, so
+        # the fraction is honoured in molecules and approximated in rows.
+        "honours_test_size": "approximate",
+        "test_size_note": ("it picks a target number of molecules, and their "
+                           "measurement counts follow"),
+        "params": {"test_size": 0.2},
     },
     "cluster": {
         "label": "Descriptor-space clusters",
         "description": "Cluster ligands on descriptors, hold out whole clusters.",
         "default": False,
+        "honours_test_size": "approximate",
+        "test_size_note": "whole clusters move together",
         "params": {"test_size": 0.2, "seed": 0, "n_clusters": 5},
     },
     "leave_group_out": {
@@ -65,6 +93,10 @@ SPLITS: dict[str, dict] = {
         "description": "Hold out all rows sharing a value of a chosen column "
                        "(e.g. experiment batch or paper).",
         "default": False,
+        # The held-out value decides the size. Asking for 20% here would be a
+        # request the split has no way to honour, so it is not offered one.
+        "honours_test_size": False,
+        "test_size_note": "the held-out group decides the size",
         "params": {"group_column": "", "held_out_value": ""},
     },
     "all_train": {
@@ -72,9 +104,67 @@ SPLITS: dict[str, dict] = {
         "description": "Use every ligand for training and judge by cross-validation. "
                        "For very small datasets.",
         "default": False,
+        "honours_test_size": False,
+        "test_size_note": "there is no hold-out at all",
         "params": {},
     },
 }
+
+
+# The hold-out fraction is one decision, taken once, and applied to every split
+# that can act on it. Three of them cannot: `leave_group_out` has its size decided
+# by the held-out group, `all_train` has no hold-out, and the two group-based
+# splits move whole scaffolds or clusters and so can only aim at the fraction.
+# Every one of those cases has to be *recorded*, because a run configured at 80/20
+# that quietly held out 35% is a run whose test score is not the one you asked for.
+DEFAULT_TEST_SIZE = 0.2
+MIN_TEST_SIZE = 0.05
+MAX_TEST_SIZE = 0.5
+
+
+def honours_test_size(strategy: str) -> bool | str:
+    """True, "approximate", or False - see the note above."""
+    return SPLITS[strategy].get("honours_test_size", True)
+
+
+def apply_test_size(strategy: str, params: dict, test_size: float | None) -> dict:
+    """Put the run's hold-out fraction into one split's parameters.
+
+    A split that cannot follow it is left alone rather than given a number it
+    would ignore: a parameter recorded but not acted on is worse than an absent
+    one, because the manifest then says 0.2 for a split that held out a third.
+    """
+    out = dict(params or {})
+    if test_size is None or honours_test_size(strategy) is False:
+        return out
+    out.setdefault("test_size", float(test_size))
+    return out
+
+
+NO_HOLD_OUT = 0.0
+
+
+def clean_test_size(value, fallback: float = DEFAULT_TEST_SIZE) -> float:
+    """Read a hold-out fraction, refusing sizes that make a test meaningless.
+
+    **Zero is legal and means exactly zero** - 100/0, every molecule used for
+    training and the judgement left to cross-validation. It used to fall outside
+    the bounds and be silently rewritten to 0.2, so a request for no hold-out
+    became an 80/20 one with no record of the substitution.
+
+    Anything else outside 0.05-0.5 still falls back: a hold-out of 90% leaves two
+    training rows, and one of 1% holds out nothing but rounds up to a single
+    molecule, which is a Q² over one point.
+    """
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return float(fallback)
+    if v == 0:
+        return NO_HOLD_OUT
+    if not (MIN_TEST_SIZE <= v <= MAX_TEST_SIZE):
+        return float(fallback)
+    return round(v, 4)
 
 
 def _bin_labels(y: np.ndarray, n_bins: int) -> np.ndarray:
@@ -100,6 +190,85 @@ def ligand_groups(table: pd.DataFrame) -> dict[str, list[int]]:
     return out
 
 
+def check_grouping(train_idx, test_idx, table: pd.DataFrame) -> dict:
+    """Did this split actually keep every ligand on one side?
+
+    Invariant 1 used to be *asserted* rather than checked: five of the seven
+    strategies wrote `grouped_by_ligand = True` as a literal, so the flag said
+    what the code intended rather than what it did, and the interface's own
+    warning - which fires on `grouped_by_ligand is False` - could never appear.
+    A ligand on both sides means the hold-out is partly a memory test, since the
+    two rows carry identical descriptors, and it inflates the score invisibly.
+    This computes the intersection and reports it.
+    """
+    by_ligand = ligand_groups(table)
+    tr, te = set(int(i) for i in train_idx), set(int(i) for i in test_idx)
+    shared = sorted(k for k, rows in by_ligand.items()
+                    if tr.intersection(rows) and te.intersection(rows))
+    return {"grouped_by_ligand": not shared,
+            "n_ligands": len(by_ligand),
+            "ligands_on_both_sides": shared,
+            "n_ligands_on_both_sides": len(shared)}
+
+
+def kennard_stone_order(M: np.ndarray) -> list[int]:
+    """Molecules ordered by Kennard-Stone: the maximin greedy walk.
+
+    Start from the two furthest-apart molecules, then repeatedly add the one whose
+    *nearest* already-chosen neighbour is *furthest* away. The prefix of any length
+    is therefore a maximally spread subset, which is what makes one function serve
+    every hold-out fraction.
+
+    `M` must already be standardised. Kennard-Stone is a Euclidean-distance method,
+    so on raw descriptors the column measured in the largest units decides the
+    answer on its own - the same reason ridge, kNN and a Gaussian process are marked
+    `needs_scaling` in `modeling.MODELS`. Here the standardisation is part of the
+    algorithm rather than a preprocessing choice, so it happens inside.
+
+    Deterministic. No seed, no tie-breaking randomness: `np.argmax` takes the first
+    maximum, so the same matrix always gives the same order.
+    """
+    n = len(M)
+    if n < 2:
+        return list(range(n))
+    # squared Euclidean is monotone in Euclidean, so maximin is unchanged and the
+    # square root is a waste on an n x n matrix
+    d = ((M[:, None, :] - M[None, :, :]) ** 2).sum(-1)
+    i, j = np.unravel_index(int(np.argmax(d)), d.shape)
+    order = [int(i), int(j)]
+    remaining = set(range(n)) - set(order)
+    while remaining:
+        nxt = max(remaining, key=lambda k: (float(d[k, order].min()), -k))
+        order.append(int(nxt))
+        remaining.discard(nxt)
+    return order
+
+
+def _standardised_by_molecule(X: np.ndarray, by_ligand: dict) -> tuple[np.ndarray, list]:
+    """One standardised descriptor row per molecule, in first-seen order.
+
+    A molecule's replicate rows carry identical descriptors, so the mean over them
+    *is* that row; `nanmean` is used only so a partly-missing column does not poison
+    the whole molecule. A remaining NaN becomes 0 after standardising, i.e. the
+    column mean, which is the least-informative value it could take rather than a
+    number that drags the molecule to an edge of the space.
+    """
+    keys = list(by_ligand)
+    # `nanmean` of an all-NaN column warns; the NaN it returns is exactly what the
+    # mean-substitution below wants, so the warning is noise rather than a signal.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        M = np.vstack([np.nanmean(np.atleast_2d(X[by_ligand[k]]), axis=0)
+                       for k in keys])
+        mu = np.nanmean(M, axis=0)
+        sd = np.nanstd(M, axis=0)
+    mu = np.where(np.isnan(mu), 0.0, mu)      # a wholly-absent column contributes
+    sd = np.where(np.isnan(sd), 0.0, sd)      # nothing to the distance
+    M = np.where(np.isnan(M), mu, M)
+    M = (M - mu) / np.where(sd < 1e-12, 1.0, sd)
+    return np.nan_to_num(M), keys
+
+
 def make_split(strategy: str, params: dict, table: pd.DataFrame,
                X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
     """Return (train_idx, test_idx, record)."""
@@ -109,8 +278,20 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
     idx = np.arange(n)
     record: dict = {"strategy": strategy, "params": cfg, "n_total": n}
 
-    if strategy == "all_train":
+    # A hold-out of exactly zero means zero, for every strategy. Each of the
+    # fraction-honouring branches below computes `max(1, round(f * n))`, so a zero
+    # would have held out one whole molecule - and for `y_equidistant` that is the
+    # single most extreme one, whose Q² is a statistic over one point.
+    if strategy == "all_train" or float(cfg.get("test_size", -1)) == 0:
         train, test = idx, np.array([], dtype=int)
+        if strategy != "all_train":
+            record["no_hold_out"] = True
+            record["note"] = (
+                f"'{strategy}' was asked for a 100/0 split, so there is no "
+                f"hold-out and the strategy has nothing to do. Every molecule is "
+                f"in the training set and the only evidence is the "
+                f"cross-validation and the y-randomisation p-value; the external "
+                f"check is skipped rather than passed.")
 
     elif strategy == "random":
         # By ligand, not by row. Row-wise sampling puts the same ligand - with
@@ -127,7 +308,6 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         test = np.array(sorted(picked), dtype=int)
         train = np.setdiff1d(idx, test)
         record["n_ligands"] = len(by_ligand)
-        record["grouped_by_ligand"] = True
 
     elif strategy == "y_equidistant":
         # BUNNY SI 6.1.2, on ligands rather than rows: order by outcome, then
@@ -160,7 +340,6 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         record["n_test_ligands"] = len(taken)
         record["requested_test_size"] = cfg["test_size"]
         record["n_ligands"] = len(by_ligand)
-        record["grouped_by_ligand"] = True
         held = np.array([float(np.mean(y[by_ligand[l]])) for l in taken])
         if len(held):
             record["held_out_outcome_range"] = [round(float(held.min()), 4),
@@ -193,7 +372,34 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         record["bins"] = {int(l): int((labels == l).sum()) for l in np.unique(labels)}
         record["requested_test_size"] = cfg["test_size"]
         record["n_ligands"] = len(by_ligand)
-        record["grouped_by_ligand"] = True
+
+    elif strategy == "kennard_stone":
+        # Molecules, not rows: replicate rows of one molecule sit at distance zero
+        # from each other, so a row-wise walk would spend its first picks on
+        # duplicates and then be refused by the grouping check at the end.
+        by_ligand = ligand_groups(table)
+        M, keys = _standardised_by_molecule(X, by_ligand)
+        order = kennard_stone_order(M)
+        n_train_ligands = max(2, len(keys) - max(
+            1, int(round(cfg["test_size"] * len(keys)))))
+        chosen = order[:n_train_ligands]
+        train = np.array(sorted(i for k in chosen for i in by_ligand[keys[k]]),
+                         dtype=int)
+        test = np.setdiff1d(idx, train)
+        record["n_train_ligands"] = len(chosen)
+        record["n_test_ligands"] = len(keys) - len(chosen)
+        record["deterministic"] = True
+        record["standardised"] = True
+        record["note"] = (
+            "The training set is maximally spread in descriptor space and the "
+            "hold-out lies inside it, so this measures interpolation among the "
+            "ligands you have - not extrapolation to new families, which is what "
+            "the scaffold split asks. Descriptors are standardised first, because "
+            "Kennard-Stone is a Euclidean-distance method and on raw values the "
+            "descriptor in the largest units would decide the split alone. It sees "
+            "the descriptor values of the molecules it holds out - that is inherent "
+            "to a design-space method - but never the outcome, so it cannot "
+            "manufacture a correlation.")
 
     elif strategy == "scaffold":
         scaffolds = [chem.murcko_scaffold(s) for s in table["ligand_smiles"]]
@@ -204,7 +410,6 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         train, test, note = _group_holdout(groups, n, float(cfg["test_size"]), rng,
                                           by_ligand)
         record["n_ligands"] = len(by_ligand)
-        record["grouped_by_ligand"] = True
         record["n_scaffolds"] = len(groups)
         record["rdkit_used"] = chem.rdkit_available()
         record["largest_scaffold_share"] = round(
@@ -228,7 +433,6 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
                                           by_ligand)
         record["cluster_sizes"] = {k: len(v) for k, v in groups.items()}
         record["n_ligands"] = len(by_ligand)
-        record["grouped_by_ligand"] = True
         if note:
             record["fallback"] = note
 
@@ -244,11 +448,9 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
         test = idx[vals == held]
         train = idx[vals != held]
         record["group_column"], record["held_out_value"] = col, held
-        by_ligand = ligand_groups(table)
-        shared = sorted(k for k, rows in by_ligand.items()
-                        if set(rows) & set(test.tolist()) and set(rows) & set(train.tolist()))
-        record["grouped_by_ligand"] = not shared
-        record["ligands_on_both_sides"] = shared
+        # The overlap is computed for every strategy below; this is the one where
+        # it is *expected*, so the warning is written rather than raised.
+        shared = check_grouping(train, test, table)["ligands_on_both_sides"]
         if shared:
             # Deliberate for leave-one-reaction-out - the question is whether one
             # reaction predicts another for the *same* ligand - but it is still a
@@ -265,6 +467,63 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
 
     record.update(n_train=int(len(train)), n_test=int(len(test)),
                   train_index=train.tolist(), test_index=test.tolist())
+
+    # Invariant 1, verified rather than asserted. Five strategies used to write
+    # `grouped_by_ligand = True` as a literal - correct in the happy path, but it
+    # meant nothing checked, the interface's own warning could never fire, and
+    # `_group_holdout`'s row-wise last resort would have contradicted it in
+    # silence. A ligand on both sides is a bug everywhere except
+    # `leave_group_out`, where it is the question being asked, so everywhere else
+    # refuses rather than recording it.
+    record.update(check_grouping(train, test, table))
+    if record["ligands_on_both_sides"] and strategy != "leave_group_out":
+        names = record["ligands_on_both_sides"]
+        raise ValueError(
+            f"Split '{strategy}' put {len(names)} ligand(s) on both sides of the "
+            f"hold-out: {', '.join(names[:3])}"
+            f"{' and others' if len(names) > 3 else ''}. Those rows carry "
+            f"identical descriptors, so the hold-out score would be partly a "
+            f"memory test. This is a bug in the split, not in your data - please "
+            f"report it with the run id.")
+
+    # What was asked for against what came out. A fraction is a request, and three
+    # of these strategies cannot act on it at all; saying so here is the only place
+    # the difference is visible after the fact.
+    follows = honours_test_size(strategy)
+    got = len(test) / n
+    record["honours_test_size"] = follows
+    record["achieved_test_fraction"] = round(got, 4)
+    if follows is False:
+        why = SPLITS[strategy].get("test_size_note", "its size is not a fraction")
+        record["requested_test_size"] = None
+        # the bare reason as well as the whole sentence: the interface already
+        # shows the split's label beside it, and repeating it reads as a stutter
+        record["test_size_reason"] = why
+        record["test_size_note"] = (
+            f"{SPLITS[strategy]['label']} ignores the hold-out fraction because "
+            f"{why}. It held out {len(test)} of {n} rows ({100 * got:.0f}%).")
+    else:
+        asked = float(cfg["test_size"])
+        record["requested_test_size"] = asked
+        if abs(got - asked) > 0.02:
+            record["test_size_reason"] = (
+                "whole scaffolds or clusters move together"
+                if follows == "approximate"
+                else "whole ligands move together and the training set is never "
+                     "left below 5 rows")
+            # From the registry, not guessed from the category: with more than
+            # one "approximate" strategy, a hard-coded reason is wrong for all
+            # but the one it was written for.
+            because = SPLITS[strategy].get("test_size_note") or (
+                "whole molecules move together"
+                if follows == "approximate"
+                else "whole molecules move together and the training set is "
+                     "never left below 5 rows")
+            record["test_size_note"] = (
+                f"Asked for {100 * asked:.0f}% held out, got {100 * got:.0f}% "
+                f"({len(test)} of {n} rows): {because}, so the fraction is a "
+                f"target rather than a guarantee.")
+
     if len(train) < 5:
         raise ValueError(f"Split '{strategy}' leaves only {len(train)} training rows")
     return train, test, record
@@ -347,7 +606,7 @@ PREPROCESSING: dict[str, dict] = {
         "label": "Standard (recommended)",
         "description": "Drop constant descriptors, drop one of each pair correlated "
                        "above 0.95, then z-score.",
-        "default": True,
+        "default": True, "scales": True,
         "steps": [{"op": "drop_constant"},
                   {"op": "drop_correlated", "threshold": 0.95},
                   {"op": "scale", "method": "zscore"}],
@@ -355,14 +614,14 @@ PREPROCESSING: dict[str, dict] = {
     "minimal": {
         "label": "Minimal",
         "description": "Drop constant descriptors and z-score. Keeps correlated pairs.",
-        "default": False,
+        "default": False, "scales": True,
         "steps": [{"op": "drop_constant"}, {"op": "scale", "method": "zscore"}],
     },
     "strict_pruning": {
         "label": "Strict pruning",
         "description": "Also drop pairs correlated above 0.85. Fewer, less redundant "
                        "descriptors - better for interpretable linear models.",
-        "default": False,
+        "default": False, "scales": True,
         "steps": [{"op": "drop_constant"},
                   {"op": "drop_correlated", "threshold": 0.85},
                   {"op": "scale", "method": "zscore"}],
@@ -370,18 +629,51 @@ PREPROCESSING: dict[str, dict] = {
     "robust": {
         "label": "Robust to outliers",
         "description": "Median / interquartile scaling instead of mean / std.",
-        "default": False,
+        "default": False, "scales": True,
         "steps": [{"op": "drop_constant"},
                   {"op": "drop_correlated", "threshold": 0.95},
                   {"op": "scale", "method": "robust"}],
     },
     "raw": {
         "label": "No preprocessing",
-        "description": "Pass descriptors through untouched (tree models do not need scaling).",
-        "default": False,
+        "description": "Pass descriptors through untouched. Only for tree models: a "
+                       "penalty, a distance or a kernel computed on unscaled "
+                       "descriptors is a different model, so pairing this with "
+                       "ridge, LASSO, PLS, kNN, SVR or a Gaussian process is "
+                       "refused rather than scored.",
+        "default": False, "scales": False,
         "steps": [{"op": "drop_constant"}],
     },
 }
+
+
+def recipe_scales(key: str) -> bool:
+    """Does this recipe put every descriptor on one scale?
+
+    Read from the steps rather than from a flag where possible, so a recipe added
+    later cannot claim to scale without a scaling step. The flag is the label.
+    """
+    steps = PREPROCESSING[key].get("steps") or []
+    return any(st.get("op") == "scale" for st in steps)
+
+
+def unscaled_combinations(preprocessing_keys, model_keys) -> list[dict]:
+    """Recipe/model pairs where the model needs scaling and the recipe gives none.
+
+    Returned rather than raised, so the caller decides: the interface warns while
+    the boxes are still being ticked, and `pipeline.run` refuses, because by then
+    the only alternative is a number that looks like a model score and is not one.
+    """
+    from . import modeling
+    out = []
+    for pk in preprocessing_keys:
+        if pk not in PREPROCESSING or recipe_scales(pk):
+            continue
+        for mk in modeling.unscaled_models(model_keys):
+            out.append({"preprocessing": pk, "model": mk,
+                        "preprocessing_label": PREPROCESSING[pk]["label"],
+                        "model_label": modeling.MODELS[mk]["label"]})
+    return out
 
 
 class Preprocessor:
@@ -517,7 +809,8 @@ class Preprocessor:
         out = df.reindex(columns=cols)
         out = out.fillna(self.medians.reindex(cols)).fillna(0.0)
         if self.centre_all is not None:
-            out = (out - self.centre_all.reindex(cols)) / self.spread_all.reindex(cols)
+            out = ((out - self.centre_all.reindex(cols))
+                   / self.spread_all.reindex(cols))
         return out.astype(float)
 
 
@@ -529,12 +822,27 @@ SELECTORS: dict[str, dict] = {
         "label": "Use all descriptors",
         "description": "No selection. Fine for tree and kernel models.",
         "default": False,
+        "kind": "none", "supervised": False,
         "params": {},
     },
+    # A *filter*: it ranks descriptors one at a time and cuts, without consulting
+    # the model. That makes it look like preprocessing, and it is not, because it
+    # looks at the outcome - which is exactly what decides where it has to live.
+    # An unsupervised step can be fitted once over the whole table (`prefilter`)
+    # because it cannot manufacture a correlation; this one can, so it is refitted
+    # inside every fold like every other selector. Ranking on all the rows and
+    # then cross-validating was worth a median CV R2 of +0.66 on a *shuffled*
+    # outcome, against -3.59 nested.
     "correlation_top_k": {
-        "label": "Top-k by correlation",
-        "description": "Rank descriptors by |correlation| with the outcome and keep the best k.",
+        "label": "Top-k by correlation with the outcome",
+        "description": "Rank descriptors by |correlation| with the outcome and keep "
+                       "the best k. A filter, not preprocessing: it uses your ee or "
+                       "yield, so it is refitted inside every cross-validation fold "
+                       "and the k it keeps can differ from fold to fold. Univariate, "
+                       "so it cannot see a descriptor that only matters in "
+                       "combination with another.",
         "default": True,
+        "kind": "filter", "supervised": True,
         "params": {"k": 8},
     },
     "forward_bic": {
@@ -542,6 +850,7 @@ SELECTORS: dict[str, dict] = {
         "description": "Add descriptors one at a time while the Bayesian information "
                        "criterion improves. Yields small, defensible linear models.",
         "default": True,
+        "kind": "wrapper", "supervised": True,
         "params": {"max_features": 6},
     },
     "lasso": {
@@ -549,6 +858,10 @@ SELECTORS: dict[str, dict] = {
         "description": "Keep descriptors with non-zero LASSO coefficients "
                        "(penalty chosen by cross-validation).",
         "default": False,
+        # Embedded, not a search: one penalised fit ranks every descriptor at
+        # once. It sees them jointly, unlike a univariate filter, but it does not
+        # try subsets the way forward-BIC and the stepwise search do.
+        "kind": "embedded", "supervised": True,
         "params": {"max_features": 12},
     },
     "random_forest": {
@@ -556,6 +869,7 @@ SELECTORS: dict[str, dict] = {
         "description": "Keep the k most important descriptors according to a forest. "
                        "Catches non-linear relevance.",
         "default": False,
+        "kind": "embedded", "supervised": True,
         "params": {"k": 10},
     },
     "mutual_info": {
@@ -563,7 +877,24 @@ SELECTORS: dict[str, dict] = {
         "description": "Rank by mutual information with the outcome; captures "
                        "monotone and non-monotone dependence.",
         "default": False,
+        "kind": "filter", "supervised": True,
         "params": {"k": 10},
+    },
+    # The protocol this literature publishes, and the only selector here that
+    # returns an *ensemble* of comparable models rather than one list.
+    "stepwise_bidirectional": {
+        "label": "Bidirectional stepwise MVLR, Sigman-style",
+        "description": "Search small linear models by adding and removing terms, "
+                       "scored by leave-one-out Q2, refusing any model whose own "
+                       "descriptors are collinear beyond R2 = 0.5. Reports the top "
+                       "ten comparable models, because a descriptor appearing in "
+                       "most of them is a finding and one appearing in a single "
+                       "model is a coincidence. Slower than the other selectors - "
+                       "prune the descriptor table with the first pass first.",
+        "default": False,
+        "kind": "wrapper", "supervised": True,
+        "params": {"max_terms": 3, "n_candidates": 30,
+                   "collinearity_limit": 0.5, "prescreen_to": 120},
     },
     # The chemist's own hypothesis, stated in advance. Not a search, so nothing
     # here can overfit by selection: whatever the p-value comes out as, it is
@@ -575,6 +906,7 @@ SELECTORS: dict[str, dict] = {
                        "mode where the cross-validated number means what it says. "
                        "Use it to test a hypothesis you had before seeing the fit.",
         "default": False,
+        "kind": "manual", "supervised": False,
         "params": {"features": []},
     },
 }
@@ -609,8 +941,19 @@ def descriptor_cap(n_train: int, requested: int | None = None) -> tuple[int, str
 
 def select_features(method: str, params: dict, Xtr: pd.DataFrame,
                     ytr: np.ndarray,
-                    max_descriptors: int | None = None) -> tuple[list[str], dict]:
-    """Return (chosen columns, record with the score of every candidate)."""
+                    max_descriptors: int | None = None,
+                    groups=None) -> tuple[list[str], dict]:
+    """Return (chosen columns, record with the score of every candidate).
+
+    `groups` is the molecule identity of each training row. Only
+    `stepwise_bidirectional` uses it, and it needs it: its criterion is a
+    closed-form leave-one-out from the hat matrix, which is row-wise by
+    construction, so with replicates kept it would fit on a molecule's twin while
+    predicting it. Given the groups it collapses to one row per molecule with the
+    mean outcome and weight = the row count, which makes the same closed form
+    exactly leave-one-molecule-out. Every other selector is unaffected: they are
+    refitted inside folds that are already grouped by molecule.
+    """
     cfg = {**SELECTORS[method]["params"], **(params or {})}
     cols = list(Xtr.columns)
     A = Xtr.to_numpy(float)
@@ -653,6 +996,74 @@ def select_features(method: str, params: dict, Xtr: pd.DataFrame,
         mi = mutual_info_regression(A, ytr, random_state=0)
         scores = {c: float(v) for c, v in zip(cols, mi)}
         chosen = sorted(cols, key=lambda c: -scores[c])[:min(int(cfg["k"]), len(cols))]
+
+    elif method == "stepwise_bidirectional":
+        from . import sparse_mlr
+        r_all = {c: abs(_pearson(A[:, j], ytr)) for j, c in enumerate(cols)}
+        pool = cols
+        prescreen = cfg.get("prescreen_to")
+        if prescreen and len(cols) > int(prescreen):
+            # A count, not a threshold on |r|, and deliberately so: the surviving
+            # count from a threshold depends on the dataset, so it would bound the
+            # runtime not at all - and this selector's cost is quadratic in the
+            # pool. What the threshold *looks* like it means is also not what it
+            # means on 13 rows, which is why the null value is reported beside it.
+            pool = sorted(cols, key=lambda c: -r_all[c])[:int(prescreen)]
+            record["prescreened_to"] = len(pool)
+            record["prescreen_r_at_the_cut"] = round(r_all[pool[-1]], 4)
+            record["prescreen_r_null_95"] = _null_r_95(len(ytr))
+            record["prescreen_note"] = (
+                f"The pool of {len(cols)} exceeded {int(prescreen)}, so the search "
+                f"saw the {len(pool)} descriptors best correlated with the outcome "
+                f"on these training rows. |r| at the cut was "
+                f"{record['prescreen_r_at_the_cut']}, against "
+                f"{record['prescreen_r_null_95']} expected by chance alone at the "
+                f"95th percentile on {len(ytr)} rows - so descriptors near the cut "
+                f"are not distinguishable from noise, and any that matter only in "
+                f"combination with another were discarded regardless. Prune the "
+                f"descriptor table with the unsupervised first pass instead and "
+                f"this never fires.")
+        idx = [cols.index(c) for c in pool]
+        A_sel, y_sel, w_sel = A[:, idx], ytr, None
+        if groups is not None and len(set(np.asarray(groups).tolist())) < len(ytr):
+            A_sel, y_sel, w_sel, collapse = sparse_mlr.collapse_replicates(
+                A[:, idx], ytr, groups)
+            record["collapsed_replicates"] = collapse
+        res = sparse_mlr.search(
+            A_sel, y_sel, feature_names=pool,
+            max_terms=min(int(cfg["max_terms"]), cap, len(pool)),
+            collinearity_limit=float(cfg["collinearity_limit"]),
+            criterion="press", n_candidates=int(cfg["n_candidates"]),
+            top_n=10, weights=w_sel)
+        if not res["models"]:
+            raise ValueError(
+                f"Bidirectional stepwise found no usable model among "
+                f"{len(pool)} descriptors on {len(y_sel)} training "
+                f"{'molecules' if w_sel is not None else 'rows'}: "
+                f"{res['n_blocked_by_collinearity']} candidate models were "
+                f"refused for internal collinearity above R2 "
+                f"{cfg['collinearity_limit']} and "
+                f"{res.get('n_discarded_as_degenerate', 0)} were degenerate. "
+                f"Raise the collinearity limit, or use a preprocessing recipe "
+                f"that prunes near-duplicates.")
+        chosen = list(res["models"][0]["features"])
+        scores = {c: r_all[c] for c in pool}
+        # The ensemble, not just the winner: this is the whole reason to use this
+        # selector rather than forward-BIC.
+        record["ensemble"] = [
+            {"rank": m["rank"], "features": m["features"],
+             "equation": m["equation"], "q2_loo": m.get("q2_loo"),
+             "r2_train": m.get("r2_train")} for m in res["models"]]
+        record["descriptor_frequency"] = res["descriptor_frequency"]
+        record["n_blocked_by_collinearity"] = res["n_blocked_by_collinearity"]
+        record["n_candidates_evaluated"] = res["n_candidates_evaluated"]
+        record["criterion"] = res["criterion"]
+        record["beam_width"] = res["beam_width"]
+        # True on this path always - `criterion="press"` and no validation block -
+        # but it was not written down anywhere a reader could check.
+        record["gap_penalty_applied"] = res["gap_penalty_applied"]
+        record["weighted"] = res["weighted"]
+        record["protocol"] = res["protocol"]
 
     elif method == "manual":
         asked = [str(c) for c in (cfg.get("features") or [])]
@@ -720,6 +1131,24 @@ def select_features(method: str, params: dict, Xtr: pd.DataFrame,
     return chosen, record
 
 
+def _null_r_95(n_rows: int) -> float | None:
+    """The |r| a descriptor reaches by chance alone, 95th percentile.
+
+    Reported next to any supervised |r| cut, because the number people expect a
+    correlation threshold to mean is not what it means on a small table: with 13
+    rows, chance alone clears |r| = 0.55, so a cut at 0.3 admits noise wholesale
+    and a cut at 0.55 still admits one descriptor in twenty.
+    """
+    if n_rows < 4:
+        return None
+    try:
+        from scipy import stats
+    except ImportError:
+        return None
+    t = float(stats.t.ppf(0.975, n_rows - 2))
+    return round((t ** 2 / (t ** 2 + n_rows - 2)) ** 0.5, 3)
+
+
 def _pearson(x: np.ndarray, y: np.ndarray) -> float:
     sx, sy = x.std(), y.std()
     if sx < 1e-12 or sy < 1e-12:
@@ -785,11 +1214,25 @@ def catalog() -> dict:
         return [{"key": k, "label": v["label"], "description": v["description"],
                  "default": v.get("default", False),
                  "params": v.get("params", {}),
+                 # The interface has to say which splits can follow the run's
+                 # hold-out fraction, or the box asking for 80/20 is a promise
+                 # three of these strategies do not keep.
+                 "honours_test_size": v.get("honours_test_size", True),
+                 "test_size_note": v.get("test_size_note"),
+                 "needs_scaling": v.get("needs_scaling"),
+                 "scales": v.get("scales"),
+                 # Filter (rank then cut) or wrapper (search using the model), and
+                 # whether it sees the outcome. The second decides where the step
+                 # has to live: supervised means inside every fold.
+                 "kind": v.get("kind"),
+                 "supervised": v.get("supervised"),
                  "steps": v.get("steps")} for k, v in reg.items()]
 
     return {"splits": pack(SPLITS),
             "preprocessing": pack(PREPROCESSING),
-            "selection": pack(SELECTORS)}
+            "selection": pack(SELECTORS),
+            "test_size": {"default": DEFAULT_TEST_SIZE,
+                          "min": MIN_TEST_SIZE, "max": MAX_TEST_SIZE}}
 
 
 def default_workflows() -> list[dict]:

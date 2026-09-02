@@ -20,6 +20,43 @@ async function api(path, opts = {}) {
 const post = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || {}) });
 const num = (v, d = 3) => (v === null || v === undefined ? "-" : Number(v).toFixed(d));
 
+/* Outcome names as a chemist writes them. "ddg" is a column name; the thing it
+   holds is a free energy in kcal/mol, and labelling axes and table headers with
+   the column name made the recommended target look like an implementation
+   detail. */
+/* The two cross-validated numbers, explained once. Both used to live only in
+   ModelCard tooltips and were hand-copied into ResultsTable's headers, so they
+   could drift apart; and both stated the conclusion without the arithmetic. */
+const CV_NESTED_TIP =
+  "Nested, out-of-fold R2. Folds hold out whole ligands and are balanced on the " +
+  "outcome. Inside each fold the preprocessing AND the descriptor selection are " +
+  "refitted on that fold's training rows only; the held-out fold is then " +
+  "predicted. The predictions are pooled - one per training row - and R2 is " +
+  "computed ONCE over that pooled vector, 1 - sum(y - yhat)^2 / sum(y - ybar)^2, " +
+  "not averaged across folds. The whole thing repeats over several fold " +
+  "assignments and the headline is their mean, with the spread shown as +/-.";
+const CV_OUTSIDE_TIP =
+  "The same folds, seeds and repeats, with one difference: the descriptors were " +
+  "chosen using EVERY training row before the loop started. That is the number " +
+  "this app used to report and the number most published CV figures are. The gap " +
+  "is the cost of the shortcut - worth +0.10 on a real 13-ligand run, and it " +
+  "lifted a SHUFFLED outcome to a median CV R2 of +0.66 against -3.59 nested. " +
+  "Which is why 0.98 was never a predictive accuracy.";
+const CV_OPTIMISED_TIP =
+  "Descriptor swapping searched many combinations judged BY this very number, " +
+  "from outside the cross-validation loop, so it is the maximum of many " +
+  "correlated estimates rather than an estimate. It is shown because it belongs " +
+  "to the model that was actually kept, saved and screened - the verdict beside " +
+  "it uses it too - but judge the model on the hold-out and the p-value.";
+
+const OUTCOME_LABELS = {
+  ee: "ee (%)",
+  yield: "yield (%)",
+  ddg: "\u0394\u0394G\u2021 (kcal/mol)",
+};
+const outcomeLabel = (o) => OUTCOME_LABELS[o] || o || "outcome";
+const outcomeShort = (o) => (o === "ddg" ? "\u0394\u0394G\u2021" : o);
+
 /* --------------------------------------------------------------- widgets --- */
 
 /* A structure beside its SMILES. A pasted-in wrong ligand or a stereocentre
@@ -121,6 +158,16 @@ function BokehBox({ path, body, caption, reloadKey, payload }) {
           using {state.payload.descriptors.length} descriptor(s) from the model;
           the {state.payload.n_candidates} library candidates are pushed through it.
           A candidate far from the squares is a ligand the model must extrapolate to.
+          {state.payload.colour_range &&
+            ` Colour spans ${state.payload.coloured_by} ` +
+            `${state.payload.colour_range[0]} to ${state.payload.colour_range[1]}.`}
+        </div>}
+      {/* Never let a capped map read as the whole library. */}
+      {state.payload && state.payload.omitted_note &&
+        <div className="issue info" style={{ marginTop: 6 }}>
+          <b>{state.payload.n_candidates_omitted} candidate(s) are not on this
+            map.</b>
+          <div className="fix">{state.payload.omitted_note}</div>
         </div>}
     </div>
   );
@@ -288,6 +335,8 @@ function StepData({ session, setSession, setError }) {
   const [busy, setBusy] = useState(false);
   const [map, setMap] = useState(session ? { ...session.mapping } : null);
   const [policy, setPolicy] = useState("mean");
+  const [project, setProject] = useState("");
+  const [renaming, setRenaming] = useState(false);
   const fileRef = useRef();
 
   /* Re-reading the file at a different header row re-detects the columns, so the
@@ -302,6 +351,7 @@ function StepData({ session, setSession, setError }) {
     setBusy(true); setError(null);
     try {
       const fd = new FormData(); fd.append("file", file);
+      if (project.trim()) fd.append("project_name", project.trim());
       const s = await api("/api/upload", { method: "POST", body: fd });
       setMap({ ...s.mapping }); setSession(s);
     } catch (e) { setError(e.message); } finally { setBusy(false); }
@@ -321,6 +371,18 @@ function StepData({ session, setSession, setError }) {
       <p className="hint">An Excel or CSV file with one row per experiment. It needs a
         column of ligand SMILES; yield and ee columns are found automatically if present.
         A table of ligands only is fine too - you can screen those with a saved model.</p>
+      <div style={{ marginBottom: 14 }}>
+        <label className="field">Name this project</label>
+        <input type="text" style={{ minWidth: 340 }}
+          placeholder="e.g. Ni hydride, Case Study I"
+          value={project} onChange={e => setProject(e.target.value)} />
+        <div className="muted" style={{ marginTop: 4 }}>
+          Every run from this file is filed under this name, so the library lists
+          what a run was <i>for</i> rather than an id like
+          {" "}<code>run-20260827-150641</code>. Leave it blank and the filename is
+          used; you can rename it at any time.
+        </div>
+      </div>
       <div className={`drop ${over ? "over" : ""}`}
            onClick={() => fileRef.current.click()}
            onDragOver={e => { e.preventDefault(); setOver(true); }}
@@ -353,8 +415,27 @@ function StepData({ session, setSession, setError }) {
       <div className="card">
         <div className="spread">
           <div>
-            <h2>{session.file.original_name}</h2>
-            <p className="hint">{session.file.n_rows} rows, {session.file.n_columns} columns
+            {renaming
+              ? <div className="row" style={{ marginBottom: 6 }}>
+                  <input type="text" autoFocus style={{ minWidth: 300 }}
+                    defaultValue={session.project_name || ""}
+                    onKeyDown={async (e) => {
+                      if (e.key !== "Enter") return;
+                      try {
+                        setSession(await post(
+                          `/api/sessions/${session.session_id}/project-name`,
+                          { project_name: e.target.value }));
+                        setRenaming(false);
+                      } catch (err) { setError(err.message); }
+                    }} />
+                  <span className="muted">press Enter to save</span>
+                  <button className="link" onClick={() => setRenaming(false)}>cancel</button>
+                </div>
+              : <h2>{session.project_name || session.file.original_name}{" "}
+                  <button className="link" style={{ fontSize: 13, fontWeight: 400 }}
+                    onClick={() => setRenaming(true)}>rename</button></h2>}
+            <p className="hint">{session.file.original_name}{" - "}
+              {session.file.n_rows} rows, {session.file.n_columns} columns
               {session.file.sheet_used ? ` - sheet "${session.file.sheet_used}"` : ""}
               {` - names from row ${(session.file.header_row || 0) + 1}`}
               {" - fingerprint "}{session.file.sha256_16}</p>
@@ -583,9 +664,11 @@ function BatchReport({ r }) {
    correlation threshold a decision rather than a convention. On BUNNY the count
    falls 512 -> 125 -> 38 across 0.2 of threshold, so picking 0.95 "because that
    is what people use" is picking a descriptor count blind. */
-function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError }) {
+function PrefilterPanel({ session, featureSets, drop, dropCols, spec, setSpec,
+                         setError }) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [typed, setTyped] = useState(null);   // what is in the box mid-edit
   const pf = spec.prefilter || null;
   const on = !!pf;
   const corr = pf ? pf.max_correlation : 0.95;
@@ -596,6 +679,8 @@ function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError })
     try {
       setData(await post(`/api/sessions/${session.session_id}/prefilter`, {
         feature_sets: featureSets, drop_incomplete: drop,
+      drop_incomplete_columns: !!dropCols,
+        drop_incomplete_columns: !!dropCols,
         min_variance: (over && over.min_variance) ?? minVar,
         max_correlation: (over && over.max_correlation) ?? corr,
       }));
@@ -605,7 +690,31 @@ function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError })
   const setPf = (patch) => setSpec({ ...spec,
     prefilter: { min_variance: minVar, max_correlation: corr, ...patch } });
 
+  /* One threshold, three controls: the slider, the box and the plot. Whichever
+     is used, the same function runs, so they cannot drift apart - which is how
+     the plot came to be showing a different number from the control beside it. */
+  const choose = (value, recount) => {
+    const v = Math.min(1, Math.max(0.5, Math.round(value * 1000) / 1000));
+    setTyped(null);
+    setPf({ max_correlation: v });
+    if (recount) load({ max_correlation: v });
+    return v;
+  };
+
+  /* The embedded Bokeh script dispatches this on a tap; there is no Python
+     callback to hook, because the figure is served as a script fragment. */
+  useEffect(() => {
+    if (!on) return;
+    const onTap = (e) => choose(e.detail, true);
+    window.addEventListener("prefilter-threshold", onTap);
+    return () => window.removeEventListener("prefilter-threshold", onTap);
+  }, [on, corr, minVar, featureSets.join("|"), drop, dropCols]);
+
   if (!featureSets.length) return null;
+  const shownCorr = data && data.chosen !== null && data.chosen !== undefined
+    ? data.chosen : null;
+  const stale = shownCorr !== null && Math.abs(shownCorr - corr) > 1e-9;
+
   return (
     <div className="card">
       <div className="spread">
@@ -629,14 +738,31 @@ function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError })
       {on && <>
         <div className="row" style={{ marginTop: 12, alignItems: "flex-end" }}>
           <div style={{ flex: 1, minWidth: 260 }}>
-            <label className="field">Drop descriptors correlated above |r| ={" "}
-              {Number(corr).toFixed(3)}</label>
-            <input type="range" min="0.50" max="1.00" step="0.005" value={corr}
+            <label className="field">Drop descriptors correlated above |r|</label>
+            {/* step 0.001, so the slider can show exactly what the box holds and
+                what a click on the plot returned. At 0.005 a click at 0.631 left
+                the slider reading 0.63 beside a box reading 0.631 - the same
+                class of disagreement this panel exists to have fixed. */}
+            <input type="range" min="0.50" max="1.00" step="0.001" value={corr}
               style={{ width: "100%" }}
-              onChange={e => setPf({ max_correlation: +e.target.value })}
-              onMouseUp={e => load({ max_correlation: +e.target.value })}
-              onTouchEnd={e => load({ max_correlation: +e.target.value })} />
-            <div className="muted">Independence required: {(1 - corr).toFixed(3)}</div>
+              onChange={e => choose(+e.target.value, false)}
+              onMouseUp={e => choose(+e.target.value, true)}
+              onKeyUp={e => choose(+e.target.value, true)}
+              onTouchEnd={e => choose(+e.target.value, true)} />
+            <div className="muted">Independence required: {(1 - corr).toFixed(3)}.
+              Click a point on the curve to set this, or type it.</div>
+          </div>
+          <div>
+            <label className="field">|r| threshold</label>
+            <input type="number" min="0.5" max="1" step="0.001"
+              style={{ width: 100 }}
+              value={typed ?? Number(corr).toFixed(3)}
+              onChange={e => setTyped(e.target.value)}
+              onBlur={e => { const v = parseFloat(e.target.value);
+                             if (Number.isFinite(v)) choose(v, true);
+                             else setTyped(null); }}
+              onKeyDown={e => { if (e.key === "Enter") e.target.blur(); }} />
+            <div className="muted">Between 0.5 and 1.</div>
           </div>
           <div>
             <label className="field">Near-zero variance below</label>
@@ -651,6 +777,13 @@ function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError })
           </div>
         </div>
 
+        {/* A count from one threshold shown under a control set to another is the
+            failure this whole panel had; say so rather than showing both. */}
+        {stale && <div className="issue warning" style={{ marginTop: 10 }}>
+          <b>The counts below are for |r| = {shownCorr.toFixed(3)}, not
+            {" "}{Number(corr).toFixed(3)}.</b> Recount to bring them into line.
+        </div>}
+
         {data && data.at_setting && <div className="metrics" style={{ marginTop: 12 }}>
           <div className="metric"><b>{data.at_setting.n_out}</b>
             <span>descriptors kept of {data.at_setting.n_in}</span></div>
@@ -659,11 +792,21 @@ function PrefilterPanel({ session, featureSets, drop, spec, setSpec, setError })
           <div className="metric"><b>{data.at_setting.n_dropped_correlated}</b>
             <span>near-duplicates</span></div>
           <div className="metric"><b>{data.at_setting.n_rows_used}</b>
-            <span>ligands it was computed on</span></div>
+            <span title={"One row per molecule. Both filters are estimates over "
+              + "rows, and a molecule's replicate rows carry identical "
+              + "descriptors - so keeping them would reweight every variance and "
+              + "every correlation toward whichever molecules happened to be "
+              + "repeated, without adding any information about the descriptors."
+              + (data.n_rows > data.n_molecules
+                 ? ` Your table has ${data.n_rows} rows for these `
+                   + `${data.n_molecules} molecules.` : "")}>
+              molecules it was computed on</span></div>
         </div>}
 
         {data && <BokehBox payload={data} />}
-        {data && <p className="muted">The dashed line is your current threshold.
+        {data && <p className="muted">The dashed line and the open circle are your
+          current threshold, and the circle sits on the curve, so the count in it
+          is the count in the boxes above. Click anywhere on the plot to move it.
           Descriptors dropped here are not lost to the run: descriptor swapping
           puts a discarded near-duplicate back if it fits better, which is exactly
           what it is for.</p>}
@@ -676,7 +819,13 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
                         spec, setSpec }) {
   const [sets, setSets] = useState([]);
   const [cov, setCov] = useState(null);
-  const [drop, setDrop] = useState(true);
+  // One exclusive choice, not two booleans: "ligands" drops the ligands with a
+  // gap, "columns" drops the descriptors with a gap and keeps the ligands,
+  // "keep" keeps both and median-fills. Two booleans would allow a state whose
+  // meaning nobody can state.
+  const [gaps, setGaps] = useState("ligands");
+  const drop = gaps === "ligands";
+  const dropCols = gaps === "columns";
   const [vspace, setVspace] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
@@ -687,6 +836,17 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
       .catch(e => setError(e.message));
   }, []);
   useEffect(() => { loadSets(); }, []);
+
+  // Molecules, not rows: the gate exists because you cannot model on too few
+  // distinct structures, and eight rows of four molecules is four molecules.
+  const keptMolecules = !cov ? 0
+    : gaps === "ligands" ? cov.n_molecules_if_dropping_ligands
+    : gaps === "columns" ? cov.n_molecules_if_dropping_columns
+    : cov.n_molecules;
+  const keptRows = !cov ? 0
+    : gaps === "ligands" ? cov.n_ligands_if_dropping_ligands
+    : gaps === "columns" ? cov.n_ligands_if_dropping_columns
+    : cov.n_ligands;
 
   const toggle = (k) => { setCov(null);
     setChosen(chosen.includes(k) ? chosen.filter(x => x !== k) : [...chosen, k]); };
@@ -790,6 +950,7 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
       {batch && <div className="card"><BatchReport r={batch} /></div>}
 
       <PrefilterPanel session={session} featureSets={chosen} drop={drop}
+                      dropCols={dropCols}
         spec={spec} setSpec={setSpec} setError={setError} />
 
       {message && <div className="card"><div className="issue info">
@@ -797,9 +958,21 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
 
       {cov && <div className="card">
         <h2>Coverage</h2>
-        <p className="hint">{cov.n_complete} of {cov.n_ligands} ligands have every
-          descriptor in every set you chose. {cov.total_descriptors} descriptors available
-          in total.</p>
+        <p className="hint">{cov.n_complete_molecules} of {cov.n_molecules}
+          {" "}molecule{cov.n_molecules === 1 ? "" : "s"} have every descriptor in
+          every set you chose
+          {cov.rows_exceed_molecules
+            ? ` (${cov.n_complete} of ${cov.n_rows} rows - replicates are kept, so
+                a molecule counts once here and its rows count once each below)`
+            : ""}.
+          {" "}{cov.total_descriptors} descriptors available in total.
+          {cov.n_cells_missing > 0 && <> Overall <b>{cov.pct_cells_missing}%</b> of
+            the {cov.n_cells.toLocaleString()} descriptor values are missing
+            &mdash; {cov.n_cells_missing_absent_ligands.toLocaleString()} because a
+            ligand is not in the database at all, and
+            {" "}{cov.n_cells_missing_partial_ligands.toLocaleString()} because a
+            descriptor is blank for a ligand that is. Those two need different
+            remedies.</>}</p>
         {Object.entries(cov.per_set).map(([k, v]) => (
           <div key={k} style={{ marginBottom: 12 }}>
             <div className="spread">
@@ -814,11 +987,19 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
                 Request these calculations</button>}
             </div>
             {v.n_partial > 0 && <div className="issue warning" style={{ marginTop: 6 }}>
-              <b>Some descriptors were added to this database after these ligands</b>
-              <div className="fix">Blank for:{" "}
-                {Object.entries(v.blank_columns || {}).map(([c, n]) =>
-                  `${c} (${n} ligands)`).join(", ")}. Only those columns need
-                computing — the rest of each ligand is already done.</div>
+              <b>{v.n_blank_columns} descriptor(s) are blank for some of these
+                ligands</b>
+              {/* Unbounded, this was one comma-joined string; with 48 handed
+                  columns it was already unreadable. */}
+              <div className="fix">Worst:{" "}
+                {Object.entries(v.blank_columns || {}).slice(0, 6).map(([c, n]) =>
+                  `${c} (${n} ligands)`).join(", ")}
+                {v.n_blank_columns > 6
+                  ? `, and ${v.n_blank_columns - 6} more - see below.`
+                  : "."}
+                {" "}Only those columns need computing &mdash; the rest of each
+                ligand is already done, which is why dropping the columns is
+                usually a better trade than dropping the ligands.</div>
             </div>}
             {v.n_missing > 0 && <details>
               <summary>Which ligands are affected</summary>
@@ -837,28 +1018,76 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
           </div>
         ))}
         {cov.n_incomplete > 0 && <>
-          <Pick on={drop} onClick={() => setDrop(!drop)}
-            label={`Drop the ${cov.n_incomplete} ligands that lack descriptors`}
-            desc="Recommended. The alternative is to keep them, and their missing
-                  descriptors are then filled with the training-set median - a made-up
-                  number that the model will treat as a measurement." />
-          {!drop && <div className="issue warning">
+          <h3>What to do about the gaps</h3>
+          <p className="hint">Three things, and they are exclusive. Dropping the
+            <b> descriptors</b> is often the better trade and there used to be no
+            way to ask for it: on these databases the commonest gap is the handed
+            octant and quadrant columns, blank for a ligand that had to be matched
+            to its mirror image &mdash; so a handful of columns costs you whole
+            ligands.</p>
+          <Pick on={gaps === "ligands"} onClick={() => setGaps("ligands")}
+            label={`Drop the ${cov.n_incomplete_molecules} molecule`
+                   + `${cov.n_incomplete_molecules === 1 ? "" : "s"} that lack `
+                   + `descriptors`}
+            meta={`${cov.n_molecules_if_dropping_ligands} molecules`
+                  + (cov.rows_exceed_molecules
+                     ? ` (${cov.n_ligands_if_dropping_ligands} rows)` : "")
+                  + `, ${cov.total_descriptors} descriptors`}
+            desc="Loses the ligands entirely, including the descriptors they do
+                  have." />
+          <Pick on={gaps === "columns"} onClick={() => setGaps("columns")}
+            label={`Drop the ${cov.n_incomplete_columns} descriptors that have a gap`}
+            meta={`${cov.n_molecules_if_dropping_columns} molecules`
+                  + (cov.rows_exceed_molecules
+                     ? ` (${cov.n_ligands_if_dropping_columns} rows)` : "")
+                  + `, ${cov.total_descriptors - cov.n_incomplete_columns} descriptors`}
+            disabled={cov.n_incomplete_columns === 0
+                      || cov.n_incomplete_columns >= cov.total_descriptors}
+            desc="Keeps every ligand that has a row, at the cost of those columns
+                  for all of them. Nothing is imputed." />
+          <Pick on={gaps === "keep"} onClick={() => setGaps("keep")}
+            label="Keep everything and fill the gaps"
+            meta={`${cov.n_molecules} molecules`
+                  + (cov.rows_exceed_molecules ? ` (${cov.n_rows} rows)` : "")
+                  + `, ${cov.total_descriptors} descriptors, `
+                  + `${cov.n_cells_missing.toLocaleString()} filled values`}
+            desc="Each gap is filled with the median of that fold's training rows -
+                  a made-up number the model treats as a measurement." />
+          {gaps === "keep" && <div className="issue warning">
             <b>Keeping them means imputing them</b>
-            <div className="fix">{cov.n_incomplete} ligands will enter the model with
-              median-filled descriptors. Any correlation involving those ligands is
-              partly an artefact of that filling. The run records this either way.</div>
+            <div className="fix">{cov.n_cells_missing.toLocaleString()} descriptor
+              values across {cov.n_incomplete_molecules} molecule(s) will be
+              median-filled. Any
+              correlation involving those ligands is partly an artefact of that
+              filling. The run records this either way.</div>
           </div>}
+          {gaps === "columns" &&
+           cov.n_molecules_if_dropping_columns < cov.n_molecules &&
+            <div className="issue info">
+              <b>Some ligands are missing from the database entirely</b>
+              <div className="fix">{cov.n_molecules - cov.n_molecules_if_dropping_columns}
+                {" "}molecule(s) are not in the database at all, so no column
+                discard can rescue them &mdash; they are dropped either way.
+                Request their calculations above.</div>
+            </div>}
         </>}
         {vspace && vspace.n_candidates > 0 && <p className="muted">
           These databases also hold {vspace.n_candidates} ligands that are not in your
           table. That is the virtual screening space available once you save a model.</p>}
+        {/* The gate has to count the ligands the CHOSEN option keeps: dropping
+            columns instead of ligands makes previously-incomplete ligands
+            complete, so `n_complete` is the wrong number for that option. */}
         <div className="row" style={{ marginTop: 12 }}>
-          <button className="primary" onClick={() => goNext(drop)}
-                  disabled={cov.n_complete < 8}>
-            Continue with {drop ? cov.n_complete : cov.n_ligands} ligands
+          <button type="button" className="primary"
+                  onClick={() => goNext(drop, dropCols)}
+                  disabled={keptMolecules < 8}>
+            Continue with {keptMolecules} molecule{keptMolecules === 1 ? "" : "s"}
+            {keptRows > keptMolecules ? ` (${keptRows} rows)` : ""}
           </button>
-          {cov.n_complete < 8 && <span className="muted">
-            At least 8 ligands with complete descriptors are needed to model anything.</span>}
+          {keptMolecules < 8 && <span className="muted">
+            At least 8 distinct molecules are needed to model anything. This option
+            leaves {keptMolecules}
+            {keptRows > keptMolecules ? ` (over ${keptRows} rows)` : ""}.</span>}
         </div>
       </div>}
     </>
@@ -875,6 +1104,7 @@ function defaultsFrom(catalog) {
     preprocessing: on(catalog.preprocessing),
     selection: on(catalog.selection),
     models: catalog.default_models,
+    test_size: (catalog.test_size || {}).default ?? 0.2,
   };
 }
 
@@ -953,7 +1183,7 @@ function GroupColumnPicker({ session, spec, setSpec }) {
    were discarded *for duplicating it* are offered as alternatives - a pruned twin
    measures the same property, so the question it poses is "which reading of this
    fits better", not "does anything else fit better". */
-function DescriptorPicker({ session, featureSets, drop, spec, setSpec }) {
+function DescriptorPicker({ session, featureSets, drop, dropCols, spec, setSpec }) {
   const [data, setData] = useState(null);
   const [q, setQ] = useState("");
   const [group, setGroup] = useState("");
@@ -970,11 +1200,12 @@ function DescriptorPicker({ session, featureSets, drop, spec, setSpec }) {
     let dead = false;
     post(`/api/sessions/${session.session_id}/descriptor-choices`, {
       feature_sets: featureSets, drop_incomplete: drop,
+      drop_incomplete_columns: !!dropCols,
       prefilter: spec.prefilter || null, preprocessing: spec.preprocessing || [],
     }).then(d => { if (!dead) setData(d); })
       .catch(e => { if (!dead) setErr(e.message); });
     return () => { dead = true; };
-  }, [featureSets.join(","), drop, pfKey, recipes]);
+  }, [featureSets.join(","), drop, dropCols, pfKey, recipes]);
 
   const set = (list) => setSpec({ ...spec, manual_features: list });
   const toggle = (name) => set(picked.includes(name)
@@ -1109,9 +1340,9 @@ this descriptor may belong to a database that is no longer ticked.">
       </div>}
 
       <p className="muted" style={{ marginTop: 8 }}>
-        {picked.length} chosen. With roughly {nTrain} training ligands the usual
+        {picked.length} chosen. With roughly {nTrain} training rows the usual
         guard is about {guard} descriptor{guard === 1 ? "" : "s"} - one per three
-        rows. The exact figure depends on how many ligands have full descriptors,
+        rows. The exact figure depends on how many molecules have full descriptors,
         which the next screen reports.
         {picked.length > guard && <b> Your list looks {picked.length - guard} over
           that. It is kept as asked - an explicit choice is a hypothesis, not a
@@ -1139,8 +1370,116 @@ one. Choose it, then pick an alternative to try that reading instead.">
   );
 }
 
+/* Asked rather than decided. ΔΔG‡ is the target this literature models and the
+   default here, but switching a chemist's stated outcome silently would be worse
+   than leaving it wrong - so the question is put, with the reason, and the answer
+   is remembered for the session. */
+function DdgPrompt({ spec, setSpec }) {
+  if (spec.ddg_answered) return null;
+  return (
+    <div className="issue info" style={{ marginBottom: 12 }}>
+      <b>This run will model &Delta;&Delta;G&#8225;, not ee. Is that what you want?</b>
+      <div className="fix">
+        <p style={{ margin: "0 0 8px" }}>
+          &Delta;&Delta;G&#8225; = RT&#183;ln[(100&nbsp;+&nbsp;ee)/(100&nbsp;&minus;&nbsp;ee)]
+          is the free-energy difference between the two transition states - the
+          quantity the descriptors actually act on, and one that is roughly linear
+          in them. ee is a bounded ratio: it compresses exactly the region you care
+          about, so the difference between 90% and 98% ee looks small while the
+          difference in selectivity is more than a factor of five. Computed here
+          from your ee column with the full-precision gas constant at 298.15&nbsp;K;
+          a measurement of exactly 100% ee is refused as a detection limit rather
+          than a number.
+        </p>
+        <div className="row">
+          <button className="primary" onClick={() => setSpec({
+            ...spec, outcome: "ddg", ddg_answered: true })}>
+            Yes, model &Delta;&Delta;G&#8225;</button>
+          <button className="ghost" onClick={() => setSpec({
+            ...spec, outcome: "ee", ddg_answered: true })}>
+            No, model ee instead</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* One hold-out fraction, said the way a chemist says it. The fraction is what
+   travels to the backend; "80/20" is what appears on screen, because a run
+   described as "test_size 0.2" is a run nobody reads. */
+function holdOutLabel(testSize) {
+  const t = Math.round(100 * (testSize ?? 0.2));
+  if (t === 0) return "100/0";
+  return `${100 - t}/${t}`;
+}
+
+function holdOutMeta(split, testSize) {
+  if (split.honours_test_size === false)
+    return `ignores the hold-out fraction - ${split.test_size_note}`;
+  if (split.honours_test_size === "approximate")
+    // The reason comes from the registry: "whole groups move together" was written
+    // for the scaffold split and is simply untrue of the others.
+    return `aims at ${holdOutLabel(testSize)}`
+      + (split.test_size_note ? ` - ${split.test_size_note}` : "");
+  return `holds out ${holdOutLabel(testSize)}`;
+}
+
+function ignoredSplits(catalog, spec) {
+  return catalog.splits.filter(s => spec.splits.includes(s.key) &&
+                                    s.honours_test_size === false);
+}
+
+const SELECTOR_KIND = {
+  filter: "filter - ranks descriptors one at a time; refitted per fold",
+  embedded: "embedded - one model fit ranks them all together; refitted per fold",
+  wrapper: "search - tries combinations, judged by the model; refitted per fold",
+  manual: "your hypothesis - nothing is searched",
+  none: "no selection",
+};
+
+/* The one recipe/model pairing the run refuses: a model whose penalty, distance
+   or kernel is computed on the descriptor values as they stand, handed a table
+   that was never put on one scale. Mirrors workflows.unscaled_combinations. */
+function unscaledClashes(catalog, spec) {
+  const out = [];
+  for (const p of catalog.preprocessing) {
+    if (!spec.preprocessing.includes(p.key) || p.scales !== false) continue;
+    for (const m of catalog.models)
+      if (spec.models.includes(m.key) && m.needs_scaling)
+        out.push({ recipe: p.label, model: m.label });
+  }
+  return out;
+}
+
+/* What the inner loop will actually do, said before the run rather than
+   discovered on the results page. Two things made the automatic choice a surprise:
+   it was only ever reported afterwards, and the figure reported was resolved from
+   the whole dataset while the folds are clamped to the ligands left after the
+   hold-out. Both numbers are computed here the way the backend computes them. */
+function resolvedProtocol(nLigands, testSize, cvFolds) {
+  if (!nLigands) return null;
+  const trainLigands = Math.max(2, nLigands - Math.max(
+    1, Math.round((testSize ?? 0.2) * nLigands)));
+  let folds, repeats, why;
+  if (cvFolds === "loo" || cvFolds === 0) {
+    folds = trainLigands; repeats = 1; why = "as you asked";
+  } else if (cvFolds === null || cvFolds === undefined || cvFolds === "") {
+    if (nLigands <= 25) {
+      folds = trainLigands; repeats = 1;
+      why = `chosen for you: ${nLigands} molecules is too few for k-fold`;
+    } else { folds = 5; repeats = 5; why = "chosen for you"; }
+  } else {
+    folds = Math.max(2, Math.min(+cvFolds, trainLigands));
+    repeats = folds >= trainLigands ? 1 : 5;
+    why = folds === +cvFolds ? "as you asked"
+      : `you asked for ${cvFolds}, clamped to the training ligands`;
+  }
+  return { trainLigands, folds, repeats, why,
+           loo: folds >= trainLigands };
+}
+
 function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
-                        goNext }) {
+                        dropCols, goNext }) {
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
 
   const toggleList = (key, value) => {
@@ -1158,6 +1497,9 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
   // feature selection, after the descriptor matrix has been built.
   const manualEmpty = spec.selection.includes("manual") &&
     !(spec.manual_features || []).length;
+  // The run refuses an unscaled penalty or distance, so stop here rather than
+  // after the descriptor matrix has been built - same reasoning as the two above.
+  const scalingClash = unscaledClashes(catalog, spec).length > 0;
   const kept = spec.n_best_scope === "per_workflow"
     ? spec.n_best * combos : spec.n_best;
 
@@ -1187,21 +1529,43 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           <button className="ghost" onClick={() => setSpec({ ...spec,
             ...defaultsFrom(catalog) })}>Reset to the defaults</button>
         </div>
+        {outcomes.includes("ddg") && outcomes.includes("ee") &&
+          <DdgPrompt spec={spec} setSpec={setSpec} />}
         <div className="row">
           <div>
             <label className="field">Outcome to model</label>
             <select value={spec.outcome}
-                    onChange={e => setSpec({ ...spec, outcome: e.target.value })}>
-              {outcomes.map(o => <option key={o} value={o}>{o}</option>)}
+                    onChange={e => setSpec({ ...spec, outcome: e.target.value,
+                                             ddg_answered: true })}>
+              {outcomes.map(o => <option key={o} value={o}>
+                {outcomeLabel(o)}{o === "ddg" ? " - derived from ee" : ""}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="field">Train / test hold-out</label>
+            <select value={String(spec.test_size)}
+                    onChange={e => setSpec({ ...spec, test_size: +e.target.value })}>
+              <option value="0">100 / 0 - no hold-out</option>
+              <option value="0.1">90 / 10</option>
+              <option value="0.15">85 / 15</option>
+              <option value="0.2">80 / 20</option>
+              <option value="0.25">75 / 25</option>
+              <option value="0.3">70 / 30</option>
+              <option value="0.4">60 / 40</option>
             </select>
           </div>
           <div>
             <label className="field">Train / validation split</label>
+            {/* "loo", not 0: `choose_cv` read 0 as *decide for me*, so below 26
+                ligands the request was invisibly redundant and at 26 and above it
+                silently returned 5-fold - the opposite of what was asked. */}
             <select value={spec.cv_folds === null ? "" : String(spec.cv_folds)}
                     onChange={e => setSpec({ ...spec,
-                      cv_folds: e.target.value === "" ? null : +e.target.value })}>
+                      cv_folds: e.target.value === "" ? null
+                        : e.target.value === "loo" ? "loo"
+                        : +e.target.value })}>
               <option value="">choose from the dataset size</option>
-              <option value="0">leave one ligand out</option>
+              <option value="loo">leave one ligand out</option>
               <option value="3">3-fold</option>
               <option value="5">5-fold</option>
               <option value="10">10-fold</option>
@@ -1226,6 +1590,34 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
               onChange={e => setSpec({ ...spec, seed: +e.target.value })} />
           </div>
         </div>
+        {(() => {
+          // Molecules, matching `pipeline.run`'s own `len(set(ligand_key))`.
+          // Counting rows here made the preview promise 5-fold on a table the
+          // run would give leave-one-molecule-out.
+          const clean = session.clean || {};
+          const nMol = clean.n_molecules
+            || new Set(clean.ligands || []).size
+            || (clean.ligands || []).length;
+          const p = resolvedProtocol(nMol, spec.test_size, spec.cv_folds);
+          if (!p) return null;
+          return (
+            <div className="issue info" style={{ marginTop: 10 }}>
+              <b>What the inner loop will do: {p.loo
+                ? `leave one ligand out (${p.folds} folds)`
+                : `${p.folds}-fold, averaged over ${p.repeats} assignments`}.</b>
+              <div className="fix">
+                Your {holdOutLabel(spec.test_size)} hold-out leaves about
+                {" "}{p.trainLigands} of the {nMol} molecules to train on, and the
+                folds are counted over those &mdash; {p.why}.
+                {clean.n_rows > nMol
+                  ? ` Your table has ${clean.n_rows} rows for those ${nMol}
+                      molecules; every split and every fold moves a molecule's
+                      rows together.` : ""}
+                {" "}The run reports the count per workflow, because each
+                splitting strategy holds out a slightly different number.
+              </div>
+            </div>);
+        })()}
         <p className="hint" style={{ marginTop: 10 }}>
           The <b>train / validation</b> split is the inner loop - it scores
           candidate models and picks the descriptors. It is grouped by ligand and
@@ -1241,33 +1633,92 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
 
       <div className="card">
         <h3>Train / test splitting</h3>
+        <p className="hint">The <b>{holdOutLabel(spec.test_size)}</b> hold-out you
+          chose above is applied to every one of these that can act on it. Whole
+          ligands move together, so the fraction is a target rather than a
+          guarantee, and each run records the fraction it actually achieved.</p>
         {catalog.splits.map(s => (
           <React.Fragment key={s.key}>
             <Pick on={spec.splits.includes(s.key)} label={s.label}
-                  desc={s.description} onClick={() => toggleList("splits", s.key)} />
+                  desc={s.description}
+                  meta={holdOutMeta(s, spec.test_size)}
+                  onClick={() => toggleList("splits", s.key)} />
             {s.key === "leave_group_out" && spec.splits.includes(s.key) &&
               <GroupColumnPicker session={session} spec={spec} setSpec={setSpec} />}
           </React.Fragment>
         ))}
+        {spec.test_size === 0 && <div className="issue warning"
+                                       style={{ marginTop: 8 }}>
+          <b>No hold-out: every molecule is used for training.</b>
+          <div className="fix">Every strategy above becomes the same thing, because
+            there is nothing left to split. The only evidence about these models is
+            then the cross-validation and the y-randomisation p-value &mdash; the
+            external check is skipped rather than passed, and the verdict says
+            so. Reasonable on a very small set, where a three-molecule hold-out
+            measures almost nothing; not a substitute for one when you have the
+            molecules to spare.</div>
+        </div>}
+        {/* Never let a chosen ratio read as universal. */}
+        {ignoredSplits(catalog, spec).length > 0 &&
+          <div className="issue info" style={{ marginTop: 8 }}>
+            <b>{holdOutLabel(spec.test_size)} does not apply to
+              {" "}{ignoredSplits(catalog, spec).map(s => s.label).join(" or ")}.</b>
+            <div className="fix">{ignoredSplits(catalog, spec).map(s =>
+              `${s.label}: ${s.test_size_note}.`).join(" ")} Their hold-out size is
+              reported per workflow in the results.</div>
+          </div>}
       </div>
 
       <div className="card">
         <h3>Preprocessing</h3>
+        <p className="hint">Every recipe here <b>z-scores the descriptors</b> except
+          &ldquo;No preprocessing&rdquo;, and the scaling is fitted on each
+          fold&rsquo;s training rows only - never on the whole table. That is what
+          ridge, LASSO, PLS, kNN, SVR and the Gaussian process need: their penalty,
+          distance or kernel is computed on the descriptor values as they stand, so
+          on an unscaled table the descriptor measured in the largest units decides
+          the answer. Least squares and the tree models are unaffected.</p>
         {catalog.preprocessing.map(s => (
           <Pick key={s.key} on={spec.preprocessing.includes(s.key)} label={s.label}
-                desc={s.description} onClick={() => toggleList("preprocessing", s.key)} />
+                desc={s.description}
+                meta={s.scales === false ? "does not scale - tree models only"
+                                         : "scales the descriptors"}
+                onClick={() => toggleList("preprocessing", s.key)} />
         ))}
+        {/* The one combination that would fit a penalty or a distance on raw
+            descriptor values. The run refuses it, so say so here, while the boxes
+            are still being ticked. */}
+        {unscaledClashes(catalog, spec).length > 0 &&
+          <div className="issue error" style={{ marginTop: 8 }}>
+            <b>These will not run: {unscaledClashes(catalog, spec)
+              .map(c => `${c.model} with ${c.recipe}`).join(", ")}.</b>
+            <div className="fix">A penalty, a distance or a kernel computed on raw
+              descriptor values is a different model from the one you ticked. Either
+              add a recipe that scales, or untick &ldquo;No preprocessing&rdquo; and
+              keep it for a run with the tree models alone.</div>
+          </div>}
       </div>
 
       <div className="card">
         <h3>Descriptor selection</h3>
+        <p className="hint">All of these belong here rather than in preprocessing for
+          one reason: <b>they use your outcome</b>. An unsupervised step can be
+          fitted once over the whole table - that is what the first pass on the
+          previous page is - because it cannot manufacture a correlation. Anything
+          that looks at ee or yield has to be refitted inside every
+          cross-validation fold, or the score measures the search instead of the
+          model. <b>Filters</b> rank descriptors one at a time and cut;
+          <b> embedded</b> methods let one model fit rank them all together;
+          <b> searches</b> try combinations, judged by the model itself.</p>
         {catalog.selection.map(s => (
           <React.Fragment key={s.key}>
             <Pick on={spec.selection.includes(s.key)} label={s.label}
-                  desc={s.description} onClick={() => toggleList("selection", s.key)} />
+                  desc={s.description} meta={SELECTOR_KIND[s.kind]}
+                  onClick={() => toggleList("selection", s.key)} />
             {s.key === "manual" && spec.selection.includes("manual") &&
               <DescriptorPicker session={session} featureSets={featureSets || []}
-                                drop={drop} spec={spec} setSpec={setSpec} />}
+                                drop={drop} dropCols={dropCols}
+                                spec={spec} setSpec={setSpec} />}
           </React.Fragment>
         ))}
       </div>
@@ -1276,7 +1727,9 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
         <h3>Model families</h3>
         {catalog.models.map(m => (
           <Pick key={m.key} on={spec.models.includes(m.key)} label={m.label}
-                desc={m.description} meta={`${m.n_settings} hyperparameter setting(s)`}
+                desc={m.description}
+                meta={`${m.n_settings} hyperparameter setting(s)` +
+                      (m.needs_scaling ? " - needs scaled descriptors" : "")}
                 onClick={() => toggleList("models", m.key)} />
         ))}
       </div>
@@ -1327,8 +1780,28 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           desc="Leave-one-out Q2, scaled y-scrambling R2, bootstrap stability of both
                 predictions and coefficients, prediction of the best few ligands the
                 model never saw, and a simulated optimisation campaign scored by
-                precision and recall. Cao & Cavallo, Cell Rep. Phys. Sci. 2024, 5,
-                102348. Runs on the same models as the permutation test." />
+                precision and recall - twelve metrics in all. Cao & Cavallo, Cell
+                Rep. Phys. Sci. 2024, 5, 102348." />
+        {spec.cobra && <div className="row" style={{ marginTop: 10, alignItems: "flex-end" }}>
+          <div>
+            <label className="field">Models to characterise</label>
+            <input type="number" min="0" max="500" placeholder="all"
+              style={{ width: 100 }}
+              value={spec.n_cobra ?? ""}
+              onChange={e => setSpec({ ...spec,
+                n_cobra: e.target.value === "" ? null : +e.target.value })} />
+          </div>
+          <p className="hint" style={{ flex: 1, minWidth: 300 }}>
+            Blank means <b>every kept model</b>, which is the default and can be
+            the longest stage of the whole run: each model costs over a thousand
+            fits at {spec.cobra_cycles} cycles, and with {kept} kept models that
+            adds up. The next screen prices it exactly.
+            {" "}Set it to <b>0</b> to skip the battery during the run and start it
+            per model from the results table instead - which is where it earns its
+            cost, when you are choosing between two or three finalists rather than
+            characterising all {kept}.
+          </p>
+        </div>}
         {spec.validate && <div className="row" style={{ marginTop: 10 }}>
           <div><label className="field">Permutations</label>
             <input type="number" min="10" max="1000" value={spec.n_permutations}
@@ -1393,7 +1866,7 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           <button className="primary" onClick={goNext}
             disabled={!combos || !spec.models.length ||
                       !outcomes.includes(spec.outcome) || lgoIncomplete ||
-                      manualEmpty}>
+                      manualEmpty || scalingClash}>
             Estimate the time
           </button>
         </div>
@@ -1422,24 +1895,28 @@ function expandWorkflows(spec) {
   return out;
 }
 
-function toRunSpec(spec, featureSets, drop) {
+function toRunSpec(spec, featureSets, drop, dropCols) {
   return {
     outcome: spec.outcome, feature_sets: featureSets, drop_incomplete: drop,
+    drop_incomplete_columns: !!dropCols,
     workflows: expandWorkflows(spec), models: spec.models,
     cv_folds: spec.cv_folds, cv_repeats: null, seed: spec.seed,
+    test_size: spec.test_size,
     n_best: spec.n_best,
     refine: spec.refine, validate: spec.validate,
     n_best_scope: spec.n_best_scope,
     prefilter: spec.prefilter || null,
     swap_source: spec.swap_source, refine_rounds: spec.refine_rounds,
     cobra: spec.cobra, cobra_cycles: spec.cobra_cycles,
+    n_cobra: spec.n_cobra,
     n_validated: spec.n_validated, n_permutations: spec.n_permutations,
     thresholds: spec.thresholds, use_cache: spec.use_cache,
     max_descriptors: spec.max_descriptors ?? null,
   };
 }
 
-function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
+function StepRun({ session, spec, featureSets, drop, dropCols, setError,
+                  onFinished }) {
   const [est, setEst] = useState(null);
   const [busy, setBusy] = useState(false);
   const [runId, setRunId] = useState(null);
@@ -1448,7 +1925,7 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
   useEffect(() => {
     setBusy(true);
     post(`/api/sessions/${session.session_id}/estimate`,
-         toRunSpec(spec, featureSets, drop))
+         toRunSpec(spec, featureSets, drop, dropCols))
       .then(setEst).catch(e => setError(e.message)).finally(() => setBusy(false));
   }, []);
 
@@ -1473,7 +1950,7 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
     setError(null);
     try {
       const r = await post(`/api/sessions/${session.session_id}/run`,
-                           toRunSpec(spec, featureSets, drop));
+                           toRunSpec(spec, featureSets, drop, dropCols));
       setRunId(r.run_id);
     } catch (e) { setError(e.message); }
   };
@@ -1487,7 +1964,16 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
           <div className="metric"><b>{est.estimated_human}</b><span>on this laptop</span></div>
           <div className="metric"><b>{est.n_fits.total.toLocaleString()}</b>
             <span>model fits</span></div>
-          <div className="metric"><b>{est.n_ligands_used}</b><span>ligands used</span></div>
+          <div className="metric"><b>{est.dominant_stage}</b>
+            <span>the longest stage</span></div>
+          <div className="metric">
+            <b>{est.n_molecules_used ?? est.n_ligands_used}</b>
+            <span title={est.rows_exceed_molecules
+              ? `Distinct molecules. Your table has ${est.n_rows_used} rows for `
+                + `them, and every split and fold moves a molecule's rows together.`
+              : "Distinct molecules."}>
+              molecules used{est.rows_exceed_molecules
+                ? ` (${est.n_rows_used} rows)` : ""}</span></div>
           <div className="metric"><b>{est.n_descriptors}</b><span>descriptors</span></div>
         </div>
         <p className="hint">{est.advice}</p>
@@ -1505,8 +1991,44 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
               {est.n_fits.permutations > 0 && <>The permutation test redoes the
                 whole descriptor search once per shuffled outcome:{" "}
                 {est.n_fits.permutations.toLocaleString()} fits. Fewer
-                permutations, or fewer models tested, is the dial there.</>}
+                permutations, or fewer models tested, is the dial there.{" "}</>}
+              {est.breakdown.selection_s > 1 && <>Descriptor selection is{" "}
+                {est.breakdown.selection_s}s of this: the bidirectional stepwise
+                search scores thousands of candidate subsets by leave-one-out
+                Q&sup2;, and it runs once per fold <i>and</i> once per
+                y-randomisation permutation -{" "}
+                {est.selection.calls.toLocaleString()} calls. Its cost grows with
+                the square of the descriptor count, so the first pass on the
+                Descriptors step is the effective dial.{" "}</>}
+              {est.n_fits.cobra > 0 && <>The COBRA battery runs on{" "}
+                {est.cobra.n_models} model(s) at{" "}
+                {est.cobra.fits_per_model.toLocaleString()} fits each -{" "}
+                {est.n_fits.cobra.toLocaleString()} in all, about{" "}
+                {est.cobra.seconds_per_model < 90
+                  ? `${est.cobra.seconds_per_model.toFixed(0)} s`
+                  : `${(est.cobra.seconds_per_model / 60).toFixed(1)} min`}{" "}
+                per model. Set <b>Models to characterise</b> to 0 and run it from
+                the results table for the models you are actually comparing.</>}
             </div>
+          </div>}
+        {/* The battery on every kept model is the one setting here that can turn
+            a minutes-long run into a days-long one, and the count is not obvious
+            from the screen where it is set. Say so before the run, not after. */}
+        {est.n_fits.cobra > 0 && est.breakdown.cobra_s > 600 &&
+          <div className="issue warning">
+            <b>The COBRA battery alone is about{" "}
+              {est.breakdown.cobra_s < 3600
+                ? `${(est.breakdown.cobra_s / 60).toFixed(0)} minutes`
+                : `${(est.breakdown.cobra_s / 3600).toFixed(1)} hours`}{" "}
+              of this estimate.</b>
+            <div className="fix">It is set to characterise{" "}
+              {est.cobra.n_models} kept model(s), and each one costs{" "}
+              {est.cobra.fits_per_model.toLocaleString()} fits. That is worth
+              paying for a handful of finalists and rarely worth paying for a whole
+              leaderboard. Go back to <b>Workflows</b> and set <b>Models to
+              characterise</b> to 0 or a small number; the battery can then be run
+              per model from the results table, and the result is recorded in the
+              run&rsquo;s manifest either way.</div>
           </div>}
         <details>
           <summary>Where the time goes</summary>
@@ -1523,6 +2045,22 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
             <dt>y-randomisation</dt>
             <dd>{est.breakdown.validation_s}s
               ({est.n_fits.permutations.toLocaleString()} fits)</dd>
+            <dt>COBRA battery</dt>
+            <dd>{est.breakdown.cobra_s}s
+              ({est.n_fits.cobra.toLocaleString()} fits) -{" "}
+              {est.cobra.n_models} model(s) x{" "}
+              {est.cobra.fits_per_model.toLocaleString()} fits each</dd>
+            {est.selection && est.selection.calls > 0 && <>
+              <dt>descriptor selection</dt>
+              <dd>{est.breakdown.selection_s}s
+                ({est.selection.calls.toLocaleString()} calls -{" "}
+                {est.selection.per_fold.toLocaleString()} for the folds,{" "}
+                {est.selection.for_permutations.toLocaleString()} for the
+                permutation test)
+                {Object.entries(est.selection.seconds_per_call).map(([k, v]) =>
+                  <div key={k} className="muted">{k}: {v}s per call on{" "}
+                    {est.selection.measured_on_descriptors} descriptors</div>)}</dd>
+            </>}
             <dt>train / validation</dt>
             <dd>{est.n_fits.leave_one_ligand_out
               ? `leave one ligand out - ${est.n_fits.cv_folds} fits per model`
@@ -1534,10 +2072,10 @@ function StepRun({ session, spec, featureSets, drop, setError, onFinished }) {
           </dl>
           <p className="muted">{est.note}</p>
         </details>
-        {est.n_ligands_dropped > 0 && <p className="muted">
-          {est.n_ligands_dropped} ligand(s) left out for missing descriptors.</p>}
-        {est.n_ligands_imputed > 0 && <p className="muted">
-          {est.n_ligands_imputed} ligand(s) kept with median-filled descriptors,
+        {est.n_molecules_dropped > 0 && <p className="muted">
+          {est.n_molecules_dropped} molecule(s) left out for missing descriptors.</p>}
+        {est.n_molecules_imputed > 0 && <p className="muted">
+          {est.n_molecules_imputed} molecule(s) kept with median-filled descriptors,
           as you chose in step 2.</p>}
       </>}
 
@@ -1576,27 +2114,133 @@ function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
 /* The COBRA battery. Kept as its own block because it answers a different
    question from everything above it: not "does this model describe the ligands I
    measured" but "would it have found the good ones". */
-function CobraPanel({ c }) {
+/* The twelve metrics of COBRA's radar. All twelve were always computed; the panel
+   used to show five, which is why the other seven looked as though they had not
+   been. `direction` is not decoration: half of these are better when smaller, and
+   a reader scanning a column of numbers cannot tell which half. */
+const COBRA_METRICS = [
+  ["adjusted_r2", "adjusted R\u00b2 (fit)", "higher",
+   "How much of the training variance the model describes, penalised for the number of descriptors. A fit statistic, not a prediction statistic."],
+  ["q2_loo", "Q\u00b2 leave-one-ligand-out", "higher",
+   "Every ligand predicted once by a model that never saw it. The standard small-dataset statistic, and grouped by ligand here so replicates cannot leak."],
+  ["mae_fit", "MAE (fit)", "lower",
+   "Mean absolute error on the training rows, in the units of the outcome."],
+  ["mae_loo", "MAE leave-one-out", "lower",
+   "The same error for ligands held out one at a time. The gap between this and MAE (fit) is how much of the fit was memorisation."],
+  ["mae_extrapolated", "MAE on the best few", "lower",
+   "Error when the top ligands by measured outcome are held out and predicted. The question a catalyst optimisation actually asks, and the one a random hold-out cannot."],
+  ["scaled_r2_max", "chance, best shuffle", "lower",
+   "The best R\u00b2 reached on a shuffled outcome, as a fraction of this model's own. Near 1 means the procedure would have found this fit in noise."],
+  ["scaled_r2_mean", "chance, mean shuffle", "lower",
+   "The same, averaged over every shuffle."],
+  ["mad_bootstrap_predictions", "prediction wander", "lower",
+   "How far a held-out ligand's prediction moves between bootstrap refits, in the units of the outcome."],
+  ["mad_bootstrap_coefficients", "coefficient wander", "lower",
+   "How far each fitted coefficient moves. Large here with small prediction wander means the descriptors are interchangeable and the equation is not a physical claim."],
+  ["campaign_precision", "campaign precision", "higher",
+   "Of the ligands this model would have told you to make, the fraction that were actually good. This is what a screening budget is spent on, and it is not monotone in R\u00b2."],
+  ["campaign_recall", "campaign recall", "higher",
+   "The fraction of the genuinely good ligands the model would have found at all."],
+  ["campaign_accuracy", "campaign accuracy", "higher",
+   "Every good/not-good call it made, right or wrong, over a simulated campaign."],
+];
+
+/* Which test each metric comes from, so an absent value can say why rather than
+   showing a dash that reads as zero. */
+const COBRA_SOURCE = {
+  adjusted_r2: "fit", mae_fit: "fit",
+  q2_loo: "leave_one_out", mae_loo: "leave_one_out",
+  mae_extrapolated: "extrapolate",
+  scaled_r2_max: "y_scrambling", scaled_r2_mean: "y_scrambling",
+  mad_bootstrap_predictions: "bootstrap", mad_bootstrap_coefficients: "bootstrap",
+  campaign_precision: "optimisation_cycles",
+  campaign_recall: "optimisation_cycles",
+  campaign_accuracy: "optimisation_cycles",
+};
+
+function CobraPanel({ c, runId, candidateId }) {
   const e = c.extrapolate || {};
   const o = c.optimisation_cycles || {};
   const b = c.bootstrap || {};
   const ys = c.y_scrambling || {};
   const l = c.leave_one_out || {};
+  const pcs = c.pcs || {};
+  const [radar, setRadar] = useState(false);
+  const n_have = COBRA_METRICS.filter(([k]) =>
+    pcs[k] !== null && pcs[k] !== undefined).length;
+
   return (
     <>
       <h3>COBRA battery</h3>
       <p className="muted">Cao &amp; Cavallo, <i>Cell Rep. Phys. Sci.</i> 2024, 5,
         102348. Reimplemented against this project&rsquo;s estimators - see
-        backend/cobra.py.</p>
+        backend/cobra.py.
+        {c.ran_on === "demand" && " Run on demand after this run finished, and "
+          + "appended to the run's manifest."}</p>
 
-      <div className="metrics">
-        <div className="metric"><b>{num(l.q2, 2)}</b><span>Q&sup2; leave-one-ligand-out</span></div>
-        <div className="metric"><b>{num(ys.scaled_r2_max, 2)}</b><span>scaled R&sup2;, best shuffle</span></div>
-        <div className="metric"><b>{num(b.mad_coefficients, 2)}</b><span>coefficient wander</span></div>
-        <div className="metric"><b>{num(e.mae, 2)}</b><span>MAE on the best {e.n_held_out}</span></div>
-        <div className="metric"><b>{o.precision === null || o.precision === undefined
-          ? "-" : num(o.precision, 2)}</b><span>campaign precision</span></div>
+      <h4 style={{ margin: "14px 0 6px" }}>All twelve metrics
+        {" "}<span className="muted" style={{ fontWeight: 400 }}>
+          ({n_have} available)</span></h4>
+      <div className="scroll">
+        <table className="grid">
+          <thead><tr><th>metric</th><th>value</th><th>better when</th>
+            <th>what it means</th></tr></thead>
+          <tbody>
+            {COBRA_METRICS.map(([key, label, better, meaning]) => {
+              const v = pcs[key];
+              const src = c[COBRA_SOURCE[key]] || {};
+              return (
+                <tr key={key}>
+                  <td>{label}</td>
+                  <td>{v === null || v === undefined
+                    ? <span className="muted" title={src.note || ""}>
+                        {src.note ? "not run" : "-"}</span>
+                    : <b>{num(v, 3)}</b>}</td>
+                  <td className="muted">{better}</td>
+                  <td className="muted" style={{ maxWidth: 420 }}>
+                    {v === null || v === undefined
+                      ? (src.note || meaning) : meaning}</td>
+                </tr>);
+            })}
+          </tbody>
+        </table>
       </div>
+
+      {runId && candidateId && <div className="row" style={{ marginTop: 10 }}>
+        <button className="ghost" onClick={() => setRadar(!radar)}>
+          {radar ? "Hide the radar" : "Show COBRA's radar"}</button>
+      </div>}
+      {radar && runId && candidateId && <>
+        <PlotBox runId={runId} kind="cobra_radar" candidateId={candidateId} />
+        <p className="hint">The twelve metrics are not on one scale - R&sup2; values
+          live in [0, 1], MAE and the bootstrap spreads are in kcal/mol or percent,
+          and the scaled-R&sup2; null is a fraction where <i>low</i> is good - so a
+          radar has to normalise, and a normalisation nobody states is a picture
+          that cannot be read. The rule: R&sup2;-like values are clipped to [0, 1];
+          errors and spreads become 1 &minus; value/(range of the outcome); the
+          chance metrics become 1 &minus; value. So <b>outward is better on every
+          axis</b>, and the raw numbers stay in the table above.</p>
+      </>}
+
+      {/* Two shuffling tests sit on this page and they do not measure the same
+          thing. Saying which is which is the difference between a reader trusting
+          the right number and averaging two incomparable ones. */}
+      {ys.n_cycles > 0 && <div className="issue info">
+        <b>What this scrambling measures{ys.selection_redone_each_cycle
+          ? "" : ": this model, not the search that found it"}.</b>
+        <div className="fix">The outcome is shuffled and the descriptor matrix left
+          untouched - row <i>i</i> keeps its descriptors and is given some other
+          ligand&rsquo;s measured value - so whatever R&sup2; is still reached comes
+          from noise alone.{" "}
+          {ys.selection_redone_each_cycle
+            ? "The descriptor selection is redone on every shuffle, so this tests "
+              + "the whole procedure."
+            : <>The descriptors are held <b>fixed</b> at the ones this model ended
+                up with, so this tests the model. The <i>p</i> vs chance figure
+                above it is the other test: it redoes the whole descriptor search
+                on every shuffled outcome, and is the one to read when asking
+                whether the search itself found something real.</>}</div>
+      </div>}
 
       {ys.scaled_r2_max > 0.5 && <div className="issue warning">
         <b>Chance got {(ys.scaled_r2_max * 100).toFixed(0)}% of the way to this fit.</b>
@@ -1652,29 +2296,345 @@ function CobraPanel({ c }) {
   );
 }
 
+/* Running the battery after the fact, for the models you are actually choosing
+   between. Synchronous on purpose: it takes seconds to a couple of minutes, and a
+   background job for something this short would need its own progress plumbing
+   for no gain. The cycle count is exposed because it is the whole cost. */
+function CobraOnDemand({ runId, model, setError, compact }) {
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(null);
+  const [cycles, setCycles] = useState(200);
+
+  const go = async () => {
+    setBusy(true); setError && setError(null);
+    try {
+      setDone(await post(`/api/runs/${runId}/cobra`,
+        { candidate_id: model.candidate_id, cycles }));
+    } catch (e) { setError ? setError(e.message) : alert(e.message); }
+    finally { setBusy(false); }
+  };
+
+  if (done) return <CobraPanel c={done} runId={runId}
+                               candidateId={model.candidate_id} />;
+  if (compact) return (
+    <button type="button" className="link" disabled={busy} onClick={go}>
+      {busy ? "running..." : "run COBRA"}</button>);
+
+  return (
+    <>
+      <h3>COBRA battery</h3>
+      <div className="issue info">
+        <b>Not run for this model.</b>
+        <div className="fix">
+          <p style={{ margin: "0 0 8px" }}>The battery answers what nothing else
+            here does: whether the model can point <i>above</i> its own training
+            range, and whether a screening campaign driven by it would spend the
+            budget well. It costs over a thousand fits, which is why it is not
+            always run for every kept model - but it is worth paying for a model
+            you are seriously considering. The result is written into this
+            run&rsquo;s results and appended to its manifest, exactly as if it had
+            run during the run.</p>
+          <div className="row">
+            <button className="primary" disabled={busy} onClick={go}>
+              {busy ? "Running the battery..." : "Run it for this model"}</button>
+            <div>
+              <label className="field">Cycles</label>
+              <input type="number" min="20" max="1000" style={{ width: 90 }}
+                value={cycles} onChange={e => setCycles(+e.target.value)} />
+            </div>
+            <span className="muted">200 is COBRA&rsquo;s own default; fewer makes
+              the chance and bootstrap spreads coarser.</span>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
 /* What the inner loop actually did. Shown once at the top of the results rather
    than per model, because it is a property of the run. */
 function CrossValidationNote({ res }) {
   const cv = res.cross_validation;
   if (!cv) return null;
+  // The folds that RAN, not the count chosen from the whole dataset. `choose_cv`
+  // is asked about every ligand in the table; `cv_folds` then clamps to the
+  // ligands left after the hold-out, so a 17-ligand dataset with 3 held out ran
+  // 14 folds while this banner said 17.
+  const ran = cv.folds_that_ran || [];
+  const one = ran.length === 1 ? ran[0] : null;
+  const shown = one !== null ? one : cv.folds;
+  const g = res.grouping || {};
   return (
     <div className="issue info">
       <b>Train / validation: {cv.leave_one_ligand_out
-        ? `leave one ligand out (${cv.folds} folds)`
-        : `${cv.folds}-fold` + (cv.repeats > 1
-            ? `, averaged over ${cv.repeats} fold assignments` : "")}.</b>
-      <div className="fix">{cv.reason} The protocol was chosen once from the
-        dataset size and not tuned - picking the split that scores best is how an
-        optimistic number is made, so it is deliberately not an option.</div>
+        ? `leave one ligand out (${shown} folds)`
+        : `${shown}-fold` + (cv.repeats > 1
+            ? `, averaged over ${cv.repeats} fold assignments` : "")}
+        {ran.length > 1 ? ` (${ran.join(" and ")} folds, by workflow)` : ""}.</b>
+      <div className="fix">{cv.reason}
+        {ran.length > 0 && (one === null || one !== cv.folds) &&
+          ` The ${cv.folds} folds were counted from the ${g.n_ligands} ligands in
+            the table; each workflow trains on fewer once its hold-out is taken, so
+            the inner loop ran ${ran.join(" and ")} folds.`}
+        {" "}The protocol was chosen once from the dataset size and not tuned -
+        picking the split that scores best is how an optimistic number is made, so
+        it is deliberately not an option.</div>
+      {g.rows_exceed_ligands && <div className="fix" style={{ marginTop: 6 }}>
+        <b>{g.n_rows} rows for {g.n_ligands} ligands</b> - replicates were kept, so
+        grouping is load-bearing here rather than a formality: every split and
+        every fold moves a ligand&rsquo;s rows together, and
+        {g.inner_cv_grouped_by_ligand
+          ? " the inner folds are confirmed grouped."
+          : " the inner folds are NOT grouped, which makes this score optimistic."}
+      </div>}
     </div>
   );
 }
 
-function ModelCard({ res, model, runId, onSaved, setError }) {
-  const [open, setOpen] = useState(model.rank === 1);
+/* How correlated the descriptors of ONE model are with each other. Two questions,
+   and the second is why this is a table and not only the heat map that was already
+   available behind a dropdown:
+     - pairwise R2, against the 0.5 intra-model limit the stepwise search enforces
+     - VIF, which catches one descriptor predicted by the others *together* - a
+       failure no pairwise number can show, and exactly when the coefficients must
+       not be read as separate physical effects. */
+/* Settle an "untested" model after the run. `n_validated` tests only the first
+   few, and "untested" is deliberately ranked below "pass" - nobody testing it is
+   not the same as it passing. A p-value changes the verdict and therefore the
+   ranking of every row, so this asks the parent to reload rather than patching
+   one cell the way the COBRA button can. */
+function ValidateOnDemand({ res, runId, model, setError, onRefresh, onMoved,
+                           compact }) {
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(null);
+  const cv = res.cross_validation || {};
+  const perms = (res.spec || {}).n_permutations || 50;
+  const fits = perms * (cv.folds || 5) * (cv.repeats || 1);
+
+  const go = async () => {
+    setBusy(true); setError && setError(null);
+    try {
+      const r = await post(`/api/runs/${runId}/validate`,
+        { candidate_id: model.candidate_id, n_permutations: perms });
+      setDone(r);
+      // A p-value changes the verdict, and rank is verdict-first, so this row
+      // usually MOVES - a tested #1 that comes back "fail" is re-inserted at the
+      // bottom. Silently reordering under the cursor reads as "nothing happened",
+      // because the slot the user was watching now holds a different model whose
+      // cell still says "test it". Tell the parent where it went.
+      onMoved && onMoved({
+        candidateId: model.candidate_id,
+        from: model.rank,
+        to: r.rank,
+        verdict: (r.validity || {}).verdict,
+        pValue: (r.y_randomisation || {}).p_value,
+      });
+      // Await the refetch, so `busy` does not clear while the table is still the
+      // old one.
+      if (onRefresh) await onRefresh();
+    } catch (e) { setError ? setError(e.message) : alert(e.message); }
+    finally { setBusy(false); }
+  };
+
+  if (done) {
+    const p = done.y_randomisation.p_value;
+    // "ran, and still cannot be scored" is a different fact from "not run", and
+    // the verdict stays `untested` in that case - say so, or the button invites
+    // being clicked forever.
+    if (p === null || p === undefined) return (
+      <div className="issue warning">
+        <b>The test ran and could not be scored.</b>
+        <div className="fix">{done.y_randomisation.note} Nothing is claimed from an
+          empty null distribution, so the verdict stays
+          <b> untested</b>.</div>
+      </div>);
+    return <span title={`${done.y_randomisation.n_permutations} permutations, `
+      + `searching ${done.y_randomisation.n_columns_searched} descriptors`}>
+      {num(p, 3)}{" "}
+      <span className={`tag ${done.validity.verdict}`}>{done.validity.verdict}</span>
+    </span>;
+  }
+  if (compact) return (
+    <button type="button" className="link" disabled={busy} onClick={go}
+      title={`Runs the permutation test for this model now: ${perms} shuffles, `
+        + `about ${fits.toLocaleString()} model fits. The whole descriptor search `
+        + `is redone on each shuffle, which is what makes it expensive and what `
+        + `makes it a test of the search rather than of one fitted model.`}>
+      {busy ? "testing..." : "test it"}</button>);
+
+  return (
+    <>
+      <h3>Test against chance</h3>
+      <div className="issue info">
+        <b>Not tested for this model.</b>
+        <div className="fix">
+          <p style={{ margin: "0 0 8px" }}>Only the best
+            {" "}{(res.validation_scope || {}).n_requested ?? "few"} kept models get
+            the permutation test during a run, because it redoes the whole
+            descriptor search on every shuffle &mdash; about
+            {" "}{fits.toLocaleString()} model fits at {perms} permutations. Until
+            it has run, this model&rsquo;s verdict is <b>untested</b>, which is
+            ranked below <b>pass</b> on purpose: nobody having tested it is not the
+            same as it having passed. Running it can move this model up or down the
+            table, so the whole ranking is recomputed.</p>
+          <button type="button" className="primary" disabled={busy} onClick={go}>
+            {busy ? "Running the permutation test..." : "Test this model now"}</button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function CollinearityPanel({ runId, model }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    let dead = false;
+    setData(null); setErr(null);
+    api(`/api/runs/${runId}/collinearity?candidate_id=${model.candidate_id}`)
+      .then(d => { if (!dead) setData(d); })
+      .catch(e => { if (!dead) setErr(e.message); });
+    return () => { dead = true; };
+  }, [runId, model.candidate_id]);
+
+  if (err) return (
+    <><h3>Descriptor correlation</h3>
+      <div className="issue warning"><b>{err}</b></div></>);
+  if (!data) return (
+    <><h3>Descriptor correlation</h3>
+      <p className="muted">Checking&hellip;</p></>);
+
+  const tone = data.verdict === "ok" ? "info" : "warning";
+  const short = (c) => c.split("::").pop();
+  return (
+    <>
+      <h3>Descriptor correlation</h3>
+      <div className={`issue ${tone}`}>
+        <b>{data.verdict === "ok" ? "The descriptors carry distinct information."
+          : data.verdict === "inflated"
+            ? "No pair is correlated, but one descriptor is explained by the others."
+            : "These descriptors overlap."}</b>
+        <div className="fix">{data.summary}</div>
+      </div>
+      <div className="metrics">
+        <div className="metric"><b>{num(data.worst_pair_r2, 2)}</b>
+          <span title={"The largest pairwise R2 among this model's descriptors. "
+            + "The bidirectional stepwise search refuses any model with a pair "
+            + `above ${data.pairwise_limit_r2}, so that is the limit used here `
+            + "rather than a new one."}>
+            worst pair R&sup2; (limit {data.pairwise_limit_r2})</span></div>
+        <div className="metric"><b>{num(data.max_vif, 1)}</b>
+          <span title={"Variance inflation factor: 1/(1 - R2) from regressing one "
+            + `descriptor on all the others. Above ${data.vif_warn} the `
+            + "coefficients start to trade off against each other; above "
+            + `${data.vif_severe} they are not separately meaningful. This is the `
+            + "only number here that can see a descriptor explained by several "
+            + "others at once."}>largest VIF</span></div>
+        <div className="metric"><b>{data.n_rows}</b>
+          <span>training rows it was measured on</span></div>
+      </div>
+      {data.vif.length > 1 && <div className="scroll" style={{ marginTop: 8 }}>
+        <table className="grid">
+          <thead><tr>
+            <th>descriptor</th><th>VIF</th><th>most correlated partner</th>
+            <th>that pair&rsquo;s R&sup2;</th>
+          </tr></thead>
+          <tbody>
+            {data.vif.map(v => {
+              const partner = data.pairs.find(
+                p => p.a === v.descriptor || p.b === v.descriptor);
+              return (
+                <tr key={v.descriptor}>
+                  <td className="wrap">{short(v.descriptor)}</td>
+                  <td>{num(v.vif, 1)}{v.over_warn ? " \u26a0" : ""}</td>
+                  <td className="wrap">{partner
+                    ? short(partner.a === v.descriptor ? partner.b : partner.a)
+                    : "-"}</td>
+                  <td>{partner ? num(partner.r2, 2) : "-"}</td>
+                </tr>);
+            })}
+          </tbody>
+        </table>
+      </div>}
+      <p className="muted">Measured on {data.fitted_on}. Pearson r is unchanged by
+        the scaling, but pooling the held-out rows in &mdash; which the heat map
+        used to do &mdash; is a different measurement.</p>
+    </>
+  );
+}
+
+/* Short names for a saved model, the way a chemist would abbreviate them on a
+   slide. Kept here rather than in the registry labels because these are for a
+   filename: "MVLR" not "Multivariate linear regression (MVLR)". */
+const MODEL_ABBREV = {
+  ols: "MVLR", ridge: "RR", lasso: "LASSO", elasticnet: "EN", pls: "PLS",
+  random_forest: "RF", gradient_boosting: "GB", gaussian_process: "GP",
+  svr: "SVR", knn: "kNN",
+};
+// ASCII for the outcome, because this becomes a folder name: `outcomeShort` gives
+// the typographically right "\u0394\u0394G\u2021", which the slug would strip to nothing.
+const OUTCOME_ABBREV = { ddg: "ddG", ee: "ee", yield: "yield" };
+const SELECTION_ABBREV = {
+  none: "all", correlation_top_k: "topk", forward_bic: "fBIC", lasso: "LASSOsel",
+  random_forest: "RFimp", mutual_info: "MI",
+  stepwise_bidirectional: "stepwise", manual: "manual",
+};
+const SPLIT_ABBREV = {
+  random: "rand", y_equidistant: "yeq", stratified_outcome: "binned",
+  scaffold: "scaf", cluster: "clust", leave_group_out: "LGO",
+  all_train: "notest", kennard_stone: "KS",
+};
+
+/* A default name that identifies the model without being opened: the dataset, the
+   model family, the descriptor selection, and whatever else actually distinguishes
+   it from its neighbours in the table. Hyperparameters are in there because they
+   are the field that made near-duplicates look identical, and the descriptor count
+   because two runs of one configuration usually differ by nothing else. */
+function defaultModelName(res, model) {
+  const wf = (res.workflows || []).find(
+    w => w.workflow_id === model.workflow_id) || {};
+  const spec = wf.spec || {};
+  const project = (res.spec || {}).project_name
+    || ((res.dataset || {}).source_name) || "";
+  const parts = [
+    slugPart(project) || "run",
+    OUTCOME_ABBREV[res.outcome] || res.outcome,
+    MODEL_ABBREV[model.model] || model.model,
+    SELECTION_ABBREV[spec.selection] || spec.selection || "",
+    `${model.n_features}d`,
+  ];
+  // What distinguishes it from a near-twin: the hyperparameters, then the split.
+  const hp = Object.entries(model.hyperparameters || {})
+    .map(([k, v]) => `${String(k).slice(0, 3)}${v}`).join("");
+  if (hp) parts.push(slugPart(hp));
+  const strat = (wf.split || {}).strategy;
+  if (strat) parts.push(SPLIT_ABBREV[strat] || slugPart(strat));
+  return parts.filter(Boolean).join("_");
+}
+
+/* One piece of a filename. Truncation happens BEFORE the trailing separators are
+   trimmed, or a long dataset name gets cut mid-word and leaves a dangling
+   underscore - "hydride_modeling_properties__ddG" rather than
+   "hydride_modeling_properties_ddG". */
+function slugPart(t, max = 24) {
+  return String(t || "").normalize("NFKD")
+    .replace(/[^\w.-]+/g, "-")
+    .replace(/-+/g, "-")
+    .slice(0, max)
+    .replace(/^[-_.]+|[-_.]+$/g, "");
+}
+
+function ModelCard({ res, model, runId, onSaved, setError, startOpen,
+                    onRefresh }) {
+  const [open, setOpen] = useState(startOpen || model.rank === 1);
   const [plot, setPlot] = useState("parity");
   const [interactive, setInteractive] = useState(false);
-  const [name, setName] = useState("");
+  // Pre-filled, not forced: the placeholder used to be an example nobody could
+  // act on, so every saved model was called whatever was quickest to type.
+  const suggested = defaultModelName(res, model);
+  const [name, setName] = useState(suggested);
+  useEffect(() => { setName(suggested); }, [model.candidate_id]);
   const v = model.validity;
   const eq = model.coefficients;
   // the selection record for the workflow this candidate came from, so the card
@@ -1714,12 +2674,13 @@ function ModelCard({ res, model, runId, onSaved, setError }) {
             model's own cv_r2 is the maximum of the swaps it tried, so the
             procedure-level estimate from before refinement is the one to read. */}
         <div className="metric">
-          <b>{num(model.cv_r2_nested_before_refinement ?? model.cv_r2, 2)}</b>
-          <span title="Out-of-fold R2 with folds grouped by ligand and the
-preprocessing and descriptor selection refitted inside every fold. Choosing
-descriptors once on the whole training set and then cross-validating those same
-rows scored a pure-noise outcome at about +0.5, so that shortcut is gone.">
-            cross-validated R2 (nested)</span></div>
+          <b>{num(model.cv_r2, 2)}
+            {model.cv_r2_is_optimised &&
+              <span className="muted" title={CV_OPTIMISED_TIP}> *</span>}</b>
+          <span title={CV_NESTED_TIP + (model.cv_r2_is_optimised
+            ? " " + CV_OPTIMISED_TIP : "")}>
+            cross-validated R2 (nested){model.cv_r2_is_optimised
+              ? ", after swaps" : ""}</span></div>
         {(model.cv || {}).n_repeats > 1 && model.cv_r2_std > 0 &&
           <div className="metric"><b>&plusmn;{num(model.cv_r2_std, 2)}</b>
             <span title="Standard deviation of the cross-validated R2 across fold
@@ -1733,19 +2694,18 @@ model that never saw it. There is no fold assignment to choose, so this number
 reproduces exactly and carries no arbitrary component.">
               one ligand at a time</span></div>}
         {model.cv_r2_is_optimised &&
-          <div className="metric"><b>{num(model.cv_r2, 2)}</b>
-            <span title="After descriptor swapping. The swap search picks the best
-of many combinations by this very score, from outside the cross-validation loop,
-so it is an optimum rather than an estimate of accuracy.">
-              after swaps (optimised)</span></div>}
+          <div className="metric">
+            <b>{num(model.cv_r2_nested_before_refinement, 2)}</b>
+            <span title={"The same figure before descriptor swapping - nothing "
+              + "was searched by it, so it is an estimate rather than an "
+              + "optimum. " + CV_NESTED_TIP}>
+              before swaps (unsearched)</span></div>}
         {model.cv_r2_selection_outside !== null &&
          model.cv_r2_selection_outside !== undefined &&
           <div className="metric">
             <b>{num(model.cv_r2_selection_outside, 2)}</b>
-            <span title="The same folds, but scored on descriptors chosen using
-every training row - what this app reported before, and what most published CV
-numbers are. Kept so older runs stay comparable; the gap is the cost of the
-shortcut.">CV R2 if selection sat outside</span></div>}
+            <span title={CV_OUTSIDE_TIP}>
+              CV R2 if selection sat outside</span></div>}
         <div className="metric">
           <b>{num(model.test ? (model.test.q2_external ?? model.test.r2) : null, 2)}</b>
           <span title="R2 on the held-out ligands referenced to the TRAINING mean
@@ -1761,12 +2721,23 @@ shortcut.">CV R2 if selection sat outside</span></div>}
 mean - what sklearn's r2_score reports, so this is the number comparable with a
 published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test mean)</span></div>
         <div className="metric"><b>{num(model.cv && model.cv.rmse, 1)}</b>
-          <span>CV RMSE</span></div>
+          <span title="Root mean squared error of the same pooled out-of-fold
+predictions, averaged over the same fold assignments as the R2 beside it. It used
+to come from the first assignment only, so a single-assignment error sat next to a
+many-assignment R2.">CV RMSE</span></div>
         <div className="metric">
           <b>{model.y_randomisation ? num(model.y_randomisation.p_value, 3) : "-"}</b>
           <span>p vs chance</span></div>
         <div className="metric"><b>{num(model.samples_per_feature, 1)}</b>
-          <span>ligands per descriptor</span></div>
+          <span title={"Distinct training molecules per retained descriptor - the "
+            + "guard against a model with enough freedom to fit noise. Counted in "
+            + "molecules, not rows: replicate rows of one molecule carry identical "
+            + "descriptors and add no degrees of freedom."
+            + (model.rows_per_feature && model.rows_per_feature !== model.samples_per_feature
+               ? ` This model trains on ${model.n_molecules_train} molecules over `
+                 + `${model.n_train} rows, so the row figure would read `
+                 + `${model.rows_per_feature}.` : "")}>
+            molecules per descriptor</span></div>
       </div>
       <p className="hint">{v.summary}</p>
       {model.cv_r2_is_optimised &&
@@ -1826,6 +2797,8 @@ published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test m
           .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
           .join("\n")}</pre>}
 
+        <CollinearityPanel runId={runId} model={model} />
+
         <h3>Checks</h3>
         {v.checks.map((c, i) => (
           <div key={i} className={`issue ${c.passed === false ? "warning" : "info"}`}>
@@ -1852,14 +2825,43 @@ published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test m
               ` - ${model.refinement.n_if_correlated_twins} available that way,` +
               ` ${model.refinement.n_if_descriptor_group} by group.`}</p>
           {model.refinement.note &&
-            <div className="issue info"><b>Nothing to swap.</b>
+            <div className="issue info">
+              <b>Nothing to swap &mdash; {model.refinement.nothing_to_swap_because
+                === "this model's descriptors have no twin"
+                ? "but plenty was pruned"
+                : "nothing was pruned"}.</b>
               <div className="fix">{model.refinement.note}</div></div>}
+          {/* Why a swap was rejected, when trials did run. All three of these
+              were computed and none of them shown, and they are the whole answer
+              to "it tried 90 and kept none". */}
+          {model.refinement.n_trials > 0 &&
+           model.refinement.n_swaps_accepted === 0 &&
+            <div className="issue info">
+              <b>{model.refinement.n_trials} swaps tried, none accepted.</b>
+              <div className="fix">A swap had to improve the cross-validated R2 by
+                at least {num(model.refinement.min_gain_required, 4)} to be kept.
+                {model.refinement.min_gain_reason
+                  ? ` ${model.refinement.min_gain_reason}`
+                  : ""}
+                {model.refinement.criterion_noise_std !== undefined &&
+                  ` The criterion's own spread across fold assignments was ` +
+                  `${num(model.refinement.criterion_noise_std, 4)}, so a smaller ` +
+                  `gain than that would be indistinguishable from the arbitrary ` +
+                  `choice of folds.`}</div>
+            </div>}
           {(model.refinement.swaps || []).map((s, i) => <div key={i} className="muted">
             {s.replaced.split("::").pop()} to {s.with.split("::").pop()}{" "}
             ({num(s.cv_r2_before, 3)} to {num(s.cv_r2_after, 3)})</div>)}
         </>}
 
-        {model.cobra && <CobraPanel c={model.cobra} />}
+        {!model.y_randomisation &&
+          <ValidateOnDemand res={res} runId={runId} model={model}
+                            setError={setError} onRefresh={onRefresh} />}
+
+        {model.cobra
+          ? <CobraPanel c={model.cobra} runId={runId}
+                        candidateId={model.candidate_id} />
+          : <CobraOnDemand runId={runId} model={model} setError={setError} />}
 
         <h3>Look at it</h3>
         <div className="row">
@@ -1883,12 +2885,212 @@ published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test m
 
         <h3>Keep this model</h3>
         <div className="row">
-          <input type="text" placeholder="name it, e.g. ee-NiH2-forward-bic"
+          <input type="text" placeholder={suggested}
             value={name} onChange={e => setName(e.target.value)}
-            style={{ minWidth: 280 }} />
-          <button className="primary" onClick={save}>Save with full metadata</button>
+            style={{ minWidth: 380 }} />
+          <button type="button" className="primary" onClick={save}>
+            Save with full metadata</button>
+          {name !== suggested &&
+            <button type="button" className="ghost" onClick={() => setName(suggested)}>
+              Reset the name</button>}
         </div>
+        <p className="muted">Dataset, outcome, model, descriptor selection,
+          descriptor count, hyperparameters and split &mdash; enough to tell it from
+          its neighbours in the screening table without opening it. Edit it freely;
+          the folder is derived from whatever you type, and a clash gets a
+          numeric suffix rather than overwriting anything.</p>
       </>}
+    </div>
+  );
+}
+
+/* The results board. One row per kept model, scannable side by side - which the
+   stack of prose cards it replaces was not: comparing the hold-out Q2 of model 3
+   with model 11 meant scrolling past two screens of explanation each. The
+   explanation still exists, one click away and in its own tab. */
+function ResultsTable({ res, runId, setError, onRefresh }) {
+  const models = res.models || [];
+  // Where a just-tested model ended up. `rank` is verdict-first, so testing a row
+  // usually moves it - and a silent reorder under the cursor reads as "nothing
+  // happened", because the slot being watched now holds a different model.
+  const [moved, setMoved] = useState(null);
+  const rowRef = useRef(null);
+
+  useEffect(() => {
+    if (moved && rowRef.current)
+      rowRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [moved, res]);
+
+  const wfOf = (m) => (res.workflows || []).find(
+    w => w.workflow_id === m.workflow_id) || {};
+  const label = (reg, key) => {
+    const s = wfOf(reg).spec || {};
+    return s[key] || "";
+  };
+  const openDetail = (m) => window.open(
+    `${location.pathname}#/run/${runId}/model/${m.candidate_id}`, "_blank");
+
+  const cob = (m, key) => {
+    const v = ((m.cobra || {}).pcs || {})[key];
+    return v === null || v === undefined ? null : v;
+  };
+
+  return (
+    <>
+    {moved && <div className={`issue ${moved.verdict === "pass" ? "info" : "warning"}`}>
+      <b>Tested: p = {num(moved.pValue, 3)}, verdict {moved.verdict}.</b>
+      <div className="fix">
+        {moved.from === moved.to
+          ? `That model stays at #${moved.to}.`
+          : `That model moved from #${moved.from} to #${moved.to} - the ranking is `
+            + `verdict first, so a new p-value reorders the table. It is `
+            + `highlighted below.`}
+        {" "}<button type="button" className="link"
+                     onClick={() => setMoved(null)}>dismiss</button>
+      </div>
+    </div>}
+    <div className="scroll">
+      <table className="grid">
+        <thead>
+          <tr>
+            <th colSpan="5" style={{ borderRight: "2px solid #dfe3e8" }}>
+              the model</th>
+            <th colSpan="6" style={{ borderRight: "2px solid #dfe3e8" }}>
+              how well it predicts</th>
+            <th colSpan="6">COBRA battery</th>
+            <th></th>
+          </tr>
+          <tr>
+            <th>#</th><th>model</th><th>selection</th><th>preprocessing</th>
+            <th style={{ borderRight: "2px solid #dfe3e8" }}>descriptors</th>
+            <th title={CV_NESTED_TIP + " " + CV_OPTIMISED_TIP}>CV R&sup2;</th>
+            <th title={"The same figure before descriptor swapping - unsearched, "
+              + "so it is an estimate rather than an optimum. A wide gap means "
+              + "the swap search did most of the work. " + CV_NESTED_TIP}>
+              before swaps</th>
+            <th title="R2 on the held-out ligands referenced to the TRAINING mean.
+This is the statistic the verdict uses.">hold-out Q&sup2;</th>
+            <th title="R2 on the held-out ligands referenced to the held-out set's
+own mean - what sklearn's r2_score reports, so this is the one comparable with a
+published R2_test.">hold-out R&sup2;</th>
+            <th>CV RMSE</th>
+            <th style={{ borderRight: "2px solid #dfe3e8" }}
+                title="y-randomisation: how often the whole descriptor search does
+this well on a shuffled outcome.">p vs chance</th>
+            <th title="Q2 with one ligand held out at a time.">LOO Q&sup2;</th>
+            <th title="Best R2 reached on a shuffled outcome as a fraction of this
+model's own. Lower is better.">chance</th>
+            <th title="How far a held-out prediction moves between bootstrap refits.
+Lower is better.">pred. wander</th>
+            <th title="How far each coefficient moves between bootstrap refits. Large
+here means the descriptors are interchangeable. Lower is better.">coef. wander</th>
+            <th title="Error on the best ligands by measured outcome, held out.
+Lower is better.">MAE best few</th>
+            <th title="Of the ligands it would have told you to make, the fraction
+that were good. Higher is better.">precision</th>
+            <th>verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          {models.map(m => {
+            const t = m.test || {};
+            const w = wfOf(m);
+            return (
+              <tr key={m.candidate_id}
+                  ref={moved && moved.candidateId === m.candidate_id
+                    ? rowRef : undefined}
+                  className={[moved && moved.candidateId === m.candidate_id
+                    ? "movedrow" : "",
+                    m.rank === 1 ? "toprow" : ""].filter(Boolean).join(" ")}>
+                <td>{m.rank}</td>
+                <td>{m.model_label}</td>
+                <td>{(w.selection || {}).method || "-"}</td>
+                <td>{((w.spec || {}).preprocessing) || "-"}</td>
+                {/* One descriptor per line. Every grid cell is nowrap/ellipsis
+                    by default, which here pushed the right-hand columns out of
+                    the window instead of truncating. */}
+                <td className="wrap" style={{ borderRight: "2px solid #dfe3e8" }}
+                    title={(m.features || []).join("\n")}>
+                  {(m.features || []).map(f =>
+                    <span className="one" key={f}>{f.split("::").pop()}</span>)}
+                  <span className="muted">({m.n_features})</span>
+                </td>
+                {/* The refined figure is the headline, because it belongs to the
+                    model that was kept, saved and screened - and to the verdict
+                    at the end of this row. Marked as an optimum, with the
+                    unsearched number in the next column. */}
+                <td><b>{num(m.cv_r2, 2)}</b>
+                  {m.cv_r2_is_optimised &&
+                    <span className="muted" title={CV_OPTIMISED_TIP}> *</span>}</td>
+                <td className="muted">
+                  {m.cv_r2_is_optimised
+                    ? num(m.cv_r2_nested_before_refinement, 2)
+                    : <span title="No swap was accepted, so this is the same
+number as the column to the left.">same</span>}</td>
+                <td>{num(t.q2_external ?? t.r2, 2)}</td>
+                <td>{num(t.r2, 2)}</td>
+                <td>{num(m.cv && m.cv.rmse, 2)}</td>
+                <td style={{ borderRight: "2px solid #dfe3e8" }}>
+                  {m.y_randomisation
+                    ? num(m.y_randomisation.p_value, 3)
+                    : <ValidateOnDemand res={res} runId={runId} model={m}
+                                        setError={setError}
+                                        onRefresh={onRefresh} onMoved={setMoved}
+                                        compact />}</td>
+                {m.cobra ? <>
+                  <td>{num(cob(m, "q2_loo"), 2)}</td>
+                  <td>{num(cob(m, "scaled_r2_max"), 2)}</td>
+                  <td>{num(cob(m, "mad_bootstrap_predictions"), 2)}</td>
+                  <td>{num(cob(m, "mad_bootstrap_coefficients"), 2)}</td>
+                  <td>{num(cob(m, "mae_extrapolated"), 2)}</td>
+                  <td>{num(cob(m, "campaign_precision"), 2)}</td>
+                </> : <td colSpan="6" className="muted">
+                  not run -{" "}
+                  <CobraOnDemand runId={runId} model={m} setError={setError}
+                                 compact />
+                </td>}
+                <td><span className={`tag ${(m.validity || {}).verdict}`}>
+                  {(m.validity || {}).verdict}</span></td>
+                <td><button className="link" onClick={() => openDetail(m)}>
+                  detail &#8599;</button></td>
+              </tr>);
+          })}
+        </tbody>
+      </table>
+    </div>
+    </>
+  );
+}
+
+/* A hold-out fraction is a request. Whole ligands move together, three of the
+   strategies cannot act on a fraction at all, and the two group-based ones only
+   aim at it - so a run configured at 80/20 has to be able to show where it
+   landed, per workflow, rather than leaving the reader to divide n_test by n. */
+function HoldOutNote({ res }) {
+  const h = res.hold_out;
+  if (!h) return null;
+  const off = h.per_split.filter(p => p.honours_test_size === false ||
+    (p.achieved !== null && Math.abs(p.achieved - h.requested_test_size) > 0.02));
+  // One line per *split*, not per workflow: a run with three selections over one
+  // split reported the same sentence three times, which reads as a fault.
+  const bySplit = new Map();
+  for (const p of off) {
+    const seen = bySplit.get(p.strategy);
+    if (seen) seen.n += 1; else bySplit.set(p.strategy, { ...p, n: 1 });
+  }
+  return (
+    <div className="issue info" style={{ marginTop: 8 }}>
+      <b>Hold-out: you asked for {h.requested_label}.</b>
+      <div className="fix">
+        {bySplit.size === 0
+          ? "Every workflow held out within two points of that."
+          : [...bySplit.values()].map(p => <div key={p.strategy}>
+              <b>{p.label || p.strategy}{p.n > 1 ? ` (${p.n} workflows)` : ""}</b>
+              {`: ${p.n_train} train / ${p.n_test} test, ` +
+               `${Math.round(100 * p.achieved)}% held out` +
+               (p.reason ? ` - ${p.reason}.` : ".")}
+            </div>)}
+      </div>
     </div>
   );
 }
@@ -1899,9 +3101,14 @@ function StepResults({ runId, setError }) {
   const [wfPlot, setWfPlot] = useState("outcome_distribution");
   const [wfId, setWfId] = useState(null);
 
-  useEffect(() => { setRes(null); api(`/api/runs/${runId}`).then(r => {
-    setRes(r); setWfId(r.workflows[0] && r.workflows[0].workflow_id);
-  }).catch(e => setError(e.message)); }, [runId]);
+  // Returns its promise: an on-demand test awaits this before clearing its
+  // spinner, so the button never goes idle while the table is still the old one.
+  const reload = useCallback(() => {
+    return api(`/api/runs/${runId}`).then(r => {
+      setRes(r); setWfId(w => w || (r.workflows[0] && r.workflows[0].workflow_id));
+    }).catch(e => setError(e.message));
+  }, [runId]);
+  useEffect(() => { setRes(null); reload(); }, [runId]);
 
   if (!res) return <div className="card"><p className="muted">Loading results...</p></div>;
 
@@ -1911,18 +3118,23 @@ function StepResults({ runId, setError }) {
         <div className="spread">
           <div>
             <h2>{res.models.length} models kept out of {res.n_candidates} tried</h2>
-            <p className="hint">Modelling {res.outcome} for {res.dataset.n_ligands} ligands
+            <p className="hint">Modelling {outcomeLabel(res.outcome)} for
+              {" "}{res.dataset.n_ligands} ligands
+              {res.dataset.n_rows > res.dataset.n_ligands
+                ? ` over ${res.dataset.n_rows} rows` : ""}
               with {res.dataset.n_descriptors} descriptors from{" "}
               {res.spec.feature_sets.join(", ")}. Ranked by cross-validated R2, with any
               model that fails — or was never given — a statistical check pushed down.</p>
             {res.feature_provenance.n_incomplete > 0 &&
               <div className="issue warning">
-                <b>{res.feature_provenance.n_incomplete} ligand(s) had missing descriptors</b>
+                <b>{res.feature_provenance.n_incomplete} row(s) had missing
+                  descriptors</b>
                 <div className="fix">{res.feature_provenance.drop_incomplete
                   ? "They were left out of this run entirely."
                   : "They were kept, with their gaps filled by the training-set median."}</div>
               </div>}
             <CrossValidationNote res={res} />
+            <HoldOutNote res={res} />
           </div>
           <a className="ghost" style={{ textDecoration: "none", padding: "7px 14px" }}
              href={`/api/runs/${runId}/manifest`} target="_blank">Full provenance record</a>
@@ -1958,15 +3170,48 @@ function StepResults({ runId, setError }) {
                 {w.label}</option>)}
             </select>}
         </div>
-        <PlotBox runId={runId} kind={wfPlot}
-          workflowId={wfPlot === "split_composition" || wfPlot === "selection_scores"
-            ? wfId : null} />
+        {/* The split is the one stage where "which molecules" is the question,
+            so it gets the interactive version with the structure on hover. */}
+        {wfPlot === "split_composition"
+          ? <BokehBox path={`/api/runs/${runId}/interactive-split`
+              + (wfId ? `?workflow_id=${wfId}` : "")}
+              reloadKey={`${runId}-${wfId}`}
+              caption="Hover a point for the molecule, its structure and how many
+                       measurements of it are in the table. Click a legend entry to
+                       hide that set. The orange line is each side's median." />
+          : <PlotBox runId={runId} kind={wfPlot}
+              workflowId={wfPlot === "selection_scores" ? wfId : null} />}
       </div>
 
       <div className="card">
-        <h2>Models</h2>
-        {res.models.map(m => <ModelCard key={m.candidate_id} res={res} model={m}
-          runId={runId} onSaved={setSaved} setError={setError} />)}
+        <div className="spread">
+          <div>
+            <h2>Results</h2>
+            <p className="hint">One row per kept model. <b>detail &#8599;</b> opens
+              that model on its own page in a new tab - the equation, the checks,
+              the plots, the descriptor swaps and the full COBRA battery - so you
+              can keep this table open beside it.</p>
+          </div>
+          <button className="ghost" onClick={reload}>Refresh</button>
+        </div>
+        {res.validation_scope && <p className="hint">
+          <b>Tested against chance:</b> {res.validation_scope.n_tested} of{" "}
+          {res.validation_scope.n_kept} kept model(s)
+          {res.validation_scope.n_tested_on_demand > 0 &&
+            ` (${res.validation_scope.n_tested_on_demand} of them on demand)`}
+          {" - "}{res.validation_scope.reason}. An <b>untested</b> verdict is not a
+          pass; use <b>test it</b> in the p-value column to settle one.</p>}
+        {res.cobra_scope && <p className="hint">
+          <b>COBRA battery:</b> ran on {res.cobra_scope.n_run} of{" "}
+          {res.cobra_scope.n_kept} kept model(s)
+          {res.cobra_scope.n_run_on_demand > 0 &&
+            ` (${res.cobra_scope.n_run_on_demand} of them on demand)`}
+          {" - "}{res.cobra_scope.reason}. Where the columns are empty you can run
+          it per model from the table.</p>}
+        {/* `onRefresh` was declared and never passed. A new p-value changes the
+            verdict and so the rank of every row, which no single cell can patch. */}
+        <ResultsTable res={res} runId={runId} setError={setError}
+                      onRefresh={reload} />
       </div>
 
       <div className="card">
@@ -1990,16 +3235,726 @@ function StepResults({ runId, setError }) {
   );
 }
 
+/* --------------------------------------------------------- screening --- */
+/* Its own step, not a button at the bottom of Library. Screening several models
+   at once is the point: "these two disagree about that ligand" is the useful
+   observation and it is invisible when each model is screened on its own page. */
+/* A null-safe comparator, used by every sortable table here. Many of the columns
+   are legitimately absent - COBRA runs on some models, the permutation test on a
+   few - and `null` must sort last in BOTH directions, or descending order fills
+   the top of the table with blanks. */
+/* The same order `pipeline.VERDICT_ORDER` uses, so the screening table and the
+   results ranking cannot disagree about which model is better. "untested" sits
+   second, not last: nobody having tested a model must not promote it above a
+   tested pass, but it is not a measured failure either. Alphabetical sorting -
+   what a plain string comparator gives - put borderline first and pass third. */
+const VERDICT_ORDER = { pass: 0, untested: 1, borderline: 2, fail: 3 };
+
+function bySortKey(key, dir) {
+  return (a, b) => {
+    if (key === "verdict") {
+      const rx = VERDICT_ORDER[a.verdict] ?? 4;
+      const ry = VERDICT_ORDER[b.verdict] ?? 4;
+      if (rx !== ry) return dir === "asc" ? rx - ry : ry - rx;
+      return 0;
+    }
+    const x = a[key], y = b[key];
+    const xn = x === null || x === undefined || x === "";
+    const yn = y === null || y === undefined || y === "";
+    if (xn && yn) return 0;
+    if (xn) return 1;            // nulls last, whichever way we are sorting
+    if (yn) return -1;
+    if (typeof x === "number" && typeof y === "number")
+      return dir === "asc" ? x - y : y - x;
+    const c = String(x).localeCompare(String(y));
+    return dir === "asc" ? c : -c;
+  };
+}
+
+/* A clickable header. One click sorts ascending, a second descending - the arrow
+   says which. There was no sortable table anywhere in this app before, so this is
+   the whole mechanism. */
+function SortTh({ label, k, sort, setSort, title, style }) {
+  const active = sort.key === k;
+  return (
+    <th className={`sortable ${active ? "active" : ""}`} style={style} title={title}
+        onClick={() => setSort(active && sort.dir === "asc"
+          ? { key: k, dir: "desc" } : { key: k, dir: "asc" })}>
+      {label}<span className="arrow">{active ? (sort.dir === "asc" ? "▲" : "▼") : "⇅"}</span>
+    </th>
+  );
+}
+
+/* Testing an untested model from the screening table. `ValidateOnDemand` needs the
+   run's own `res` for its cost estimate and its scope text; here we have only a
+   flattened row, so this is the minimal version - same endpoint, same effect. */
+function ScreeningValidate({ model, setError, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(null);
+  const go = async () => {
+    setBusy(true); setError && setError(null);
+    try {
+      const r = await post(`/api/runs/${model.run_id}/validate`,
+                           { candidate_id: model.candidate_id });
+      setDone(r);
+      if (onDone) await onDone();
+    } catch (e) { setError ? setError(e.message) : alert(e.message); }
+    finally { setBusy(false); }
+  };
+  if (done) {
+    const p = done.y_randomisation.p_value;
+    return p === null || p === undefined
+      ? <span className="muted" title={done.y_randomisation.note}>
+          ran, unscorable</span>
+      : <span>{num(p, 3)}</span>;
+  }
+  return <button type="button" className="link" disabled={busy} onClick={go}
+    title="Runs the permutation test for this model now. It redoes the whole
+descriptor search on every shuffle, so it takes a while - and it can change this
+model's verdict and therefore its place in the table.">
+    {busy ? "testing..." : "test it"}</button>;
+}
+
+function Screening({ session, setError }) {
+  const [origins, setOrigins] = useState(null);
+  const [origin, setOrigin] = useState("");
+  const [sets, setSets] = useState([]);
+  const [outcome, setOutcome] = useState("");
+  const [list, setList] = useState(null);
+  const [picked, setPicked] = useState([]);
+  const [sort, setSort] = useState({ key: "cv_r2", dir: "desc" });
+  const [res, setRes] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [drawn, setDrawn] = useState(false);
+  const [mapKey, setMapKey] = useState(null);
+  const [useSession, setUseSession] = useState(false);
+  const [averaged, setAveraged] = useState(true);
+  const [collapse, setCollapse] = useState(false);
+  const [ligSort, setLigSort] = useState({ key: "mean_prediction", dir: "desc" });
+  const [proj, setProj] = useState(null);
+  const [showCorr, setShowCorr] = useState(false);
+
+  useEffect(() => {
+    api("/api/screening/origins").then(d => {
+      setOrigins(d.origins);
+      if (d.origins.length) setOrigin(d.origins[0].file_sha256_16);
+    }).catch(e => setError(e.message));
+  }, []);
+
+  const chosenOrigin = (origins || []).find(o => o.file_sha256_16 === origin);
+  // Reloaded rather than regrouped client-side: the grouping needs the code
+  // fingerprint and the table hash, which only the backend has.
+  useEffect(() => { if (list) load(); }, [collapse]);
+
+  // Reset the downstream choices when the origin changes: a descriptor set or an
+  // outcome from another file is meaningless here.
+  useEffect(() => {
+    if (!chosenOrigin) return;
+    setSets([]); setPicked([]); setList(null); setRes(null);
+    setOutcome(chosenOrigin.outcomes.includes("ddg") ? "ddg"
+      : (chosenOrigin.outcomes[0] || ""));
+  }, [origin]);
+
+  const load = async () => {
+    setBusy(true); setError(null); setRes(null);
+    try {
+      setList(await post("/api/screening/models", {
+        file_sha256_16: origin, feature_sets: sets, outcome, collapse }));
+      setPicked([]);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const toggle = (k) => setPicked(
+    p => p.includes(k) ? p.filter(x => x !== k) : [...p, k]);
+
+  const rows = list ? [...list.models].sort(bySortKey(sort.key, sort.dir)) : [];
+  const chosenRows = rows.filter(r => picked.includes(r.key));
+
+  // A per-model prediction lives under `predictions[key].value`, which the flat
+  // comparator cannot reach - so flatten it to `p_<key>` first. Sorting happens
+  // over ALL the predicted ligands and the first hundred are then shown, rather
+  // than sorting the hundred that happened to be on screen.
+  const sortedLigands = !res ? [] : [...res.ligands]
+    .map(r => {
+      const flat = { ...r };
+      for (const m of res.models)
+        flat[`p_${m.key}`] = (r.predictions[m.key] || {}).value ?? null;
+      return flat;
+    })
+    .sort(bySortKey(ligSort.key, ligSort.dir));
+
+  const screen = async () => {
+    setBusy(true); setRes(null); setMapKey(null); setProj(null); setError(null);
+    try {
+      const r = await post("/api/screening", {
+        models: chosenRows.map(m => m.saved_folder
+          ? { folder: m.saved_folder }
+          : { run_id: m.run_id, candidate_id: m.candidate_id }),
+        session_id: useSession && session ? session.session_id : null,
+      });
+      setRes(r);
+      setMapKey((r.models.find(m => m.folder) || {}).folder || null);
+      // One map over the union of the chosen models' descriptors, which is the
+      // picture a screening decision is actually made on.
+      setProj(await post("/api/screening/projection", {
+        models: chosenRows.map(m => m.saved_folder
+          ? { folder: m.saved_folder }
+          : { run_id: m.run_id, candidate_id: m.candidate_id }),
+        ligands: (r.ligands || []).map(l => l.ligand_smiles),
+      }).catch(() => null));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const download = async (folder) => {
+    setBusy(true);
+    try {
+      const r = await post(`/api/models/${folder}/predict-export`,
+        { use_virtual_space: !useSession, with_structures: true,
+          ligands: useSession && session ? undefined : undefined });
+      window.location = `/api/download?path=${encodeURIComponent(r.path)}`;
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!origins) return <div className="card"><p className="muted">Looking for
+    finished runs...</p></div>;
+  if (!origins.length) return (
+    <div className="card">
+      <h2>Nothing to screen with yet</h2>
+      <p className="hint">Screening applies a model you have already fitted to
+        every ligand in the descriptor databases. Run a pipeline first; every kept
+        model of every finished run then appears here, saved or not.</p>
+    </div>);
+
+  return (
+    <>
+      <div className="card">
+        <h2>Which data, and which descriptors</h2>
+        <p className="hint">Pick the file the models were fitted on and the
+          descriptor databases they must use. A file is identified by its own
+          contents, not by its project name &mdash; the same spreadsheet uploaded
+          twice is one origin here, however it was labelled each time.</p>
+        <div className="row">
+          <div style={{ minWidth: 280 }}>
+            <label className="field">Data origin</label>
+            <select value={origin} onChange={e => setOrigin(e.target.value)}>
+              {origins.map(o => <option key={o.file_sha256_16} value={o.file_sha256_16}>
+                {o.label} &mdash; {o.n_runs} run{o.n_runs === 1 ? "" : "s"}
+              </option>)}
+            </select>
+            {chosenOrigin && <div className="muted">
+              {chosenOrigin.files.join(", ") || "file unknown"}
+              {chosenOrigin.n_sessions > 1 &&
+                ` - uploaded ${chosenOrigin.n_sessions} times`}
+            </div>}
+          </div>
+          <div>
+            <label className="field">Outcome</label>
+            <select value={outcome} onChange={e => setOutcome(e.target.value)}>
+              {(chosenOrigin ? chosenOrigin.outcomes : []).map(o =>
+                <option key={o} value={o}>{outcomeLabel(o)}</option>)}
+            </select>
+            {/* Not a column: CV R2 for an ee model and a ddG model are not
+                comparable, and this table is ranked by CV R2. Filtering here
+                catches that before any box is ticked. */}
+            <div className="muted">One at a time &mdash; the scores are not
+              comparable across outcomes.</div>
+          </div>
+          <button className="primary" onClick={load} disabled={busy || !origin}>
+            {busy ? "Looking..." : "Show the models"}</button>
+        </div>
+        {chosenOrigin && <div style={{ marginTop: 10 }}>
+          <label className="field">Descriptor databases the model must use
+            {" "}<span className="muted">(none ticked = any)</span></label>
+          {chosenOrigin.feature_sets.map(fs => (
+            <Pick key={fs} on={sets.includes(fs)} label={fs}
+                  onClick={() => setSets(s => s.includes(fs)
+                    ? s.filter(x => x !== fs) : [...s, fs])} />
+          ))}
+        </div>}
+      </div>
+
+      {list && <div className="card">
+        <div className="spread">
+          <div>
+            <h2>{list.n_models} model{list.n_models === 1 ? "" : "s"} fitted on
+              this data</h2>
+            <p className="hint">Every kept model of every matching run, plus every
+              saved model &mdash; nothing is left out, so the ordering is a
+              statement about all of them. Click a column heading to sort by it;
+              click again to reverse. {list.n_saved} of these are saved to disk;
+              the rest are refitted from their run when you screen, which gives
+              the same prediction.</p>
+          </div>
+          <button type="button" className="ghost"
+                  onClick={() => setPicked([])}>Clear</button>
+        </div>
+        <Pick on={collapse} onClick={() => setCollapse(!collapse)}
+          label="Collapse repeated runs of the same configuration"
+          meta={list.collapsed
+            ? `${list.collapsed.n_groups_merged} group(s) merged, `
+              + `${list.collapsed.n_rows_merged} rows into `
+              + `${list.collapsed.n_groups_merged}`
+            : undefined}
+          desc="Groups rows only where the model, its hyperparameters, the
+                selection, the preprocessing, the descriptors, the split, the
+                folds, the modelling table AND the code that produced them all
+                match - so a merged group is one configuration run more than once,
+                not two different models that happen to look alike in the visible
+                columns." />
+        {list.table_hashes.length > 1 && <div className="issue info">
+          <b>These models were not all fitted on the same rows.</b>
+          <div className="fix">{list.table_hashes.length} different modelling
+            tables appear here &mdash; a different outcome column, a different
+            replicate policy or a different set of dropped ligands. Their
+            cross-validated scores are not strictly comparable with each other,
+            even though the file is the same.</div>
+        </div>}
+        {list.skipped_runs.length > 0 && <p className="muted">
+          {list.skipped_runs.length} run(s) left out: {list.skipped_runs[0].reason}.
+        </p>}
+        <div className="scroll">
+          <table className="grid">
+            <thead>
+              <tr>
+                <th style={{ width: 28 }}></th>
+                <SortTh label="model" k="model_label" sort={sort} setSort={setSort} />
+                <SortTh label="settings" k="hyperparameters_label" sort={sort}
+                        setSort={setSort}
+                        title="The model's hyperparameters. Without this column two
+rows can look identical and score very differently: on this data ridge alpha over
+0.01 to 100 spans CV R2 0.076 to 0.430 with the same descriptors, the same split
+and the same folds." />
+                <SortTh label="selection" k="selection" sort={sort} setSort={setSort} />
+                <SortTh label="preprocessing" k="preprocessing" sort={sort} setSort={setSort} />
+                <th style={{ borderRight: "2px solid #dfe3e8" }}>descriptors</th>
+                <SortTh label="CV R2" k="cv_r2" sort={sort} setSort={setSort}
+                        title={CV_NESTED_TIP} />
+                <SortTh label="hold-out Q2" k="test_q2" sort={sort} setSort={setSort}
+                        title="R2 on the held-out ligands against the TRAINING mean." />
+                <SortTh label="hold-out R2" k="test_r2" sort={sort} setSort={setSort}
+                        title="R2 against the held-out set's own mean - comparable with a published R2_test." />
+                <SortTh label="CV RMSE" k="cv_rmse" sort={sort} setSort={setSort} />
+                <SortTh label="p vs chance" k="p_value" sort={sort} setSort={setSort}
+                        style={{ borderRight: "2px solid #dfe3e8" }} />
+                <SortTh label="split" k="split_strategy" sort={sort} setSort={setSort}
+                        title="The train/test hold-out this model was judged on." />
+                <SortTh label="train / test" k="split_n_train" sort={sort} setSort={setSort} />
+                <SortTh label="held out" k="split_achieved" sort={sort} setSort={setSort}
+                        title="The fraction actually held out, which is not always the fraction requested." />
+                <SortTh label="folds" k="cv_folds" sort={sort} setSort={setSort}
+                        style={{ borderRight: "2px solid #dfe3e8" }}
+                        title="Inner train/validation folds that ran." />
+                <SortTh label="verdict" k="verdict" sort={sort} setSort={setSort}
+                        title="pass, then untested, then borderline, then fail -
+the same order the results page ranks by. Untested is not last: nobody having
+tested a model does not make it worse than one that measurably failed." />
+                <SortTh label="labels" k="labels" sort={sort} setSort={setSort}
+                        title="How the outcome column was preprocessed - whether
+repeated measurements of one molecule were collapsed or every row kept. Read from
+the run's own record, so it cannot change after the fact." />
+                <SortTh label="fitted on" k="fitted_on" sort={sort} setSort={setSort}
+                        title="What the estimator that PREDICTS was fitted on.
+Screening refits on every measured row; the scores in this table were measured on
+the training split alone." />
+                <SortTh label="saved" k="saved" sort={sort} setSort={setSort} />
+                <SortTh label="code" k="code" sort={sort} setSort={setSort}
+                        title="Fingerprint of the code that produced the run. Two
+runs can differ only in this: one model's CV R2 stepped 0.840 to 0.779 across 39
+runs while its hold-out numbers never moved, and the first of those steps happened
+under the same git commit." />
+                <SortTh label="run" k="created_utc" sort={sort} setSort={setSort} />
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(m => (
+                <tr key={m.key} className={picked.includes(m.key) ? "toprow" : ""}>
+                  <td><input type="checkbox" checked={picked.includes(m.key)}
+                             onChange={() => toggle(m.key)} /></td>
+                  <td>{m.model_label}
+                    {m.n_repeats > 1 && <span className="muted"
+                      title={m.note}> x{m.n_repeats}</span>}</td>
+                  <td className="muted">{m.hyperparameters_label || "none"}</td>
+                  <td>{m.selection || "-"}</td>
+                  <td>{m.preprocessing || "-"}</td>
+                  <td className="wrap" style={{ borderRight: "2px solid #dfe3e8" }}
+                      title={(m.features || []).join("\n")}>
+                    {(m.features || []).map(f =>
+                      <span className="one" key={f}>{f.split("::").pop()}</span>)}
+                    <span className="muted">({m.n_features})</span></td>
+                  <td><b>{num(m.cv_r2, 2)}</b>
+                    {m.cv_r2_is_optimised &&
+                      <span className="muted" title={CV_OPTIMISED_TIP}> *</span>}
+                    {m.cv_r2_spread ? <span className="muted"
+                      title={`spread across ${m.n_repeats} identical runs`}>
+                      {" "}&plusmn;{num(m.cv_r2_spread, 2)}</span> : null}</td>
+                  <td>{num(m.test_q2, 2)}</td>
+                  <td>{num(m.test_r2, 2)}</td>
+                  <td>{num(m.cv_rmse, 2)}</td>
+                  <td style={{ borderRight: "2px solid #dfe3e8" }}>
+                    {m.p_value === null || m.p_value === undefined
+                      ? (m.run_id && m.candidate_id
+                        ? <ScreeningValidate model={m} setError={setError}
+                                             onDone={load} />
+                        : <span className="muted">not tested</span>)
+                      : num(m.p_value, 3)}</td>
+                  <td>{(m.split || {}).strategy || "-"}</td>
+                  <td>{(m.split || {}).n_train ?? "-"} / {(m.split || {}).n_test ?? "-"}</td>
+                  <td title={(m.split || {}).test_size_reason || ""}>
+                    {(m.split || {}).achieved_test_fraction === null ||
+                     (m.split || {}).achieved_test_fraction === undefined
+                      ? "-"
+                      : `${Math.round(100 * m.split.achieved_test_fraction)}%`}
+                    {(m.split || {}).requested_test_size !== null &&
+                     (m.split || {}).requested_test_size !== undefined &&
+                     Math.abs((m.split.achieved_test_fraction ?? 0)
+                              - m.split.requested_test_size) > 0.02 &&
+                      <span className="muted"
+                            title={`asked for ${Math.round(100 * m.split.requested_test_size)}%`}> !</span>}
+                  </td>
+                  <td style={{ borderRight: "2px solid #dfe3e8" }}>{m.cv_folds ?? "-"}</td>
+                  <td><span className={`tag ${m.verdict || "untested"}`}>
+                    {m.verdict || "untested"}</span></td>
+                  <td className="muted">{m.labels || "-"}</td>
+                  <td className="muted"
+                      title={m.fitted_on === "train+test"
+                        ? "Refitted on every measured row before predicting."
+                        : "Fitted on the training split only."}>
+                    {m.fitted_on || "-"}</td>
+                  <td>{m.saved ? <span className="tag">saved</span>
+                    : <span className="muted">no</span>}</td>
+                  <td className="muted" title={m.git_commit
+                    ? `git ${m.git_commit}` : "no code fingerprint recorded"}>
+                    {(m.code || "-").slice(0, 8)}</td>
+                  <td className="muted" title={m.repeat_runs
+                    ? m.repeat_runs.join("\n") : (m.run_id || "")}>
+                    {(m.created_utc || "").slice(0, 16).replace("T", " ")}</td>
+                </tr>))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" disabled={busy || !chosenRows.length}
+                  onClick={screen}>
+            {busy ? "Predicting..."
+              : `Screen the library with ${chosenRows.length || "no"} model`
+                + (chosenRows.length === 1 ? "" : "s")}</button>
+          {chosenRows.length > 1 &&
+            <Pick on={averaged} onClick={() => setAveraged(!averaged)}
+              label="Show the average across the chosen models"
+              desc="Each model keeps its own column either way. The average is
+                    unweighted, and the spread beside it is the models'
+                    disagreement - which is not any one model's own uncertainty." />}
+          {session && session.clean &&
+            <Pick on={useSession} onClick={() => setUseSession(!useSession)}
+              label="Only the ligands in the current table"
+              desc="Otherwise every ligand in the descriptor databases that none of
+                    these models already has a measurement for - screening your own
+                    training set is not screening." />}
+        </div>
+      </div>}
+
+      {res && <div className="card">
+        <div className="spread">
+          <div>
+            <h2>{res.n_predicted} ligands scored</h2>
+            <p className="hint">Predicting {outcomeLabel(res.outcome)} from{" "}
+              {res.candidate_source}. {res.note}</p>
+          </div>
+        </div>
+        {res.fit_note && <div className="issue info">
+          <b>These predictions are not from the fit the scores describe.</b>
+          <div className="fix">{res.fit_note}</div>
+        </div>}
+        {res.models.map((m) => (
+          <React.Fragment key={m.key}>
+            {m.message && <div className="issue info"><b>{m.name}:</b>{" "}
+              {m.message}</div>}
+            {m.n_skipped_no_descriptors > 0 && <p className="muted">
+              {m.name}: {m.n_skipped_no_descriptors} ligand(s) skipped for missing
+              descriptors.</p>}
+            {(m.database_drift || []).map((d, j) => (
+              <div key={j} className={`issue ${d.provenance_intact ? "info" : "warning"}`}>
+                <b>{m.name} - {d.feature_set}: version {d.saved_version} when
+                  saved, {d.current_version} now</b>
+                <div className="fix">{d.message}</div>
+              </div>))}
+          </React.Fragment>
+        ))}
+
+        <div className="row" style={{ margin: "10px 0" }}>
+          <button className="ghost" onClick={() => setDrawn(!drawn)}>
+            {drawn ? "Hide the structures" : "Draw the structures"}</button>
+          {res.models.filter(m => m.folder).map(m => (
+            <button key={m.key} className="ghost" disabled={busy}
+                    onClick={() => download(m.folder)}>
+              Excel: {m.name}</button>))}
+          {res.models.some(m => !m.folder) && <span className="muted">
+            The Excel export needs a saved model; save one from its detail page to
+            download its full table.</span>}
+        </div>
+
+        <div className="scroll">
+          <table className="grid">
+            <thead><tr>
+              <th>#</th>{drawn && <th>structure</th>}
+              <SortTh label="ligand" k="ligand_smiles" sort={ligSort}
+                      setSort={setLigSort} />
+              {res.models.map(m => <SortTh key={m.key} label={m.name}
+                k={`p_${m.key}`} sort={ligSort} setSort={setLigSort}
+                title={`${m.model_label} - sort the table by this model alone.`} />)}
+              {res.models.length > 1 && averaged && <>
+                <SortTh label="mean" k="mean_prediction" sort={ligSort}
+                        setSort={setLigSort}
+                        title="Unweighted mean of the models' predictions for this ligand." />
+                <SortTh label="of" k="n_models" sort={ligSort} setSort={setLigSort}
+                        title="How many of the chosen models produced a value for this
+ligand. Not always all of them - one may lack a descriptor the others have - so a
+mean over two is not the same claim as a mean over five." />
+                <SortTh label="spread" k="spread_across_models" sort={ligSort}
+                        setSort={setLigSort}
+                        title="The disagreement between the models for this ligand. A
+large spread on a high mean is a ligand worth measuring precisely because the
+models cannot agree about it." /></>}
+              <SortTh label="already tested" k="already_measured" sort={ligSort}
+                      setSort={setLigSort} />
+            </tr></thead>
+            <tbody>{sortedLigands.slice(0, 100).map((r, i) => (
+              <tr key={r.ligand_smiles}>
+                <td>{i + 1}</td>
+                {drawn && <td><Structure smiles={r.ligand_smiles} size={90} /></td>}
+                <td className="smiles">{r.ligand_smiles}</td>
+                {res.models.map(m => {
+                  const p = r.predictions[m.key] || {};
+                  return <td key={m.key}
+                    title={p.within_training_range === false
+                      ? "Outside the range this model was trained on - an extrapolation."
+                      : ""}>
+                    {num(p.value, 2)}
+                    {p.within_training_range === false &&
+                      <span className="muted"> ↑</span>}</td>;
+                })}
+                {res.models.length > 1 && averaged && <>
+                  <td><b>{num(r.mean_prediction, 2)}</b></td>
+                  <td className="muted">{r.n_models}</td>
+                  <td>{num(r.spread_across_models, 2)}</td></>}
+                <td>{r.in_training_set
+                  ? <span className="tag">trained on it</span>
+                  : r.already_measured
+                    ? <span className="tag">held out, measured</span> : "no"}</td>
+              </tr>))}</tbody>
+          </table>
+        </div>
+        {res.ligands.length > 100 && <p className="muted">
+          Showing the first 100 of {res.ligands.length} in the current sort order.
+          The Excel download has all of them, and sorting here reorders all
+          {" "}{res.ligands.length} before the cut &mdash; it is not a sort of the
+          hundred on screen.</p>}
+      </div>}
+
+      {res && proj && <div className="card">
+        <h2>The ligand space, over every descriptor these models use</h2>
+        <p className="hint">One map for the whole selection, projected over the
+          {" "}<b>{proj.n_descriptors}</b> descriptors your {proj.n_models} chosen
+          model{proj.n_models === 1 ? "" : "s"} use between them, and coloured by
+          their mean prediction. Squares are the molecules already measured, at
+          their <i>measured</i> value on the same scale; circles are library
+          candidates at their predicted value.</p>
+        <div className="metrics">
+          {proj.measured_summary && <div className="metric">
+            <b>{proj.measured_summary.min} to {proj.measured_summary.max}</b>
+            <span>measured, over {proj.measured_summary.n} molecules</span></div>}
+          {proj.prediction_summary && <div className="metric">
+            <b>{proj.prediction_summary.min} to {proj.prediction_summary.max}</b>
+            <span>predicted, over {proj.prediction_summary.n} candidates</span></div>}
+          {proj.prediction_summary && <div className="metric">
+            <b>{proj.prediction_summary.median}</b>
+            <span>median prediction (measured
+              {" "}{proj.measured_summary && proj.measured_summary.median})</span></div>}
+        </div>
+        {/* The comparison worth making, and the one that catches a linear model
+            walking off the end of its training range. */}
+        {proj.prediction_summary && proj.measured_summary &&
+         (proj.prediction_summary.min < proj.measured_summary.min - 2 * (proj.measured_summary.sd || 0) ||
+          proj.prediction_summary.max > proj.measured_summary.max + 2 * (proj.measured_summary.sd || 0)) &&
+          <div className="issue warning">
+            <b>The predictions run well outside the measured range.</b>
+            <div className="fix">Measured {proj.measured_summary.min} to
+              {" "}{proj.measured_summary.max}; predicted
+              {" "}{proj.prediction_summary.min} to {proj.prediction_summary.max}.
+              A linear model has no ceiling, so a candidate far from every square
+              on this map can be assigned a value no chemistry supports. Treat the
+              extremes as "worth measuring", not as measurements.</div>
+          </div>}
+        {proj.models_not_fully_placed.length > 0 && <div className="issue warning">
+          <b>{proj.models_not_fully_placed.length} model(s) are not fully
+            represented.</b>
+          <div className="fix">Some of their descriptors could not be rebuilt from
+            {" "}{proj.feature_sets.join(", ")}, so those axes are missing from this
+            projection: {proj.descriptors_dropped.slice(0, 4)
+              .map(d => d.split("::").pop()).join(", ")}
+            {proj.descriptors_dropped.length > 4
+              ? ` and ${proj.descriptors_dropped.length - 4} more` : ""}.</div>
+        </div>}
+        {proj.table_hashes.length > 1 && <div className="issue info">
+          <b>These models were not all fitted on the same rows.</b>
+          <div className="fix">{proj.table_hashes.length} different modelling
+            tables, so the measured set drawn here is not the one any single model
+            saw on its own.</div>
+        </div>}
+        <BokehBox payload={proj} caption={proj.note} />
+
+        {/* The descriptors the map is drawn over, named. "9 descriptors" is not
+            enough to know what the axes mean. */}
+        <details style={{ marginTop: 8 }}>
+          <summary>The {proj.n_descriptors} descriptors on this map, and which
+            model uses each</summary>
+          <div className="scroll" style={{ marginTop: 8 }}>
+            <table className="grid">
+              <thead><tr><th>descriptor</th>
+                {proj.descriptors_by_model.map(m =>
+                  <th key={m.key} title={m.key}>{m.name}</th>)}</tr></thead>
+              <tbody>
+                {proj.descriptors.map(d => (
+                  <tr key={d}>
+                    <td className="wrap">{d.split("::").pop()}
+                      <span className="muted"> {d.split("::")[0]}</span></td>
+                    {proj.descriptors_by_model.map(m => (
+                      <td key={m.key}>{m.features.includes(d)
+                        ? <span className="tag">yes</span>
+                        : <span className="muted">-</span>}</td>))}
+                  </tr>))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        {/* A PCA answers "how much of the spread do two axes carry"; it does not
+            answer "do two of these descriptors say the same thing". Different
+            question, so a different plot rather than a re-reading of this one. */}
+        {proj.correlation && <>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button type="button" className="ghost"
+                    onClick={() => setShowCorr(!showCorr)}>
+              {showCorr ? "Hide the descriptor correlation"
+                        : "Show how these descriptors correlate"}</button>
+            {proj.correlation.worst_pair && <span className="muted">
+              worst pair: {proj.correlation.worst_pair.a} /{" "}
+              {proj.correlation.worst_pair.b} at R&sup2;{" "}
+              {num(proj.correlation.worst_pair.r2, 2)}</span>}
+          </div>
+          {showCorr && (proj.correlation.error
+            ? <div className="issue warning"><b>{proj.correlation.error}</b></div>
+            : <BokehBox payload={proj.correlation}
+                caption={`Signed Pearson r over the ${proj.correlation.n_rows} `
+                  + `measured molecules that have all `
+                  + `${proj.correlation.n_descriptors} descriptors. The number is `
+                  + `in each cell: colour tells you "quite correlated", only the `
+                  + `figure tells you whether a pair is past the R2 = 0.5 limit `
+                  + `the stepwise search enforces.`} />)}
+        </>}
+      </div>}
+
+      {res && mapKey && <div className="card">
+        <div className="spread">
+          <div>
+            <h2>One model at a time, for comparison</h2>
+            <p className="hint">Squares outlined in black are the ligands already
+              measured, shown at their <i>measured</i> value; circles are library
+              candidates at their predicted value, on the same colour scale. A
+              bright circle far from every square is the interesting case - and the
+              one the model is extrapolating hardest to.</p>
+          </div>
+          {res.models.filter(m => m.folder).length > 1 &&
+            <div>
+              <label className="field">Model</label>
+              <select value={mapKey} onChange={e => setMapKey(e.target.value)}>
+                {res.models.filter(m => m.folder).map(m =>
+                  <option key={m.key} value={m.folder}>{m.name}</option>)}
+              </select>
+            </div>}
+        </div>
+        <p className="muted">One map per model, not one combined: the axes are a
+          projection of <i>that</i> model&rsquo;s own descriptors, so two
+          models&rsquo; maps have different axes and overlaying them would be
+          meaningless. Only saved models can be mapped.</p>
+        <BokehBox path={`/api/models/${mapKey}/projection`}
+          body={{ colour_by: "prediction" }} reloadKey={mapKey}
+          caption="Hover a point for its structure and its value." />
+      </div>}
+    </>
+  );
+}
+/* ------------------------------------------------- one model, own tab --- */
+/* Opened by the results table with window.open on a hash URL, so it is a genuine
+   second browser tab loading this same file - no router, no build step. The card
+   itself is the one the results screen used to render inline, unchanged. */
+function ModelDetailPage({ runId, candidateId }) {
+  const [res, setRes] = useState(null);
+  const [error, setError] = useState(null);
+  const [saved, setSaved] = useState(null);
+
+  // Awaitable and reusable: an on-demand test changes this model's verdict and
+  // rank, and without a refetch the detail page kept showing the stale ones.
+  const reload = useCallback(() => {
+    return api(`/api/runs/${runId}`).then(setRes)
+      .catch(e => setError(e.message));
+  }, [runId]);
+  useEffect(() => { reload(); }, [runId]);
+
+  const model = res && (res.models || []).find(
+    m => m.candidate_id === candidateId);
+
+  useEffect(() => {
+    if (model) document.title =
+      `#${model.rank} ${model.model_label} - ${runId}`;
+  }, [model]);
+
+  return (
+    <>
+      <header className="top">
+        <h1>{model ? `#${model.rank} ${model.model_label}` : "Model detail"}</h1>
+        <span className="muted">
+          {res ? `${outcomeLabel(res.outcome)} - ${res.spec.project_name || runId}`
+               : runId}</span>
+        <div className="env">
+          <a className="link" href={`/api/runs/${runId}/manifest`} target="_blank">
+            full provenance record</a>
+        </div>
+      </header>
+      <main>
+        <Err e={error} onClose={() => setError(null)} />
+        {!res && !error && <div className="card">
+          <p className="muted">Loading this model...</p></div>}
+        {res && !model && <div className="card">
+          <h2>No such model in this run</h2>
+          <p className="hint">Run {runId} has {(res.models || []).length} kept
+            model(s), and none of them is <code>{candidateId}</code>. The run may
+            have been re-run since this tab was opened.</p>
+        </div>}
+        {model && <>
+          {saved && <div className="card"><div className="issue info">
+            <b>Saved as "{saved.metadata.name}"</b>
+            <div className="fix">In data/saved_models/{saved.folder}/. It is now
+              available under Screening.</div>
+          </div></div>}
+          <div className="card">
+            <CrossValidationNote res={res} />
+            <ModelCard res={res} model={model} runId={runId}
+                       onSaved={setSaved} setError={setError} startOpen
+                       onRefresh={reload} />
+          </div>
+        </>}
+      </main>
+    </>
+  );
+}
+
 /* ------------------------------------------------------------- library --- */
-function Library({ setError, openRun }) {
+function Library({ setError, openRun, goScreening }) {
   const [runs, setRuns] = useState([]);
   const [models, setModels] = useState([]);
   const [cacheInfo, setCacheInfo] = useState(null);
-  const [pred, setPred] = useState(null);
-  const [screened, setScreened] = useState(null);
-  const [projecting, setProjecting] = useState(null);
-  const [drawn, setDrawn] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
     api("/api/runs").then(setRuns).catch(e => setError(e.message));
@@ -2008,144 +3963,88 @@ function Library({ setError, openRun }) {
   }, []);
   useEffect(() => { load(); }, []);
 
-  const screen = async (folder) => {
-    setBusy(true); setPred(null); setProjecting(null); setScreened(folder);
-    try { setPred(await post(`/api/models/${folder}/predict`,
-      { use_virtual_space: true })); }
-    catch (e) { setError(e.message); } finally { setBusy(false); }
-  };
-
-  /* The workbook is a file, not JSON, so it cannot go through api(). */
-  const download = async (folder) => {
-    setBusy(true);
-    try {
-      const res = await fetch(`/api/models/${folder}/predict-export`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ use_virtual_space: true, with_structures: true }),
-      });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.error || d.detail || `HTTP ${res.status}`);
-      }
-      const blob = await res.blob();
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `${folder}_predictions.xlsx`;
-      document.body.appendChild(a); a.click(); a.remove();
-      URL.revokeObjectURL(a.href);
-    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  /* A design list is one to three strategy names, and occasionally twenty. Show
+     them when they fit and a count when they do not, with the full list on hover -
+     a cell that wraps to five lines makes the whole table unreadable. */
+  const design = (list) => {
+    const items = list || [];
+    if (items.length === 0) return <span className="muted">-</span>;
+    if (items.length <= 2) return <span title={items.join(", ")}>
+      {items.join(", ")}</span>;
+    return <span title={items.join(", ")}>{items.length} designs</span>;
   };
 
   return (
     <>
       <div className="card">
-        <h2>Past runs</h2>
+        <div className="spread">
+          <div>
+            <h2>Past runs</h2>
+            <p className="hint">Listed by project and by what was actually tried.
+              Hover a cell showing a count to see the full list; the run id is under
+              the project name.</p>
+          </div>
+          <button className="ghost" onClick={load}>Refresh</button>
+        </div>
         {runs.length === 0 && <p className="muted">Nothing yet.</p>}
         {runs.length > 0 && <div className="scroll">
           <table className="grid">
-            <thead><tr><th>run</th><th>when</th><th>outcome</th><th>descriptor sets</th>
-              <th>status</th><th>best CV R2</th><th>verdict</th><th></th></tr></thead>
+            <thead><tr>
+              <th>project</th><th>descriptor</th><th>splitting</th>
+              <th>preprocessing</th><th>feature selection</th>
+              <th title="Descriptors allowed per model. 'auto' is one per three
+training rows, the default guard against fitting noise.">max descriptors</th>
+              <th>best CV R2</th><th>verdict</th><th>status</th><th>when</th><th></th>
+            </tr></thead>
             <tbody>{runs.map(r => (
               <tr key={r.run_id}>
-                <td>{r.run_id}</td>
-                <td>{(r.created_utc || "").replace("T", " ").slice(0, 16)}</td>
-                <td>{r.outcome}</td>
-                <td>{(r.feature_sets || []).join(", ")}</td>
-                <td>{r.status}{r.status === "running" &&
-                  ` (${(r.progress && r.progress.percent) || 0}%)`}</td>
+                <td>
+                  <b>{r.project_name || <span className="muted">unnamed</span>}</b>
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    {r.run_id}
+                    {r.outcome ? ` - ${outcomeShort(r.outcome)}` : ""}</div>
+                </td>
+                <td>{design(r.feature_sets)}</td>
+                <td>{design(r.design && r.design.splitting)}</td>
+                <td>{design(r.design && r.design.preprocessing)}</td>
+                <td>{design(r.design && r.design.selection)}</td>
+                <td>{(r.design && r.design.max_descriptors) || "-"}</td>
                 <td>{num(r.best_cv_r2, 3)}</td>
                 <td>{r.best_verdict &&
                   <span className={`tag ${r.best_verdict}`}>{r.best_verdict}</span>}</td>
+                <td>{r.status}{r.status === "running" &&
+                  ` (${(r.progress && r.progress.percent) || 0}%)`}</td>
+                <td className="muted">
+                  {(r.created_utc || "").replace("T", " ").slice(0, 16)}</td>
                 <td>{r.status === "completed" &&
                   <button className="link" onClick={() => openRun(r.run_id)}>open</button>}</td>
               </tr>))}</tbody>
           </table>
         </div>}
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="ghost" onClick={load}>Refresh</button>
-        </div>
       </div>
 
       <div className="card">
-        <h2>Saved models</h2>
-        {models.length === 0 && <p className="muted">
-          Save a model from a run's results to reuse it here.</p>}
+        <div className="spread">
+          <div>
+            <h2>Saved models</h2>
+            <p className="hint">{models.length === 0
+              ? "Save a model from a run's results to reuse it here."
+              : "Use these under Screening to predict new ligands."}</p>
+          </div>
+          {models.length > 0 &&
+            <button className="ghost" onClick={goScreening}>Go to Screening</button>}
+        </div>
         {models.map(m => (
           <div className="model" key={m.folder}>
-            <div className="spread">
-              <div>
-                <b>{m.name}</b> <span className={`tag ${m.verdict || "untested"}`}>
-                  {m.verdict || "no verdict recorded"}</span>
-                <div className="muted">{m.model_label} - {m.outcome} - {m.n_features}{" "}
-                  descriptors - CV R2 {num(m.cv_r2, 2)} - from {m.run_id}</div>
-              </div>
-              <button className="ghost" disabled={busy} onClick={() => screen(m.folder)}>
-                Screen the virtual space</button>
+            <div>
+              <b>{m.name}</b> <span className={`tag ${m.verdict || "untested"}`}>
+                {m.verdict || "no verdict recorded"}</span>
+              <div className="muted">{m.model_label} - {outcomeLabel(m.outcome)} -{" "}
+                {m.n_features} descriptors - CV R2 {num(m.cv_r2, 2)} -{" "}
+                from {m.run_id}</div>
             </div>
           </div>
         ))}
-        {pred && <>
-          <h3>Predictions</h3>
-          <p className="muted">{pred.n_predicted} ligands scored with {pred.model.name}
-            {pred.n_skipped_no_descriptors > 0 &&
-              `, ${pred.n_skipped_no_descriptors} skipped for missing descriptors`}.
-            Ligands this model already has a measurement for are excluded.</p>
-          {pred.message && <div className="issue info"><b>{pred.message}</b></div>}
-          {pred.database_drift.map((d, i) => (
-            <div key={i} className={`issue ${d.provenance_intact ? "info" : "warning"}`}>
-              <b>{d.feature_set}: version {d.saved_version} when saved,
-                {" "}{d.current_version} now</b>
-              <div className="fix">{d.message}</div>
-            </div>))}
-          <div className="row" style={{ margin: "10px 0" }}>
-            <button className="ghost" onClick={() => setDrawn(!drawn)}>
-              {drawn ? "Hide the structures" : "Draw the structures"}</button>
-            <button className="ghost" disabled={busy}
-              onClick={() => download(screened)}>
-              Download as Excel, with its provenance</button>
-            <button className="ghost"
-              onClick={() => setProjecting(projecting ? null : screened)}>
-              {projecting ? "Hide the ligand space" : "Project the ligand space in 2D"}
-            </button>
-          </div>
-          <p className="hint">The workbook carries four sheets: the predictions with
-            each structure drawn, a <i>how_it_was_made</i> sheet naming the model, the
-            split, the descriptor databases and their versions, the fitted equation,
-            and the descriptor values themselves. It is meant to still make sense to
-            someone reading it a year from now without this app.</p>
-          <div className="scroll">
-            <table className="grid">
-              <thead><tr><th>#</th>{drawn && <th>structure</th>}<th>ligand</th>
-                <th>predicted {pred.model.outcome}</th>
-                <th>uncertainty</th><th>inside the training range</th>
-                <th>already tested</th></tr></thead>
-              <tbody>{pred.predictions.slice(0, 100).map((p, i) => (
-                <tr key={p.ligand_smiles}>
-                  <td>{i + 1}</td>
-                  {drawn && <td><Structure smiles={p.ligand_smiles}
-                    width={150} height={110} /></td>}
-                  <td className="smiles">{p.ligand_smiles}</td>
-                  <td>{num(p.prediction, 1)}</td>
-                  <td>{p.uncertainty === null ? "-" : num(p.uncertainty, 1)}</td>
-                  <td>{p.within_training_range ? "yes"
-                    : <span className="tag fail">extrapolating</span>}</td>
-                  <td>{p.in_training_set
-                    ? <span className="tag">trained on it</span>
-                    : p.already_measured
-                      ? <span className="tag">held out, measured</span> : "no"}</td>
-                </tr>))}</tbody>
-            </table>
-          </div>
-          {pred.predictions.length > 100 &&
-            <p className="muted">Showing the first 100 of
-              {" "}{pred.predictions.length}. The Excel download has all of them.</p>}
-          {projecting && <>
-            <h3>The ligand space this model sees</h3>
-            <BokehBox path={`/api/models/${projecting}/projection`} body={{}}
-              caption="Opaque squares are the ligands you have measured; lighter
-                       circles are library ligands you could measure next." />
-          </>}
-        </>}
       </div>
 
       {cacheInfo && <div className="card">
@@ -2161,23 +4060,46 @@ function Library({ setError, openRun }) {
 }
 
 /* ------------------------------------------------------------------ app --- */
-const STEPS = ["Data", "Descriptors", "Workflows", "Run", "Results", "Library"];
+const STEPS = ["Data", "Descriptors", "Workflows", "Run", "Results",
+               "Screening", "Library"];
+const N_NUMBERED = 5;   // Screening and Library are places, not stages
+
+/* `#/run/<run_id>/model/<candidate_id>` renders one model on its own page. The
+   results table opens it with window.open, so this is a real second tab loading
+   this same file - the cheapest possible router, and no build step. */
+function parseHash() {
+  const m = /^#\/run\/([A-Za-z0-9_.-]+)\/model\/([A-Za-z0-9_.-]+)$/
+    .exec(window.location.hash || "");
+  return m ? { runId: m[1], candidateId: m[2] } : null;
+}
 
 function App() {
+  const [route, setRoute] = useState(parseHash);
+  useEffect(() => {
+    const on = () => setRoute(parseHash());
+    window.addEventListener("hashchange", on);
+    return () => window.removeEventListener("hashchange", on);
+  }, []);
+
   const [step, setStep] = useState(0);
   const [error, setError] = useState(null);
   const [status, setStatus] = useState(null);
   const [session, setSession] = useState(null);
   const [featureSets, setFeatureSets] = useState([]);
   const [drop, setDrop] = useState(true);
+  const [dropCols, setDropCols] = useState(false);
   const [catalog, setCatalog] = useState(null);
   const [runId, setRunId] = useState(null);
   const [spec, setSpec] = useState({
     outcome: "ee", splits: [], preprocessing: [], selection: [],
     models: [], cv_folds: null, seed: 0, n_best: 10, n_best_scope: "per_workflow",
     manual_features: [], prefilter: null, refine: true,
+    // One hold-out fraction for the whole run. 80/20 unless changed, applied to
+    // every split that can act on it and reported per workflow where it cannot.
+    test_size: 0.2,
     swap_source: "correlated_twins", refine_rounds: 3,
-    cobra: true, cobra_cycles: 200, validate: true,
+    cobra: true, cobra_cycles: 200, n_cobra: null, validate: true,
+    ddg_answered: false,
     n_validated: 5, n_permutations: 50, use_cache: true,
     max_descriptors: null,
     leave_group_out: { group_column: "", held_out_value: "" },
@@ -2185,8 +4107,20 @@ function App() {
                   min_samples_per_feature: 5 },
   });
 
-  useEffect(() => {
+  /* Fetched once at boot and never again, which is why the header looked frozen
+     at "0 cached steps" - the cache genuinely was empty when the page loaded and
+     nothing ever asked a second time. */
+  const refreshStatus = useCallback(() => {
     api("/api/status").then(setStatus).catch(() => {});
+  }, []);
+  useEffect(() => { refreshStatus(); }, []);
+  useEffect(() => {
+    // Only while something is running; a permanent timer on an idle page is noise.
+    if (step !== 3) return;
+    const t = setInterval(refreshStatus, 60000);
+    return () => clearInterval(t);
+  }, [step]);
+  useEffect(() => {
     api("/api/workflows").then(c => {
       setCatalog(c);
       setSpec(s => ({ ...s, ...defaultsFrom(c),
@@ -2194,10 +4128,21 @@ function App() {
     }).catch(e => setError(e.message));
   }, []);
 
+  /* ΔΔG‡ becomes the outcome as soon as it exists, because it is the target this
+     literature models - not merely a valid option. Two conditions, and both
+     matter: only until the question has been answered (`ddg_answered`), so a
+     deliberate choice of ee is never overridden; and the DdgPrompt still puts the
+     question on the Workflows step, so the default is stated rather than slipped
+     in. Without the first clause the old effect only fired when the current
+     outcome had vanished, so ee - which is always present - stayed selected and
+     the recommendation was cosmetic. */
   useEffect(() => {
     const outs = session && session.clean && session.clean.available_outcomes;
-    if (outs && outs.length && !outs.includes(spec.outcome))
-      setSpec(s => ({ ...s, outcome: outs[0] }));
+    if (!outs || !outs.length) return;
+    if (!outs.includes(spec.outcome))
+      setSpec(s => ({ ...s, outcome: outs.includes("ddg") ? "ddg" : outs[0] }));
+    else if (outs.includes("ddg") && !spec.ddg_answered && spec.outcome !== "ddg")
+      setSpec(s => ({ ...s, outcome: "ddg" }));
   }, [session]);
 
   const ready = !!(session && session.clean);
@@ -2206,8 +4151,14 @@ function App() {
   // its own defaults and the manifest would record choices nobody made.
   const planned = configured && spec.models.length > 0 &&
     expandWorkflows(spec).length > 0 &&
+    // The run refuses to fit a penalty, a distance or a kernel on unscaled
+    // descriptors, so do not let the Run step be reached in that state.
+    (!catalog || unscaledClashes(catalog, spec).length === 0) &&
     ((session.clean.available_outcomes || []).includes(spec.outcome));
-  const canGo = [true, ready, configured, configured, !!runId, true];
+  const canGo = [true, ready, configured, configured, !!runId, true, true];
+
+  if (route) return <ModelDetailPage runId={route.runId}
+                                    candidateId={route.candidateId} />;
 
   return (
     <>
@@ -2216,9 +4167,25 @@ function App() {
         <span className="muted">data - descriptors - workflows - models - provenance</span>
         <div className="env">
           {status && <>
-            {status.rdkit ? "RDKit ready" : "RDKit missing: structures matched as text"}
-            {" - "}{status.n_feature_sets} descriptor sets
-            {" - "}{status.cache.entries} cached steps
+            <span title={status.rdkit
+              ? "Ligands are identified by their RDKit canonical SMILES, so the "
+                + "same structure written two ways is one ligand. Without RDKit "
+                + "they are matched as text, and a missed match presents as "
+                + "'ligand absent from the library' rather than as an error."
+              : "Structures are being matched as TEXT. c1ccncc1 and C1=CC=CN=C1 "
+                + "are the same pyridine and will not be recognised as such. "
+                + "Install rdkit before trusting any coverage report."}>
+              {status.rdkit
+                ? `RDKit ${status.rdkit_version || "ready"}`
+                : "no RDKit: structures matched as text"}</span>
+            {" \u00b7 "}
+            <span title="Descriptor databases connected to this project.">
+              {status.n_feature_sets} descriptor databases</span>
+            {" \u00b7 "}
+            <span title="Completed computations stored on disk and reused when an
+identical step recurs. Clearing it costs time, never results.">
+              cache {status.cache.entries} steps
+              {status.cache.size_mb ? ` (${status.cache.size_mb} MB)` : ""}</span>
           </>}
         </div>
       </header>
@@ -2226,7 +4193,7 @@ function App() {
         {STEPS.map((s, i) => (
           <button key={s} className={i === step ? "active" : canGo[i] ? "done" : ""}
                   disabled={!canGo[i]} onClick={() => setStep(i)}>
-            {i < 5 ? `${i + 1}. ` : ""}{s}
+            {i < N_NUMBERED ? `${i + 1}. ` : ""}{s}
           </button>
         ))}
       </nav>
@@ -2238,25 +4205,31 @@ function App() {
         {step === 1 && <StepFeatures session={session} chosen={featureSets}
           setChosen={setFeatureSets} setError={setError}
           spec={spec} setSpec={setSpec}
-          goNext={(d) => { setDrop(d); setStep(2); }} />}
+          goNext={(d, dc) => { setDrop(d); setDropCols(!!dc); setStep(2); }} />}
         {step === 2 && <StepWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
           session={session} featureSets={featureSets} drop={drop}
+          dropCols={dropCols}
           goNext={() => setStep(3)} />}
         {step === 3 && (planned
           ? <StepRun session={session} spec={spec} featureSets={featureSets}
-              drop={drop} setError={setError}
-              onFinished={(id) => { setRunId(id); setStep(4); }} />
+              drop={drop} dropCols={dropCols} setError={setError}
+              onFinished={(id) => { setRunId(id); setStep(4); refreshStatus(); }} />
           : <div className="card">
               <h2>Nothing to run yet</h2>
               <p className="hint">Go back to <b>Workflows</b> and tick at least one
                 splitting strategy, one preprocessing recipe, one selection method and
-                one model family, with an outcome this table actually contains.</p>
+                one model family, with an outcome this table actually contains.
+                {catalog && unscaledClashes(catalog, spec).length > 0 &&
+                  <> One of your models needs scaled descriptors and one of your
+                  recipes provides none - the Workflows step names the pair.</>}</p>
               <button className="primary" onClick={() => setStep(2)}>
                 Back to Workflows</button>
             </div>)}
         {step === 4 && runId && <StepResults runId={runId} setError={setError} />}
-        {step === 5 && <Library setError={setError}
-          openRun={(id) => { setRunId(id); setStep(4); }} />}
+        {step === 5 && <Screening session={session} setError={setError} />}
+        {step === 6 && <Library setError={setError}
+          openRun={(id) => { setRunId(id); setStep(4); }}
+          goScreening={() => setStep(5)} />}
       </main>
     </>
   );
