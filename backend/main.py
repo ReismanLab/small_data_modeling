@@ -14,13 +14,29 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (cache, chem, depict, export, features, featurestore, ingest,
-               interactive, modeling, pipeline, plots, prefilter, runtime,
+               catalogue, collinearity, interactive, modeling, pipeline, plots,
+               prefilter, runtime,
                sessions, store, validity, workflows)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable
 
 app = FastAPI(title="Ligand correlation workbench")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+
+@app.middleware("http")
+async def never_cache_the_interface(request, call_next):
+    """The interface is compiled in the browser from source on every load.
+
+    Without this, an edit to app.jsx is invisible until a hard reload: the browser
+    revalidates lazily and happily serves yesterday's interface against today's
+    backend. That makes a fixed bug look unfixed and a new control look missing,
+    and there is no benefit to caching a local file served from localhost.
+    """
+    response = await call_next(request)
+    if request.url.path.startswith("/static/") or request.url.path == "/":
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
 _RUNNING: dict[str, dict] = {}
 
 
@@ -92,13 +108,44 @@ def _clean(session_id: str) -> dict:
 # --------------------------------------------------------------------------- #
 @app.get("/")
 def index():
-    return FileResponse(FRONTEND_DIR / "index.html")
+    """The page, with app.jsx and app.css stamped with their modification time.
+
+    A `Cache-Control: no-store` header is not enough on its own: babel-standalone
+    fetches app.jsx itself, through a cache entry the header on our own fetches
+    does not govern, so an edited interface kept rendering the previous version
+    against the current backend. Stamping the URL makes an edited file a
+    *different* URL, which no cache can get wrong - and that is the difference
+    between `./run.sh` reliably showing your changes and appearing to ignore them.
+    """
+    html = (FRONTEND_DIR / "index.html").read_text()
+    for asset in ("app.jsx", "app.css"):
+        path = FRONTEND_DIR / asset
+        if path.exists():
+            html = html.replace(f"/static/{asset}",
+                                f"/static/{asset}?v={int(path.stat().st_mtime)}")
+    return Response(html, media_type="text/html")
 
 
 @app.get("/api/status")
 def status():
+    """What the environment can do right now.
+
+    The RDKit line is the one that matters and the reason this is in the header at
+    all: without RDKit, ligands are matched as *text*, so `c1ccncc1` and
+    `C1=CC=CN=C1` stop being the same pyridine and the failure presents as
+    "missing from the library" rather than as a broken tool. The version is
+    included because RDKit's canonical output has changed between releases.
+    """
+    version = None
+    if chem.rdkit_available():
+        try:
+            import rdkit
+            version = rdkit.__version__
+        except Exception:
+            version = "unknown version"
     return ok({
         "rdkit": chem.rdkit_available(),
+        "rdkit_version": version,
         "cache": cache.stats(),
         "n_feature_sets": len(features.list_sets()),
         "n_sessions": len(sessions.list_sessions()),
@@ -111,7 +158,8 @@ def status():
 # --------------------------------------------------------------------------- #
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...), sheet: str | None = Form(None),
-                 header_row: int | None = Form(None)):
+                 header_row: int | None = Form(None),
+                 project_name: str | None = Form(None)):
     """Read an uploaded table. `sheet` and `header_row` are usually left alone.
 
     Both can be corrected afterwards through /reread, which is the same code
@@ -123,7 +171,7 @@ async def upload(file: UploadFile = File(...), sheet: str | None = Form(None),
         tmp_path = Path(tmp.name)
     try:
         state = sessions.create(tmp_path, file.filename or f"data{suffix}",
-                                sheet or None, header_row)
+                                sheet or None, header_row, project_name)
     finally:
         tmp_path.unlink(missing_ok=True)
     return ok(state)
@@ -135,6 +183,12 @@ def reread_session(session_id: str, body: dict):
     row = body.get("header_row")
     return ok(sessions.reread(session_id, body.get("sheet") or None,
                               None if row in (None, "") else int(row)))
+
+
+@app.post("/api/sessions/{session_id}/project-name")
+def rename_project(session_id: str, body: dict):
+    """Name or rename the project. Runs already recorded keep the old name."""
+    return ok(sessions.set_project_name(session_id, body.get("project_name", "")))
 
 
 @app.post("/api/sessions/{session_id}/mapping")
@@ -338,8 +392,10 @@ def descriptor_choices(session_id: str, body: dict):
     if not body.get("feature_sets"):
         raise HTTPException(400, "Pick at least one descriptor database first.")
     ligands = _clean(session_id)["ligands"]
-    X, rec = features.build_matrix(ligands, body["feature_sets"],
-                                   bool(body.get("drop_incomplete", True)))
+    X, rec = features.build_matrix(
+        ligands, body["feature_sets"],
+        bool(body.get("drop_incomplete", True)),
+        bool(body.get("drop_incomplete_columns", False)))
     Xd = X.drop(columns=["ligand_smiles"]).astype(float)
     n_in = int(Xd.shape[1])
 
@@ -418,21 +474,32 @@ def prefilter_preview(session_id: str, body: dict):
         raise HTTPException(400, "Pick at least one descriptor database first.")
     ligands = _clean(session_id)["ligands"]
     X, _rec = features.build_matrix(ligands, body["feature_sets"],
-                                    bool(body.get("drop_incomplete", True)))
+                                    bool(body.get("drop_incomplete", True)),
+                                    bool(body.get("drop_incomplete_columns", False)))
     Xd = X.drop(columns=["ligand_smiles"])
     min_var = float(body.get("min_variance", prefilter.DEFAULT_MIN_VARIANCE))
     max_corr = body.get("max_correlation", prefilter.DEFAULT_MAX_CORRELATION)
-    curve = prefilter.curve(Xd, min_variance=min_var)
+    # One row per molecule: a molecule measured twice would otherwise count twice
+    # toward every variance and every correlation, and its two descriptor rows are
+    # identical, so the extra row carries no information about the descriptors -
+    # only a reweighting toward whichever molecules happen to have been repeated.
+    basis = prefilter.one_row_per_molecule(X["ligand_smiles"].tolist())
+    curve = prefilter.curve(Xd, min_variance=min_var,
+                            include=None if max_corr is None else float(max_corr),
+                            fit_rows=basis)
     at_setting = None
     if max_corr is not None:
-        _kept, rec = prefilter.apply(Xd, min_var, float(max_corr))
+        _kept, rec = prefilter.apply(Xd, min_var, float(max_corr),
+                                     fit_rows=basis)
         at_setting = {k: v for k, v in rec.items()
                       if k not in ("kept_columns", "dropped_correlated",
                                    "dropped_near_zero_variance", "twin_of",
                                    "twin_r", "variance_of_dropped")}
     return ok({**interactive.prefilter_curve(
                    curve, None if max_corr is None else float(max_corr)),
-               "variance_curve": prefilter.variance_curve(Xd),
+               "variance_curve": prefilter.variance_curve(Xd.iloc[basis]),
+               "n_rows": int(len(Xd)),
+               "n_molecules": len(basis),
                "at_setting": at_setting})
 
 
@@ -499,9 +566,10 @@ def workflow_catalog():
 def _prepare(session_id: str, spec: dict):
     """Shared setup: tidy table, descriptor matrix, aligned outcome."""
     table = sessions.clean_table(session_id)
-    X, record = features.build_matrix(table["ligand_smiles"].tolist(),
-                                     spec.get("feature_sets", []),
-                                     spec.get("drop_incomplete", True))
+    X, record = features.build_matrix(
+        table["ligand_smiles"].tolist(), spec.get("feature_sets", []),
+        spec.get("drop_incomplete", True),
+        spec.get("drop_incomplete_columns", False))
     sub = table.iloc[X.index].reset_index(drop=True)
     X = X.reset_index(drop=True)
     outcome = spec.get("outcome", "ee")
@@ -539,6 +607,39 @@ def _twin_counts(Xd, spec: dict) -> list[int]:
     return sorted(per_keeper.values(), reverse=True)
 
 
+def _selection_width(X: pd.DataFrame, spec: dict):
+    """The matrix a selector will actually be handed, for timing it honestly.
+
+    Applying the first pass and the widest recipe once - a fraction of a second -
+    is worth it: the stepwise selector's cost grows with the square of the
+    descriptor count, so timing it on all 512 columns of BUNNY when the recipe
+    keeps 90 would overstate that stage by more than thirtyfold. Returns None if
+    anything about the plan makes this unanswerable, and the estimate then omits
+    the selection stage rather than inventing it.
+    """
+    try:
+        Xd = X.drop(columns=["ligand_smiles"]).astype(float)
+        pf = spec.get("prefilter")
+        if isinstance(pf, dict):
+            Xd, _rec = prefilter.apply(
+                Xd, float(pf.get("min_variance", prefilter.DEFAULT_MIN_VARIANCE)),
+                (None if pf.get("max_correlation") is None
+                 else float(pf["max_correlation"])))
+        recipes = [w.get("preprocessing") for w in (spec.get("workflows") or [])]
+        # The widest recipe, since that is the slowest case for the selector.
+        best = None
+        for r in recipes:
+            steps = workflows.PREPROCESSING.get(r, {}).get("steps")
+            if steps is None:
+                continue
+            Z = workflows.Preprocessor(steps).fit(Xd, scale_reference=Xd).transform(Xd)
+            if best is None or Z.shape[1] > best.shape[1]:
+                best = Z
+        return best if best is not None else Xd
+    except Exception:
+        return None
+
+
 @app.post("/api/sessions/{session_id}/estimate")
 def estimate(session_id: str, body: dict):
     spec = {**pipeline.DEFAULT_SPEC, **body}
@@ -555,9 +656,21 @@ def estimate(session_id: str, body: dict):
     twin_counts = _twin_counts(X.drop(columns=["ligand_smiles"]), spec)
     est = runtime.estimate(spec, Xd, y, record.get("descriptor_groups"),
                            n_feat, twin_counts,
-                           n_ligands=int(sub["ligand_smiles"].nunique()))
+                           n_ligands=int(sub["ligand_smiles"].nunique()),
+                           selection_matrix=_selection_width(X, spec))
     dropping = spec.get("drop_incomplete", True)
-    return ok({**est, "n_ligands_used": int(len(y)),
+    # Molecules and rows, each named. These were all row counts under `n_ligands*`
+    # names, so the estimate screen said "30 ligands used" for 17 molecules.
+    n_mol = int(sub["ligand_smiles"].nunique())
+    dropped_mol = len({lg for lg in (record.get("dropped_ligands") or [])})
+    return ok({**est,
+               "n_molecules_used": n_mol,
+               "n_rows_used": int(len(y)),
+               "n_molecules_dropped": dropped_mol if dropping else 0,
+               "n_molecules_imputed": 0 if dropping else dropped_mol,
+               "rows_exceed_molecules": bool(len(y) > n_mol),
+               # kept under their old names so nothing reading them breaks
+               "n_ligands_used": int(len(y)),
                "n_descriptors": int(Xd.shape[1]),
                "n_ligands_dropped": record["n_incomplete"] if dropping else 0,
                "n_ligands_imputed": 0 if dropping else record["n_incomplete"]})
@@ -576,6 +689,9 @@ def _background(session_id: str, spec: dict, run_id: str):
 def start_run(session_id: str, body: dict):
     from .provenance import new_id
     spec = {**pipeline.DEFAULT_SPEC, **body}
+    # Read from the session rather than trusted from the client, so the name in
+    # the manifest is the name the data was uploaded under and cannot drift.
+    spec["project_name"] = sessions.get(session_id).get("project_name") or ""
     run_id = new_id("run")
     pipeline.new_run_dir(run_id)
     pipeline.write_progress(RUNS_DIR / run_id, "queued", 0, 1, "Starting")
@@ -635,6 +751,17 @@ def interactive_parity(run_id: str, candidate_id: str | None = None):
     return ok(interactive.parity(RUNS_DIR / _safe_id("run", run_id), candidate_id))
 
 
+@app.get("/api/runs/{run_id}/interactive-split")
+def interactive_split(run_id: str, workflow_id: str | None = None):
+    """Train vs test, with the molecule and its structure on hover.
+
+    The static version answered "is my hold-out spread reasonably" and could not
+    answer "which molecules did it take", which on 17 molecules is the question.
+    """
+    return ok(interactive.split_composition(
+        RUNS_DIR / _safe_id("run", run_id), workflow_id))
+
+
 @app.get("/api/runs/{run_id}/table")
 def run_table(run_id: str, which: str = "modelling_table"):
     if which not in ("modelling_table", "descriptor_matrix"):
@@ -645,9 +772,63 @@ def run_table(run_id: str, which: str = "modelling_table"):
     return FileResponse(p, media_type="text/csv", filename=f"{run_id}-{which}.csv")
 
 
+@app.post("/api/runs/{run_id}/cobra")
+def run_cobra(run_id: str, body: dict):
+    """Run the COBRA battery for one kept model, after the run has finished.
+
+    The battery earns its cost when you are choosing between two or three
+    finalists, not when characterising every model a 24-workflow run kept - so it
+    is available here rather than only as an all-or-nothing setting before the
+    run. The result is written back into the run's results and appended to its
+    manifest, so it is as traceable as anything computed during the run itself.
+    """
+    run_id = _safe_id("run id", run_id)
+    cid = _safe_id("model id", body.get("candidate_id", ""))
+    cycles = body.get("cycles")
+    repeats = body.get("cycle_repeats")
+    return ok(pipeline.cobra_on_demand(
+        run_id, cid,
+        None if cycles in (None, "") else int(cycles),
+        None if repeats in (None, "") else int(repeats)))
+
+
 # --------------------------------------------------------------------------- #
 # 5. saving and reusing models
 # --------------------------------------------------------------------------- #
+@app.post("/api/runs/{run_id}/validate")
+def run_validate(run_id: str, body: dict):
+    """Run the y-randomisation test for one kept model, after the run.
+
+    `n_validated` tests only the first few, so most kept models carry the verdict
+    `untested` - deliberately ranked below `pass`, because nobody testing it is not
+    the same as it passing. This settles one of them. A p-value changes the verdict
+    and therefore the ranking of every row, so the response carries the new ranks.
+    """
+    run_id = _safe_id("run id", run_id)
+    cid = _safe_id("model id", body.get("candidate_id", ""))
+    n = body.get("n_permutations")
+    if n not in (None, ""):
+        n = int(n)
+        if not (10 <= n <= 2000):
+            raise HTTPException(400, (
+                f"{n} permutations is outside the usable range. Below 10 the "
+                f"p-value has no resolution - the smallest it can report is "
+                f"1/(n+1) - and above 2000 the test costs more than the run did."))
+    return ok(pipeline.validate_on_demand(
+        run_id, cid, None if n in (None, "") else int(n)))
+
+
+@app.get("/api/runs/{run_id}/collinearity")
+def model_collinearity(run_id: str, candidate_id: str):
+    """Pairwise R2 and VIF among one model's own descriptors.
+
+    Computed on the training rows of the matrix the model was fitted on, not on
+    the raw all-rows descriptor table the heatmap used to read.
+    """
+    return ok(collinearity.for_model(_safe_id("run id", run_id),
+                                     _safe_id("model id", candidate_id)))
+
+
 @app.post("/api/runs/{run_id}/save-model")
 def save_model(run_id: str, body: dict):
     run_id = _safe_id("run id", run_id)
@@ -705,14 +886,335 @@ def predict_export(folder: str, body: dict):
         headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+@app.get("/api/screening/origins")
+def screening_origins():
+    """Every physical data file that has completed runs, with its sessions.
+
+    Keyed on the file's own hash, not on the project name (free text, editable) or
+    the session id (a new one per upload of the same file).
+    """
+    return ok(catalogue.origins())
+
+
+@app.post("/api/screening/models")
+def screening_models(body: dict):
+    """Every kept model and every saved model matching a data origin and databases.
+
+    Exhaustive - nothing truncated - because the interface ranks it, and a ranking
+    over a truncated list is a claim about a sample rather than about the runs.
+    """
+    return ok(catalogue.models_for(
+        body.get("file_sha256_16") or None,
+        body.get("feature_sets") or None,
+        body.get("outcome") or None,
+        collapse=bool(body.get("collapse"))))
+
+
+@app.post("/api/screening")
+def screening(body: dict):
+    """Predict for a set of ligands with several models at once.
+
+    A model is named either by a saved `folder` or by `{run_id, candidate_id}` -
+    a kept model that was never saved is screenable, because the estimator is
+    refitted from the run's own artifacts (`store.bundle_from_run`) and gives the
+    same prediction a saved copy would.
+    """
+    picks = []
+    for f in (body.get("folders") or []):
+        picks.append({"kind": "saved", "folder": _safe_id("folder", str(f))})
+    for m in (body.get("models") or []):
+        if m.get("folder"):
+            picks.append({"kind": "saved",
+                          "folder": _safe_id("folder", str(m["folder"]))})
+        else:
+            picks.append({"kind": "run",
+                          "run_id": _safe_id("run id", str(m.get("run_id", ""))),
+                          "candidate_id": _safe_id("model id",
+                                                   str(m.get("candidate_id", "")))})
+    if not picks:
+        raise HTTPException(400, "Choose at least one model to screen with.")
+
+    loaded = []
+    for p in picks:
+        if p["kind"] == "saved":
+            import joblib
+            d = store._folder(p["folder"])
+            meta = store.get_saved(p["folder"])
+            bundle = joblib.load(d / "model.joblib")
+            key = p["folder"]
+        else:
+            bundle, meta = store.bundle_from_run(p["run_id"], p["candidate_id"])
+            key = f"{p['run_id']}:{p['candidate_id']}"
+        loaded.append({"key": key, "bundle": bundle, "meta": meta, **p})
+
+    metas = [x["meta"] for x in loaded]
+    outcomes = sorted({m.get("outcome") for m in metas})
+    if len(outcomes) > 1:
+        which = ", ".join("{} predicts {}".format(m.get("name"), m.get("outcome"))
+                          for m in metas)
+        raise HTTPException(400, (
+            f"These models do not predict the same thing: {which}. A single table "
+            f"of predictions would put {' and '.join(str(o) for o in outcomes)} "
+            f"under one heading, which cannot be compared. Screen one outcome at "
+            f"a time."))
+    outcome = outcomes[0]
+
+    # the virtual space of the first model, excluding everything it has already
+    # seen a measurement for - screening your own training set is not screening.
+    ligands = [str(l) for l in (body.get("ligands") or [])]
+    source = "the list given"
+    if not ligands and body.get("session_id"):
+        ligands = _clean(body["session_id"])["ligands"]
+        source = "the ligands in this session's table"
+    if not ligands:
+        measured = set()
+        for m in metas:
+            td = m.get("training_data") or {}
+            measured |= set(td.get("measured_ligands") or td.get("train_ligands") or [])
+        feature_sets = sorted({fs for m in metas for fs in (m.get("feature_sets") or [])})
+        ligands = features.virtual_space(feature_sets, sorted(measured))["candidates"]
+        source = ("every ligand in the descriptor databases that none of these "
+                  "models has a measurement for")
+    if not ligands:
+        raise HTTPException(400, "No ligands to predict for.")
+    canon = [c for c in (chem.canonical_smiles(s) for s in ligands) if c]
+
+    per_model, rows = [], {}
+    for x in loaded:
+        meta, key = x["meta"], x["key"]
+        res = store._predict_with(x["bundle"], meta, canon,
+                                  folder=x.get("folder"))
+        per_model.append({
+            "key": key,
+            "fitted_on": (meta.get("fit") or {}).get("fitted_on")
+                         or meta.get("fitted_on") or "train",
+            "n_fitted": (meta.get("training_data") or {}).get("n_fitted"),
+            "folder": x.get("folder"),
+            "run_id": meta.get("run_id"), "candidate_id": meta.get("candidate_id"),
+            "saved": x["kind"] == "saved",
+            "name": meta["name"], "outcome": meta["outcome"],
+            "model_label": meta["model_label"],
+            "cv_r2": (meta.get("performance") or {}).get("cv_r2"),
+            "verdict": (meta.get("validity") or {}).get("verdict"),
+            "n_features": meta.get("n_features") or len(x["bundle"]["features"]),
+            "n_predicted": res["n_predicted"],
+            "n_skipped_no_descriptors": res["n_skipped_no_descriptors"],
+            "database_drift": res["database_drift"],
+            "message": res.get("message"),
+        })
+        for r in res["predictions"]:
+            row = rows.setdefault(r["ligand_smiles"], {
+                "ligand_smiles": r["ligand_smiles"], "predictions": {},
+                "already_measured": False, "in_training_set": False})
+            row["predictions"][key] = {
+                "value": r["prediction"], "uncertainty": r["uncertainty"],
+                "within_training_range": r["within_training_range"]}
+            # True if *any* model has seen it: for a screening decision what
+            # matters is whether the ligand is still a candidate at all.
+            row["already_measured"] |= bool(r["already_measured"])
+            row["in_training_set"] |= bool(r["in_training_set"])
+
+    out = list(rows.values())
+    for row in out:
+        vals = [d["value"] for d in row["predictions"].values()
+                if d["value"] is not None]
+        row["n_models"] = len(vals)
+        row["mean_prediction"] = round(sum(vals) / len(vals), 3) if vals else None
+        # The spread across models is the honest uncertainty for a screening
+        # decision made from several of them, and it is not the same thing as any
+        # one model's own uncertainty.
+        row["spread_across_models"] = (round(max(vals) - min(vals), 3)
+                                       if len(vals) > 1 else None)
+    out.sort(key=lambda r: (r["mean_prediction"] is None,
+                            -(r["mean_prediction"] or 0.0)))
+    return ok({
+        "outcome": outcome,
+        "models": per_model,
+        "candidate_source": source,
+        "n_requested": len(canon),
+        "n_predicted": len(out),
+        "ligands": out,
+        "note": ("Models are listed in the order you chose them. 'spread across "
+                 "models' is the disagreement between them for that ligand - a "
+                 "large spread on a high mean is a ligand worth measuring "
+                 "precisely because the models cannot agree about it."),
+        # Said once, here, rather than left for the reader to work out: the model
+        # that predicts is not the fit the scores describe.
+        "fit_note": (
+            "These predictions come from models refitted on every measured row - "
+            "training split and hold-out together - because a screening decision "
+            "should use every measurement you have. The scores beside each model "
+            "were measured on its training split alone: they estimate how well "
+            "that procedure generalises, not how well this exact fit does, and "
+            "this fit has no hold-out left to check it against."
+            if any(m.get("fitted_on") == "train+test" for m in per_model) else
+            "These models had no hold-out, so the fit that predicts is the same "
+            "fit the scores describe."),
+        "generated_utc": store.utc_now(),
+    })
+
+
+@app.post("/api/screening/projection")
+def screening_projection(body: dict):
+    """One 2D map over the descriptors of SEVERAL chosen models, plus their
+    prediction distribution.
+
+    `interactive.projection` needed no change for this - it takes the descriptor
+    list as an opaque argument - so the work here is reconciling several models:
+    the union of their descriptors, the union of their descriptor databases, and
+    one colour scale. Three things are reported rather than swallowed, because each
+    would otherwise be a silent misreading:
+
+    - a model whose descriptors are not in the union matrix (the projection's own
+      `f in columns` filter would drop it without a word)
+    - a wider descriptor set means PC1 and PC2 explain less of the spread; the axis
+      labels carry the percentages and the caller should read them
+    - models fitted on different modelling tables are being drawn over a measured
+      set none of them saw on its own
+    """
+    picks = body.get("models") or []
+    if not picks:
+        raise HTTPException(400, "Choose at least one model to project.")
+
+    loaded, sets, feats, tables, measured = [], set(), [], set(), set()
+    for m in picks:
+        if m.get("folder"):
+            import joblib
+            folder = _safe_id("folder", str(m["folder"]))
+            meta = store.get_saved(folder)
+            bundle = joblib.load(store._folder(folder) / "model.joblib")
+            key = folder
+        else:
+            bundle, meta = store.bundle_from_run(
+                _safe_id("run id", str(m.get("run_id", ""))),
+                _safe_id("model id", str(m.get("candidate_id", ""))))
+            key = f"{m.get('run_id')}:{m.get('candidate_id')}"
+        loaded.append({"key": key, "bundle": bundle, "meta": meta,
+                       "folder": m.get("folder")})
+        sets |= set(meta.get("feature_sets") or [])
+        for f in bundle["features"]:
+            if f not in feats:
+                feats.append(f)
+        td = meta.get("training_data") or {}
+        if td.get("table_hash"):
+            tables.add(td["table_hash"])
+        measured |= set(td.get("measured_ligands") or td.get("train_ligands") or [])
+
+    outcomes = sorted({x["meta"].get("outcome") for x in loaded})
+    if len(outcomes) > 1:
+        raise HTTPException(400, (
+            f"These models predict {' and '.join(str(o) for o in outcomes)}. One "
+            f"colour scale cannot hold both, so the map would be meaningless. "
+            f"Project one outcome at a time."))
+
+    sets = sorted(sets)
+    candidates = body.get("ligands") or features.virtual_space(
+        sets, sorted(measured))["candidates"]
+    Xm, _ = features.build_matrix(sorted(measured), sets, drop_incomplete=False)
+    Xc, _ = features.build_matrix(candidates, sets, drop_incomplete=False)
+
+    placed = [f for f in feats if f in Xm.columns and f in Xc.columns]
+    dropped = [f for f in feats if f not in placed]
+    unplaceable = [x["key"] for x in loaded
+                   if not all(f in placed for f in x["bundle"]["features"])]
+    if len(placed) < 2:
+        raise HTTPException(400, (
+            f"Only {len(placed)} of the {len(feats)} descriptors these models use "
+            f"could be rebuilt from {', '.join(sets)}, and a 2D projection needs "
+            f"two. The models may have been fitted on databases that are no longer "
+            f"available."))
+
+    # One prediction per candidate, averaged over the chosen models, on the same
+    # scale the map colours by.
+    canon = [c for c in Xc["ligand_smiles"]]
+    per_lig: dict[str, list[float]] = {}
+    for x in loaded:
+        res = store._predict_with(x["bundle"], x["meta"], canon,
+                                  folder=x.get("folder"))
+        for r in res["predictions"]:
+            per_lig.setdefault(r["ligand_smiles"], []).append(r["prediction"])
+    predictions = {k: round(sum(v) / len(v), 4) for k, v in per_lig.items() if v}
+
+    # Computed once: it comes back as a numpy array, and `array or []` is
+    # ambiguous rather than falsy.
+    meas_vals = _measured_outcomes(loaded[0]["meta"], list(Xm["ligand_smiles"]))
+    proj = interactive.projection(
+        Xm, Xc, placed,
+        outcome=meas_vals,
+        outcome_label=outcomes[0] or "outcome",
+        predictions=predictions,
+        max_candidates=int(body.get("max_candidates",
+                                    interactive.DEFAULT_MAX_CANDIDATES)),
+        # ee and ΔΔG‡ are signed: the candidates worth drawing are the largest in
+        # magnitude, not the most positive.
+        objective=ingest.objective_for(outcomes[0]))
+    # The correlation among the descriptors the map is drawn over, on the same
+    # measured molecules the projection is fitted on. Asked for alongside the map
+    # because "these two axes explain 80%" and "these two descriptors say the same
+    # thing" are different questions, and a PCA answers only the first.
+    corr = None
+    if body.get("with_correlation", True):
+        try:
+            corr = interactive.correlation_map(
+                Xm.loc[Xm[placed].notna().all(axis=1), placed],
+                title=f"Correlation among the {len(placed)} descriptors on this map")
+        except ValueError as exc:
+            corr = {"error": str(exc)}
+    return ok({
+        **proj,
+        "correlation": corr,
+        "n_models": len(loaded),
+        "descriptors": placed,
+        "descriptors_by_model": [
+            {"key": x["key"], "name": x["meta"].get("name"),
+             "features": list(x["bundle"]["features"])} for x in loaded],
+        "n_descriptors": len(placed),
+        "descriptors_dropped": dropped,
+        "models_not_fully_placed": unplaceable,
+        "feature_sets": sets,
+        "table_hashes": sorted(tables),
+        "prediction_summary": _spread(list(predictions.values())),
+        "measured_summary": _spread(
+            [] if meas_vals is None
+            else [v for v in list(meas_vals) if v is not None]),
+        "note": (
+            f"Projected over the {len(placed)} descriptors these {len(loaded)} "
+            f"model(s) use between them, fitted on the measured molecules only. A "
+            f"wider descriptor set means PC1 and PC2 carry less of the spread - "
+            f"read the percentages on the axes."
+            + (f" {len(dropped)} descriptor(s) could not be rebuilt and are left "
+               f"out of the projection." if dropped else "")
+            + (f" These models were fitted on {len(tables)} different modelling "
+               f"tables, so this measured set is not the one any single model saw."
+               if len(tables) > 1 else "")),
+    })
+
+
+def _spread(values: list[float]) -> dict | None:
+    """min / median / max of a list, for a distribution caption."""
+    import numpy as _np
+    v = [float(x) for x in values if x is not None]
+    if not v:
+        return None
+    a = _np.asarray(v, float)
+    return {"n": int(a.size), "min": round(float(a.min()), 3),
+            "median": round(float(_np.median(a)), 3),
+            "max": round(float(a.max()), 3),
+            "mean": round(float(a.mean()), 3),
+            "sd": round(float(a.std(ddof=1)), 3) if a.size > 1 else None}
+
+
 @app.post("/api/models/{folder}/projection")
 def model_projection(folder: str, body: dict):
-    """Ligand space in 2D: measured as opaque squares, candidates as circles.
+    """Ligand space in 2D, coloured by the predicted outcome.
 
     Uses only the descriptors the model actually selected, so the picture is the
-    space the model sees rather than the whole library.
+    space the model sees rather than the whole library. With
+    `colour_by: "prediction"` the candidates are predicted here rather than being
+    passed in, so the map and the screening table cannot disagree about a number;
+    the measured ligands are shown at their *measured* value on the same scale,
+    which is the only way the two sets are comparable.
     """
-
     meta = store.get_saved(folder)
     feats = meta["features"]
     measured_ligands = (meta["training_data"].get("measured_ligands")
@@ -725,8 +1227,38 @@ def model_projection(folder: str, body: dict):
                                   drop_incomplete=False)
     Xc, _ = features.build_matrix(candidates, meta["feature_sets"],
                                   drop_incomplete=False)
-    return ok(interactive.projection(Xm, Xc, feats,
-                                     outcome_label=meta.get("outcome", "outcome")))
+
+    predictions, measured_values = None, None
+    if body.get("colour_by") == "prediction":
+        pred = store.predict(folder, list(Xc["ligand_smiles"]))
+        predictions = {r["ligand_smiles"]: r["prediction"]
+                       for r in pred["predictions"]}
+        # The measured ligands' own outcome, so both sets sit on one colour scale.
+        # Recovered from the run this model was saved from; if that run's table is
+        # gone the map still draws, uncoloured for those points rather than
+        # coloured with a guess.
+        measured_values = _measured_outcomes(meta, list(Xm["ligand_smiles"]))
+
+    return ok(interactive.projection(
+        Xm, Xc, feats, outcome=measured_values,
+        outcome_label=meta.get("outcome", "outcome"),
+        predictions=predictions,
+        max_candidates=int(body.get("max_candidates",
+                                    interactive.DEFAULT_MAX_CANDIDATES))))
+
+
+def _measured_outcomes(meta: dict, ligands: list[str]):
+    """The measured outcome per ligand, from the run this model came from."""
+    import numpy as np
+    path = (RUNS_DIR / str(meta.get("run_id", "")) / "artifacts"
+            / "modelling_table.csv")
+    if not path.exists():
+        return None
+    table = pd.read_csv(path)
+    if "ligand_smiles" not in table.columns or meta["outcome"] not in table.columns:
+        return None
+    by_ligand = (table.groupby("ligand_smiles")[meta["outcome"]].mean().to_dict())
+    return np.array([by_ligand.get(lg, float("nan")) for lg in ligands], float)
 
 
 @app.get("/api/cache")

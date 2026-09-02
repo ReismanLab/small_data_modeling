@@ -1440,21 +1440,33 @@ def test_a_repeated_cv_reports_its_own_spread():
 
 def test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip():
     """The protocol is chosen from the dataset size and then left alone - tuning it
-    to maximise the score is how an optimistic estimate is made. Under 26 ligands
-    k-fold's arbitrary assignment was worth more than the whole signal, and
-    leave-one-out has no such choice: it reproduced to four decimals across every
-    seed. It is also cheaper than repeating 5-fold five times."""
+    to maximise the score is how an optimistic estimate is made. Below the
+    threshold k-fold's arbitrary assignment was worth more than the whole signal,
+    and leave-one-out has no such choice: it reproduced to four decimals across
+    every seed. It is also cheaper than repeating 5-fold five times.
+
+    The threshold is read from the module rather than written in, because it is a
+    judgement that has already been changed once (25 -> 15) and a test that
+    hard-codes it fails for the wrong reason when it changes again."""
     from backend import modeling
-    folds, repeats, why = modeling.choose_cv(13, None)
-    assert folds == 13 and repeats == 1, (folds, repeats)
-    assert "leave-one-ligand-out" in why
+    cut = modeling.LOO_MAX_LIGANDS
+    folds, repeats, why = modeling.choose_cv(cut, None)
+    assert folds == cut and repeats == 1, (folds, repeats)
+    assert "leave-one-molecule-out" in why
+
+    # one molecule past the threshold, k-fold with repeats
+    folds, repeats, why = modeling.choose_cv(cut + 1, None)
+    assert folds == 5 and repeats > 1, (folds, repeats)
 
     folds, repeats, why = modeling.choose_cv(60, None)
     assert folds == 5 and repeats > 1, (folds, repeats)
 
-    # an explicit request is honoured, and still averaged over assignments
+    # an explicit request is honoured, and still averaged over assignments -
+    # both protocols are offered for descriptor selection, either way round
     folds, repeats, _ = modeling.choose_cv(13, 5)
     assert folds == 5 and repeats > 1
+    folds, repeats, _ = modeling.choose_cv(cut + 20, modeling.LOO_REQUEST)
+    assert folds == cut + 20 and repeats == 1, "LOO must stay available above the cut"
 
     # and leave-one-out really is deterministic: identical folds for any seed
     n = 12
@@ -2892,8 +2904,11 @@ def test_the_reported_fold_count_is_the_count_that_ran():
     # invisible - which is how the first version of this test passed on reversion.
     lig = np.array([f"L{i}" for i in range(n_lig) for _ in range(2)])
     y = np.repeat(np.linspace(-1.0, 1.0, n_lig), 2)
-    folds, _repeats, _reason = modeling.choose_cv(n_lig, None)
-    assert folds == n_lig, "below 26 ligands the automatic choice is LOO"
+    # Asked for explicitly rather than relying on the automatic choice: the
+    # subject here is the CLAMP, and 17 molecules sits above LOO_MAX_LIGANDS, so
+    # letting the threshold decide would make this test about the threshold.
+    folds, _repeats, _reason = modeling.choose_cv(n_lig, modeling.LOO_REQUEST)
+    assert folds == n_lig, "an explicit leave-one-molecule-out gives n folds"
 
     # hold three ligands out, as a split would: 14 ligands over 28 rows
     keep = np.array([i for i, k in enumerate(lig)
@@ -3144,7 +3159,11 @@ def test_a_new_p_value_reranks_every_model():
     can move every other row, and the numbering is meaningless unless the run's own
     ordering is re-applied."""
     from backend import pipeline
-    results = {"models": [
+    # Ranked by R2 explicitly. `rerank` has no spec, so it reads the metric back
+    # off the results; if it assumed the default instead it would re-sort this
+    # table by an RMSE none of these models carries, and every tie would fall
+    # back to input order - which looks like it worked.
+    results = {"metric": "r2", "models": [
         {"candidate_id": "a", "cv_r2": 0.90, "validity": {"verdict": "pass"}},
         {"candidate_id": "b", "cv_r2": 0.50, "validity": {"verdict": "pass"}},
         {"candidate_id": "c", "cv_r2": 0.80, "validity": {"verdict": "untested"}},
@@ -3172,6 +3191,94 @@ def test_a_new_p_value_reranks_every_model():
     assert by_id["a"]["rank"] == 1
     assert by_id["c"]["rank"] > by_id["b"]["rank"]
     assert by_id["c"]["rank"] < by_id["d"]["rank"]
+
+
+def test_rmse_and_r2_rank_identically_within_one_training_set():
+    """The scope of the metric choice, asserted rather than assumed.
+
+    R2 = 1 - SSE/SST and RMSE = sqrt(SSE/n). Once the rows are fixed, SST and n
+    are constants, so both are monotone in SSE and every candidate ordering
+    agrees. That is why switching the run's metric to RMSE does NOT change which
+    descriptors are selected or which swaps are kept *inside* a workflow - and
+    saying otherwise in the interface would be a false promise.
+
+    MAE is a different loss and does reorder on the same rows, which is what
+    makes it the option worth offering. And across different row sets - which is
+    what comparing workflows does - RMSE and R2 genuinely disagree.
+    """
+    from backend import workflows
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=40)
+    preds = [y + rng.normal(scale=s, size=40) for s in np.linspace(0.2, 2.0, 25)]
+
+    def sse(p): return float(((y - p) ** 2).sum())
+    scores = [{"r2": 1 - sse(p) / float(((y - y.mean()) ** 2).sum()),
+               "rmse": (sse(p) / len(y)) ** 0.5,
+               "mae": float(np.abs(y - p).mean())} for p in preds]
+
+    def order(metric):
+        return sorted(range(len(scores)),
+                      key=lambda i: workflows.sort_key(scores[i][metric], metric))
+
+    assert order("rmse") == order("r2"), (
+        "on fixed rows RMSE and R2 must rank identically")
+    assert order("mae") != order("r2"), (
+        "MAE must be able to reorder, or offering it changes nothing")
+
+    # across different row sets they must be able to disagree, which is the
+    # cross-workflow case the leaderboard exposes
+    flips = 0
+    for _ in range(300):
+        pair = []
+        for _side in range(2):
+            idx = rng.choice(40, size=30, replace=False)
+            yy, pp = y[idx], (y + rng.normal(scale=0.8, size=40))[idx]
+            e = float(((yy - pp) ** 2).sum())
+            pair.append((1 - e / float(((yy - yy.mean()) ** 2).sum()),
+                         (e / len(yy)) ** 0.5))
+        (r2a, ea), (r2b, eb) = pair
+        if (r2a > r2b) != (ea < eb):
+            flips += 1
+    assert flips > 0, ("RMSE and R2 must be able to disagree across row sets, "
+                       "or the leaderboard change is cosmetic")
+
+    # and the registry directions are right, since every comparison rests on them
+    assert workflows.METRICS["rmse"]["lower_is_better"] is True
+    assert workflows.METRICS["mae"]["lower_is_better"] is True
+    assert workflows.METRICS["r2"]["lower_is_better"] is False
+    assert workflows.better(0.2, 0.5, "rmse") and not workflows.better(0.5, 0.2, "rmse")
+    assert workflows.better(0.5, 0.2, "r2") and not workflows.better(0.2, 0.5, "r2")
+    assert not workflows.better(None, 0.5, "rmse"), "None is never better"
+    assert workflows.better(0.5, None, "rmse"), "a score beats no score"
+
+
+def test_reranking_uses_the_metric_the_run_actually_ranked_by():
+    """`rerank` is handed `results`, not the spec, so it has to read the run's own
+    criterion back off the file. Assuming the default would re-sort an R2-ranked
+    run by an RMSE its models do not carry - every model ties, the sort falls back
+    to input order, and the bug looks like a working table.
+
+    RMSE runs the other way (smaller is better), so the two orderings are
+    reversed here on purpose: one set of numbers, two correct answers."""
+    from backend import pipeline
+
+    def order(metric):
+        res = {"metric": metric, "models": [
+            {"candidate_id": "hi", "cv_r2": 0.90, "cv_rmse": 0.55,
+             "validity": {"verdict": "pass"}},
+            {"candidate_id": "lo", "cv_r2": 0.50, "cv_rmse": 0.20,
+             "validity": {"verdict": "pass"}},
+        ]}
+        return [m["candidate_id"] for m in pipeline.rerank(res)]
+
+    assert order("r2") == ["hi", "lo"], "R2: larger is better"
+    assert order("rmse") == ["lo", "hi"], "RMSE: smaller is better"
+    assert order("mae") == ["hi", "lo"], "no MAE recorded, so neither leads"
+
+    # an unrecognised metric falls back rather than raising, because this runs on
+    # every table load including old run folders written before the field existed
+    assert order("q2_press") in (["hi", "lo"], ["lo", "hi"])
+    assert pipeline.rerank({"models": []}) == []
 
 
 def test_an_empty_null_distribution_leaves_the_verdict_untested():

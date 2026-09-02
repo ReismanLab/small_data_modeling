@@ -13,6 +13,7 @@ recomputes only what actually changed.
 from __future__ import annotations
 
 import json
+import threading
 import traceback
 from pathlib import Path
 from typing import Callable
@@ -20,7 +21,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import (cache, cobra, features, modeling, prefilter, refine,
+from . import (cache, cobra, features, ingest, modeling, prefilter, refine,
                validity, workflows)
 from .paths import RUNS_DIR
 from .provenance import (Manifest, content_hash, frame_hash, new_id,
@@ -30,18 +31,42 @@ DEFAULT_SPEC = {
     "outcome": "ee",
     "feature_sets": [],
     "drop_incomplete": True,
+    # Three exclusive states, not two booleans: drop the ligands with a gap (the
+    # default), drop the *descriptors* with a gap and keep every ligand, or keep
+    # everything and let the per-fold preprocessing median-fill. On BUNNY the
+    # commonest gap is the 48 handed columns blanked for a mirror-resolved
+    # ligand, so the second is often the right trade and there was no way to ask
+    # for it.
+    "drop_incomplete_columns": False,
     "workflows": None,          # None -> workflows.default_workflows()
     "models": None,             # None -> modeling.default_models()
     # None / "auto" lets modeling.choose_cv decide from the ligand count: below 26
     # ligands the fold assignment matters more than the signal, so it uses
     # leave-one-ligand-out, which is unique and has nothing to average over.
     "cv_folds": None,
+    # Which number the train/validation loop *decides* by: which candidate is
+    # ranked first, which descriptor swap is kept. RMSE by default, because it is
+    # in the outcome's own units and so can be read against the experimental
+    # noise floor - an RMSE of 0.30 kcal/mol means something an R2 of 0.62 does
+    # not. R2 is computed and reported for every model whatever this is set to.
+    #
+    # Be clear about the scope of the choice: within one workflow the training
+    # rows are fixed, so SST and n are fixed, so RMSE and R2 are both monotone in
+    # SSE and select exactly the same descriptors. It reorders the leaderboard
+    # *across* workflows (measured: 18% of random pairs disagree). "mae" is the
+    # one option that reorders within a workflow too.
+    "metric": workflows.DEFAULT_METRIC,
     # The train/validation split is repeated over several fold assignments and
     # averaged. It is deliberately NOT tuned: choosing the assignment that scores
     # best is how an optimistic estimate is made, and on 13 ligands the choice was
     # worth 1.2 of R2. Repeats remove the arbitrary choice and report the spread.
     "cv_repeats": None,
     "seed": 0,
+    # One hold-out fraction for the whole run, 80/20 by default, applied to every
+    # split that can act on it. `workflows.apply_test_size` leaves the three that
+    # cannot alone rather than recording a number they would ignore, and each
+    # split's record says what fraction it actually achieved.
+    "test_size": workflows.DEFAULT_TEST_SIZE,
     "n_best": 10,
     # "per_workflow" keeps the best n of each split/preprocessing/selection
     # combination, so a good model cannot be crowded off the list by a whole
@@ -55,11 +80,21 @@ DEFAULT_SPEC = {
     "refine_rounds": 3,
     # None or {} = off. {"min_variance": 1e-4, "max_correlation": 0.95} to run it.
     "prefilter": None,
-    # COBRA's battery on the validated models: extrapolation to the best few and
-    # a simulated optimisation campaign, which no other test here covers.
+    # COBRA's battery: extrapolation to the best few and a simulated optimisation
+    # campaign, which no other test here covers.
     "cobra": True,
+    # How many kept models get it. None = every one of them, which is the default
+    # and can be expensive - a random forest at 620 ms/fit over 200 cycles is
+    # minutes per model, so `runtime.estimate` prices this explicitly. 0 = none
+    # eagerly, and the battery is then run on demand per model from the results
+    # table, which is where it earns its cost: choosing between two or three
+    # finalists rather than characterising all 480.
+    "n_cobra": None,
     "cobra_cycles": 200,
     "cobra_cycle_repeats": 50,
+    # Carried so the run can be found again by what it was for rather than by its
+    # id. Set from the session by main.start_run; a label, never an identifier.
+    "project_name": "",
     "validate": True,
     "n_validated": 5,
     "n_permutations": 50,
@@ -85,14 +120,32 @@ def selection_pool(method: str, Xp: pd.DataFrame, Xp_aug: pd.DataFrame):
     return Xp_aug if method == "manual" else Xp
 
 
-def _score(candidate: dict) -> float:
-    """Sort key: higher cross-validated R2 first, unscorable models last.
+# Verdict order, in one place. "untested" sits *second*, not last, on purpose:
+# nobody having tested a model must not promote it above a tested pass, but it is
+# also not a measured failure. The screening table sorts by the same rule, so the
+# two views cannot disagree about which model is better.
+VERDICT_ORDER = {"pass": 0, "untested": 1, "borderline": 2, "fail": 3}
+
+
+# Where each metric's cross-validated value lives on a candidate.
+_METRIC_FIELD = {"r2": "cv_r2", "rmse": "cv_rmse", "mae": "cv_mae"}
+
+
+def _score(candidate: dict, metric: str = workflows.DEFAULT_METRIC) -> float:
+    """Sort key for the leaderboard: ascending, so smaller is better.
 
     Written out rather than `-(cv_r2 or -9)` because a genuine R2 of exactly
-    zero is falsy, and would otherwise sort below every negative one.
+    zero is falsy, and would otherwise sort below every negative one. An
+    unscorable model sorts last under every metric.
+
+    Note what changing the metric does and does not do. Within one workflow the
+    training rows are fixed, so SST and n are fixed, so RMSE and R2 are both
+    monotone in SSE and rank identically - this only reorders the leaderboard
+    *across* workflows, where different hold-outs mean different SST and n
+    (measured: they disagree on 18% of random pairs). MAE reorders both.
     """
-    r2 = candidate.get("cv_r2")
-    return 9.0 if r2 is None else -float(r2)
+    v = candidate.get(_METRIC_FIELD[metric])
+    return workflows.sort_key(None if v is None else float(v), metric)
 
 
 def _match_selection_size(method: str, params: dict, n_features: int) -> dict:
@@ -128,8 +181,12 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
         on_progress: Callable[[str, int, int, str], None] | None = None) -> dict:
     """Execute one pipeline run. Returns the results dictionary."""
     spec = {**DEFAULT_SPEC, **(spec or {})}
+    # Refused rather than defaulted: a criterion silently replaced would leave
+    # the manifest naming a metric the run did not rank by.
+    spec["metric"] = workflows.clean_metric(spec.get("metric"))
     spec["workflows"] = spec["workflows"] or workflows.default_workflows()
     spec["models"] = spec["models"] or modeling.default_models()
+    spec["test_size"] = workflows.clean_test_size(spec.get("test_size"))
     outcome = spec["outcome"]
 
     run_id = run_id or new_id("run")
@@ -165,14 +222,20 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     prog("features", 0, 1, "Assembling descriptors")
     ligands = table["ligand_smiles"].tolist()
     with man.step("build_feature_matrix", feature_sets=spec["feature_sets"],
-                  drop_incomplete=spec["drop_incomplete"]) as st:
+                  drop_incomplete=spec["drop_incomplete"],
+                  drop_incomplete_columns=spec["drop_incomplete_columns"]) as st:
         st.inputs = {"table_hash": frame_hash(table), "n_ligands": len(ligands)}
         (X_raw, feat_record), st.cached, key = cache.memo(
             "build_feature_matrix",
-            {"sets": spec["feature_sets"], "drop": spec["drop_incomplete"]},
+            # `drop_cols` is part of the key: the two policies produce genuinely
+            # different matrices from the same ligands, and a cache that could
+            # not tell them apart would hand back the wrong one.
+            {"sets": spec["feature_sets"], "drop": spec["drop_incomplete"],
+             "drop_cols": spec["drop_incomplete_columns"]},
             {"ligands": ligands},
             lambda: features.build_matrix(ligands, spec["feature_sets"],
-                                          spec["drop_incomplete"]),
+                                          spec["drop_incomplete"],
+                                          spec["drop_incomplete_columns"]),
             spec["use_cache"])
         st.outputs = {"matrix_hash": feat_record["matrix_hash"],
                       "n_ligands": feat_record["n_ligands_out"],
@@ -207,12 +270,21 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                                               prefilter.DEFAULT_MAX_CORRELATION)) as st:
             st.inputs = {"n_descriptors": int(Xd.shape[1])}
             Xd_full = Xd
+            # One row per molecule for the statistics. Both filters are estimates
+            # over rows, and a molecule's replicate rows carry *identical*
+            # descriptors - so keeping them reweights every variance and every
+            # correlation toward whichever molecules were repeated, and inflates
+            # the sample size the |r| is judged against, without adding one bit of
+            # information about the descriptors.
+            basis = prefilter.one_row_per_molecule(
+                sub["ligand_smiles"].astype(str).tolist())
             Xd, prefilter_record = prefilter.apply(
                 Xd,
                 min_variance=float(cfg.get("min_variance",
                                            prefilter.DEFAULT_MIN_VARIANCE)),
                 max_correlation=(None if cfg.get("max_correlation") is None
-                                 else float(cfg["max_correlation"])))
+                                 else float(cfg["max_correlation"])),
+                fit_rows=basis)
             st.outputs = {k: v for k, v in prefilter_record.items()
                           if k not in ("kept_columns", "dropped_correlated",
                                        "dropped_near_zero_variance", "twin_of",
@@ -226,7 +298,13 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     sub.to_csv(run_dir / "artifacts" / "modelling_table.csv", index=False)
     X_raw.to_csv(run_dir / "artifacts" / "descriptor_matrix.csv", index=False)
     man.set("dataset", {
-        "outcome": outcome, "n_ligands": int(len(y)),
+        # `n_ligands` was `len(y)` - the ROW count, which is not the ligand count
+        # whenever replicates are kept. On a real run it read 30 for 17 ligands,
+        # and the true figure appeared only inside `grouping`. Both are reported
+        # now, each under its own name.
+        "outcome": outcome,
+        "n_rows": int(len(y)),
+        "n_ligands": int(sub["ligand_smiles"].astype(str).nunique()),
         "n_descriptors": int(Xd.shape[1]),
         "outcome_stats": {"mean": float(y.mean()), "std": float(y.std(ddof=1)),
                           "min": float(y.min()), "max": float(y.max())},
@@ -266,6 +344,26 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                   "values and more than one row per value. Add one to your file "
                   "and upload it again, or choose a different split."))
 
+    # A model whose penalty, distance or kernel is computed on the descriptor
+    # values as they stand is a different model from the one the chemist ticked -
+    # ridge on descriptors spanning six orders of magnitude penalises the largest
+    # of them essentially not at all. Every recipe here scales except "No
+    # preprocessing", so this is one combination, and it is refused rather than
+    # scored: the alternative is a leaderboard entry that looks like a result.
+    clashes = workflows.unscaled_combinations(
+        {wf["preprocessing"] for wf in spec["workflows"]}, spec["models"])
+    if clashes:
+        pairs = ", ".join(f"{c['model_label']} with {c['preprocessing_label']}"
+                          for c in clashes)
+        raise ValueError(
+            f"These model/preprocessing combinations would fit on unscaled "
+            f"descriptors: {pairs}. A penalty, a distance or a kernel computed on "
+            f"raw descriptor values is not the model you chose - the descriptor "
+            f"measured in the largest units decides the answer. Either pick a "
+            f"preprocessing recipe that scales (Standard, Minimal, Strict pruning "
+            f"or Robust), or restrict 'No preprocessing' to the tree models, "
+            f"which are unaffected by scaling.")
+
     groups = feat_record["descriptor_groups"]
 
     # Ligand identity per row, for grouping the *inner* cross-validation. With
@@ -278,10 +376,17 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         n_ligands, spec.get("cv_folds"))
     if spec.get("cv_repeats") not in (None, "", "auto"):
         repeats = max(1, int(spec["cv_repeats"]))
+    # Whether the inner folds are grouped is *asked of the fold builder*, not
+    # asserted here. It used to be the literal `True`, which made the interface's
+    # own "not grouped by ligand" warning structurally unreachable: it fires on
+    # `False`, and nothing could ever produce one.
+    _probe_folds, _probe_k, inner_grouped = modeling.cv_folds(
+        len(ligand_key), folds, spec["seed"], ligand_key, y)
     man.set("grouping", {
         "n_rows": int(len(ligand_key)),
-        "n_ligands": int(len(set(ligand_key))),
-        "inner_cv_grouped_by_ligand": True,
+        "n_ligands": int(n_ligands),
+        "rows_exceed_ligands": bool(len(ligand_key) > n_ligands),
+        "inner_cv_grouped_by_ligand": bool(inner_grouped),
         "inner_cv_folds": folds,
         "inner_cv_repeats": repeats,
         "inner_cv_balanced_on_outcome": True,
@@ -294,6 +399,23 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                 "cross-validation fold; the figure obtained by selecting once on "
                 "the whole training set is reported as cv_r2_selection_outside",
     })
+
+    # The bidirectional stepwise search ranks subsets by `sparse_mlr.press_r2`,
+    # which is leave-one-out Q² computed in closed form from the hat matrix. That
+    # closed form is **row-wise by construction** - leverage has no notion of a
+    # group - so with replicates kept it leaves out one row of a ligand while
+    # fitting on its twin, whose descriptors are identical. Every ranked q2_loo is
+    # then inflated, and the search picks descriptors by an inflated number.
+    #
+    # Refused rather than silently substituted: a criterion that quietly means
+    # something different from what it is named is worse than one that stops.
+
+    # Replicates kept means grouping is load-bearing for the whole run, so say so
+    # once, up front, rather than only inside one model's card.
+    if len(ligand_key) > n_ligands:
+        prog("grouping", 0, 1,
+             f"{len(ligand_key)} rows for {n_ligands} ligands - replicates are "
+             f"kept, so every split and every fold moves whole ligands")
 
     # ---- 2. workflows ---------------------------------------------------- #
     total_units = sum(len(modeling.grid_for(m, len(y), None, folds))
@@ -316,9 +438,26 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # split
         with man.step("split", workflow=wf_id, **{"strategy": wf["split"]}) as st:
             st.inputs = {"matrix_hash": frame_hash(Xd)}
+            # The run-level fraction is injected here rather than trusted to the
+            # caller: `split_params` arriving empty from the browser is a mistake
+            # this code has already been bitten by twice (the group column, the
+            # chemist's descriptor list), and an unset fraction silently means
+            # whatever the registry default happens to be.
             tr, te, split_rec = workflows.make_split(
-                wf["split"], wf.get("split_params", {}), sub, Xd.to_numpy(float), y)
+                wf["split"],
+                workflows.apply_test_size(wf["split"], wf.get("split_params", {}),
+                                          spec.get("test_size")),
+                sub, Xd.to_numpy(float), y)
             st.outputs = {"n_train": split_rec["n_train"], "n_test": split_rec["n_test"]}
+
+        # The fold count that will actually run, resolved *here* rather than once
+        # from the dataset. `choose_cv` was asked about every ligand in the table,
+        # but `cv_folds` clamps k to the ligands in this workflow's *training*
+        # split - so a 17-ligand dataset with 3 held out ran 14 folds while the
+        # banner said 17. One number, one place.
+        n_train_ligands = len(set(ligand_key[tr].tolist()))
+        _f, wf_folds, wf_grouped = modeling.cv_folds(
+            len(tr), folds, seed, ligand_key[tr], y[tr])
 
         # preprocess (fit on train only)
         with man.step("preprocess", workflow=wf_id, recipe=wf["preprocessing"]) as st:
@@ -362,7 +501,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
             # comparable. None = the rows/3 default; see workflows.descriptor_cap.
             chosen, sel_record = workflows.select_features(
                 wf["selection"], wf.get("selection_params", {}), pool.iloc[tr], y[tr],
-                max_descriptors=spec.get("max_descriptors"))
+                max_descriptors=spec.get("max_descriptors"),
+                groups=ligand_key[tr])
             sel_record["pool_included_pruned_twins"] = pool is Xp_aug
             st.outputs = {"n_selected": len(chosen), "selected": chosen,
                           "max_descriptors": sel_record["max_descriptors"],
@@ -372,6 +512,19 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         wf_records.append({
             "workflow_id": wf_id, "label": label, "spec": wf,
             "split": split_rec, "preprocessing": pre_record, "selection": sel_record,
+            # what the inner loop really did for this workflow
+            "cross_validation": {
+                "folds": int(wf_folds),
+                "repeats": int(repeats),
+                "n_train_ligands": int(n_train_ligands),
+                "grouped_by_ligand": bool(wf_grouped),
+                "leave_one_ligand_out": int(wf_folds) >= n_train_ligands,
+                "requested_folds": folds,
+                "note": (f"{folds} folds were chosen from the {n_ligands} ligands "
+                         f"in the table, but this workflow trains on "
+                         f"{n_train_ligands}, so the inner loop ran "
+                         f"{wf_folds}.") if wf_folds != folds else None,
+            },
         })
         np.save(run_dir / "artifacts" / f"{wf_id}_train_idx.npy", tr)
         np.save(run_dir / "artifacts" / f"{wf_id}_test_idx.npy", te)
@@ -419,7 +572,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                     Xd.iloc[rows], scale_reference=Xd_full.iloc[rows])
                 Zt = _widen(fpre, rows, fpre.transform(Xd.iloc[rows]), _want)
                 cols, _ = workflows.select_features(_m, _p, Zt, y[rows],
-                                                   max_descriptors=_cap)
+                                                   max_descriptors=_cap,
+                                                   groups=ligand_key[rows])
                 _cache[key] = (fpre, cols)
             fpre, cols = _cache[key]
             ra, rb = _tr[a], _tr[b]
@@ -471,8 +625,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                    0.0, notes="see results.json for per-candidate metrics")
 
     # ---- 3. leaderboard --------------------------------------------------- #
-    ranked = sorted(candidates, key=lambda c: (c.get("cv_r2") is None,
-                                               _score(c)))
+    metric = str(spec.get("metric") or workflows.DEFAULT_METRIC)
+    ranked = sorted(candidates, key=lambda c: _score(c, metric))
     n_best = int(spec["n_best"])
     scope = str(spec.get("n_best_scope") or "per_workflow")
     if scope == "per_workflow":
@@ -485,26 +639,32 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         for c in ranked:
             per_wf.setdefault(c["workflow_id"], []).append(c)
         kept = sorted([c for cs in per_wf.values() for c in cs[:n_best]],
-                      key=lambda c: (c.get("cv_r2") is None, _score(c)))
+                      key=lambda c: _score(c, metric))
         kept_note = (f"the best {n_best} of each of the {len(per_wf)} workflows, "
                      f"{len(kept)} models in all")
     else:
         kept = ranked[:n_best]
         kept_note = f"the best {n_best} of the whole run"
-    keeping = {"n_best": n_best, "scope": scope, "criterion": "cv_r2",
+    keeping = {"n_best": n_best, "scope": scope,
+               "criterion": _METRIC_FIELD[metric], "metric": metric,
                "n_kept": len(kept), "note": kept_note,
                "kept_per_workflow": {w: sum(1 for c in kept
                                             if c["workflow_id"] == w)
                                      for w in sorted({c["workflow_id"]
                                                       for c in kept})}}
     man.record("rank_candidates", {"n_best": n_best, "scope": scope,
-                                   "criterion": "cv_r2"},
+                                   "criterion": _METRIC_FIELD[metric],
+                                   "metric": metric},
                {"n_candidates": len(candidates)},
                {"kept_candidate_ids": [c["candidate_id"] for c in kept],
                 "n_kept": len(kept), "kept_per_workflow": keeping["kept_per_workflow"]},
                0.0, notes=kept_note)
 
     # ---- 4. refinement by descriptor swapping ----------------------------- #
+    # How many kept models the battery covers, settled once so the loop and the
+    # record cannot disagree.
+    raw_n_cobra = spec.get("n_cobra", None)
+    n_cobra = None if raw_n_cobra in (None, "", "all") else max(0, int(raw_n_cobra))
     finals: list[dict] = []
     wf_by_id = {w["workflow_id"]: w for w in wf_records}
     for i, cand in enumerate(kept):
@@ -538,7 +698,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                     n_repeats=repeats,
                     swap_source=str(spec.get("swap_source")
                                     or "correlated_twins"),
-                    twin_of=twins_by_wf[cand["workflow_id"]])
+                    twin_of=twins_by_wf[cand["workflow_id"]],
+                    metric=metric)
                 if out.get("refinement", {}).get("n_swaps_accepted"):
                     out["cv_r2_is_optimised"] = True
                     out["cv_r2_nested_before_refinement"] = cand.get("cv_r2")
@@ -577,13 +738,17 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         out["y_randomisation"] = rand
 
         # ---- 5b. the COBRA battery ---------------------------------------- #
-        # Only on the models that got a permutation test, because it costs about
-        # as much and answers a different question: a random hold-out asks
-        # whether the model interpolates among ligands like these, and these ask
-        # whether it can point above its own training range and whether a
-        # campaign driven by it would spend the budget well.
+        # It answers a different question from everything above it: a random
+        # hold-out asks whether the model interpolates among ligands like these,
+        # and these ask whether it can point above its own training range and
+        # whether a campaign driven by it would spend the budget well.
+        #
+        # It used to share the permutation test's budget (`i < n_validated`),
+        # which meant it silently covered 5 of a possible several hundred kept
+        # models. It now has its own limit, defaulting to all of them, and
+        # whichever way it is set the count and the reason are recorded.
         out["cobra"] = None
-        if spec.get("cobra") and i < int(spec["n_validated"]):
+        if spec.get("cobra") and (n_cobra is None or i < n_cobra):
             with man.step("cobra_battery", candidate=cand["candidate_id"],
                           cycles=spec.get("cobra_cycles", 200)) as st:
                 Xsel = Xp.iloc[tr][out["features"]]
@@ -591,7 +756,11 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                     out["model"], out["hyperparameters"], Xsel, y[tr],
                     groups=ligand_key[tr], seed=seed,
                     n_cycles=int(spec.get("cobra_cycles", 200)),
-                    cycle_repeats=int(spec.get("cobra_cycle_repeats", 50)))
+                    cycle_repeats=int(spec.get("cobra_cycle_repeats", 50)),
+                    # ee and ΔΔG‡ are signed, so "the best few ligands" is the
+                    # largest |outcome|, not the most positive one.
+                    objective=ingest.objective_for(outcome))
+                out["cobra"]["ran_on"] = "the run"
                 st.outputs = dict(out["cobra"]["pcs"])
 
         out["validity"] = validity.assess(out, spec["thresholds"], rand)
@@ -600,19 +769,45 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
 
     # A model is never promoted just because nobody tested it: "untested" ranks
     # below "pass" even when its cross-validated score is higher.
-    rank_of = {"pass": 0, "untested": 1, "borderline": 2, "fail": 3}
-    finals.sort(key=lambda c: (rank_of.get(c["validity"]["verdict"], 4),
-                               _score(c)))
+    finals.sort(key=lambda c: (VERDICT_ORDER.get(c["validity"]["verdict"], 4),
+                               _score(c, metric)))
     for i, f in enumerate(finals):
         f["rank"] = i + 1
 
     # ---- 6. write results ------------------------------------------------- #
     results = {
         "run_id": run_id,
-        "cross_validation": {"folds": folds, "repeats": repeats,
-                             "reason": cv_reason,
-                             "leave_one_ligand_out": folds >= n_ligands,
-                             "tuned": False},
+        # The criterion this run ranked and refined by, recorded at the top level
+        # so `rerank` and the interface read it rather than assuming the default -
+        # a table sorted by a metric the run never used would be a silent lie.
+        "metric": metric,
+        "metric_label": workflows.METRICS[metric]["label"],
+        "metric_lower_is_better": workflows.METRICS[metric]["lower_is_better"],
+        "metric_note": (
+            "R2 is reported for every model whatever this is. Within one "
+            "workflow the training rows are fixed, so RMSE and R2 rank "
+            "identically and select the same descriptors; this criterion "
+            "reorders the leaderboard across workflows, and MAE also reorders "
+            "within one."),
+        "cross_validation": {
+            # `folds` is what was chosen from the whole table; each workflow
+            # trains on fewer ligands once the hold-out is taken, and
+            # `cv_folds` clamps to that, so the count that *ran* is per workflow.
+            "folds": folds,
+            "requested_folds": spec.get("cv_folds"),
+            "repeats": repeats,
+            "reason": cv_reason,
+            "leave_one_ligand_out": folds >= n_ligands,
+            "tuned": False,
+            "per_workflow": [{
+                "workflow_id": w["workflow_id"],
+                "folds": (w.get("cross_validation") or {}).get("folds"),
+                "n_train_ligands": (w.get("cross_validation") or {}).get("n_train_ligands"),
+                "note": (w.get("cross_validation") or {}).get("note"),
+            } for w in wf_records],
+            "folds_that_ran": sorted({(w.get("cross_validation") or {}).get("folds")
+                                      for w in wf_records} - {None}),
+        },
         "session_id": session_id,
         "created_utc": utc_now(),
         "spec": spec,
@@ -622,8 +817,73 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         # rows outnumber ligands rather than leaving the reader to notice
         "grouping": man.data.get("grouping"),
         "prefilter": prefilter_record,
+        # What was asked for, split by split, against what came out. Three
+        # strategies cannot act on a fraction at all, and the two group-based ones
+        # can only aim at it, so a run configured at 80/20 has to be able to show
+        # where it actually landed.
+        "hold_out": {
+            "requested_test_size": spec["test_size"],
+            "requested_label": f"{round(100 * (1 - spec['test_size']))}/"
+                               f"{round(100 * spec['test_size'])} train/test",
+            "per_split": [{
+                "workflow_id": w["workflow_id"],
+                "strategy": w["split"]["strategy"],
+                # the label, not the registry key: "all_train" told a chemist
+                # nothing that "No hold-out (cross-validation only)" does not
+                "label": workflows.SPLITS[w["split"]["strategy"]]["label"],
+                "honours_test_size": w["split"].get("honours_test_size"),
+                "requested": w["split"].get("requested_test_size"),
+                "achieved": w["split"].get("achieved_test_fraction"),
+                "n_train": w["split"].get("n_train"),
+                "n_test": w["split"].get("n_test"),
+                "note": w["split"].get("test_size_note"),
+                "reason": w["split"].get("test_size_reason"),
+                "reason": w["split"].get("test_size_reason"),
+                "reason": w["split"].get("test_size_reason"),
+                "reason": w["split"].get("test_size_reason"),
+            } for w in wf_records],
+        },
+        # Every recipe here scales except "No preprocessing", and the run refuses
+        # to pair that one with a model whose penalty, distance or kernel would be
+        # computed on raw values. Recorded so a reader need not infer it.
+        "scaling": {
+            "recipes": {k: workflows.recipe_scales(k)
+                        for k in sorted({w["preprocessing"] for w in spec["workflows"]})},
+            "models_needing_it": modeling.unscaled_models(spec["models"]),
+            "note": "Scaling is fitted on each fold's training rows only, never on "
+                    "the whole table.",
+        },
         # which models were carried forward, and on what basis
         "keeping": keeping,
+        "cobra_scope": {
+            "enabled": bool(spec.get("cobra")),
+            "n_requested": raw_n_cobra,
+            "n_kept": len(finals),
+            "n_run": sum(1 for f in finals if f.get("cobra")),
+            "cycles": int(spec.get("cobra_cycles", 200)),
+            "reason": (
+                "off for this run" if not spec.get("cobra")
+                else f"every one of the {len(finals)} kept models"
+                if n_cobra is None
+                else "none eagerly - run it per model from the results table, "
+                     "which is where it earns its cost"
+                if n_cobra == 0
+                else f"the best {n_cobra} of {len(finals)} kept models, as asked"),
+            "on_demand": "POST /api/runs/{run_id}/cobra",
+        },
+        "validation_scope": {
+            "enabled": bool(spec.get("validate")),
+            "n_requested": int(spec.get("n_validated", 5)),
+            "n_kept": len(finals),
+            "n_tested": sum(1 for f in finals if f.get("y_randomisation")),
+            "n_tested_on_demand": 0,
+            "n_permutations": int(spec.get("n_permutations", 50)),
+            "reason": ("off for this run" if not spec.get("validate")
+                       else f"the best {min(len(finals), int(spec.get('n_validated', 5)))} "
+                            f"of {len(finals)} kept models; the rest are 'untested', "
+                            f"which is not the same as passing"),
+            "on_demand": "POST /api/runs/{run_id}/validate",
+        },
         "feature_provenance": feat_record,
         "workflows": wf_records,
         "n_candidates": len(candidates),
@@ -647,11 +907,311 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# rebuilding a scored model from a finished run
+# --------------------------------------------------------------------------- #
+def rebuild_model_matrix(run_id: str, candidate_id: str) -> dict:
+    """Reconstruct the exact matrix one kept model was scored on.
+
+    Needed by two callers - saving a model, and running the COBRA battery on
+    demand afterwards - and it has to be the *same* reconstruction for both, in
+    the same order the run used:
+
+        1. the first pass over the whole descriptor table, if the run used one
+        2. the recipe, fitted on **this workflow's training rows only**
+        3. the near-duplicates the recipe pruned, put back on the training-row
+           scale via `transform_extra`
+
+    Step 3 is not optional: a refined model's feature list can name a descriptor
+    that refinement swapped back in, and indexing the un-augmented matrix by that
+    list is a KeyError. Getting any of this wrong does not fail loudly - it
+    silently produces a *different* model from the one the leaderboard scored,
+    which is why it lives in one place rather than two.
+    """
+    run_dir = RUNS_DIR / run_id
+    results = load_results(run_id)
+    model = next((m for m in results["models"]
+                  if m["candidate_id"] == candidate_id), None)
+    if model is None:
+        raise KeyError(f"Model {candidate_id} is not among the kept models "
+                       f"of {run_id}")
+    wf = next(w for w in results["workflows"]
+              if w["workflow_id"] == model["workflow_id"])
+
+    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv")
+    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+    y = table[results["outcome"]].to_numpy(float)
+    Xd_full = X.drop(columns=["ligand_smiles"])
+    tr = np.array(wf["split"]["train_index"], int)
+    te = np.array(wf["split"]["test_index"], int)
+
+    Xd = Xd_full
+    pf = results.get("prefilter")
+    if pf and pf.get("kept_columns"):
+        Xd = Xd_full[[c for c in pf["kept_columns"] if c in Xd_full.columns]]
+
+    pre = workflows.Preprocessor(
+        workflows.PREPROCESSING[wf["spec"]["preprocessing"]]["steps"]).fit(
+            Xd.iloc[tr], scale_reference=Xd_full.iloc[tr])
+    Xp = pre.transform(Xd)
+    extra = [c for c in model["features"] if c not in Xp.columns]
+    if extra:
+        Xp = pd.concat([Xp, pre.transform_extra(Xd_full, extra)], axis=1)
+    missing = [c for c in model["features"] if c not in Xp.columns]
+    if missing:
+        raise KeyError(
+            f"Cannot rebuild this model: {len(missing)} of its descriptors are "
+            f"not reconstructible from the run's descriptor matrix - "
+            f"{', '.join(c.split('::')[-1] for c in missing[:3])}. The run's "
+            f"artifacts may be from an older version.")
+
+    # `Xp` above carries only the twins *this model's* feature list names, which is
+    # right for anything that indexes by that list (COBRA, saving). It is wrong for
+    # the permutation test, which re-runs the whole selector over the full column
+    # space on every shuffle: a narrower pool than the observed model had gives the
+    # null less room and so an optimistically small p-value. `Xp_aug` is the pool
+    # the eager run used - every pruned twin - rebuilt from the twin maps that are
+    # persisted in results.json.
+    twin_map = {**((results.get("prefilter") or {}).get("twin_of") or {}),
+                **((wf.get("preprocessing") or {}).get("twin_of") or {})}
+    dropped_twins = sorted(set(twin_map) - set(Xp.columns))
+    dropped_twins = [c for c in dropped_twins if c in Xd_full.columns]
+    Xp_aug = (pd.concat([Xp, pre.transform_extra(Xd_full, dropped_twins)], axis=1)
+              if dropped_twins else Xp)
+
+    return {"results": results, "model": model, "workflow": wf,
+            "Xp": Xp, "Xp_aug": Xp_aug, "Xd_full": Xd_full, "preprocessor": pre,
+            "y": y, "train_index": tr, "test_index": te,
+            "ligand_key": table["ligand_smiles"].astype(str).to_numpy(),
+            "outcome": results["outcome"]}
+
+
+# Both on-demand paths read `results.json`, change one model, and write the whole
+# file back. Two overlapping requests would lose one result, and the validation
+# path is worse because it also rewrites `rank` on every row. One lock per run,
+# which is enough for a single-process server and honest about the assumption.
+_RUN_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _run_lock(run_id: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        return _RUN_LOCKS.setdefault(run_id, threading.Lock())
+
+
+def rerank(results: dict) -> list[dict]:
+    """Re-sort the kept models and reassign `rank`, exactly as the run did.
+
+    `rank` is verdict first, cross-validated R2 second, so one model gaining a
+    p-value can move every other row - an "untested" model becoming a "pass" is
+    promoted above every pass with a lower score. Re-running the run's own key is
+    the only way the numbering stays meaningful afterwards.
+    """
+    models = results.get("models") or []
+    # The run's own metric, read back off the results rather than assumed: an
+    # on-demand validation must not re-sort the table by a criterion the run
+    # never ranked with.
+    metric = str((results.get("keeping") or {}).get("metric")
+                 or results.get("metric") or workflows.DEFAULT_METRIC)
+    if metric not in _METRIC_FIELD:
+        metric = workflows.DEFAULT_METRIC
+    models.sort(key=lambda c: (
+        VERDICT_ORDER.get((c.get("validity") or {}).get("verdict"), 4),
+        _score(c, metric)))
+    for i, m in enumerate(models):
+        m["rank"] = i + 1
+    return models
+
+
+def cobra_on_demand(run_id: str, candidate_id: str, cycles: int | None = None,
+                    cycle_repeats: int | None = None) -> dict:
+    """Run the COBRA battery for one kept model after the run has finished.
+
+    Written back into `results.json` so it survives a page reload and so the
+    number can be found again later, and recorded in the manifest as its own step:
+    a statistic that appears in the interface with no trace of how it was produced
+    is exactly what this project's provenance rules exist to prevent.
+    """
+    built = rebuild_model_matrix(run_id, candidate_id)
+    results, model = built["results"], built["model"]
+    spec = results.get("spec") or {}
+    tr = built["train_index"]
+    n_cycles = int(cycles if cycles is not None else spec.get("cobra_cycles", 200))
+    repeats = int(cycle_repeats if cycle_repeats is not None
+                  else spec.get("cobra_cycle_repeats", 50))
+
+    run_dir = RUNS_DIR / run_id
+    # Appended to the run's own manifest, not written to a new one: this is the
+    # same run being asked a further question, and the manifest is append-only by
+    # design. `finish` is deliberately not called again - the run finished when it
+    # finished, and re-stamping that time would misdate it.
+    man = Manifest.load(run_dir)
+    with man.step("cobra_battery_on_demand", candidate=candidate_id,
+                  cycles=n_cycles, cycle_repeats=repeats,
+                  requested_utc=utc_now()) as st:
+        battery = cobra.battery(
+            model["model"], model["hyperparameters"],
+            built["Xp"].iloc[tr][model["features"]], built["y"][tr],
+            groups=built["ligand_key"][tr], seed=int(spec.get("seed", 0)),
+            n_cycles=n_cycles, cycle_repeats=repeats,
+            objective=ingest.objective_for(built["outcome"]))
+        battery["ran_on"] = "demand"
+        battery["requested_utc"] = utc_now()
+        st.outputs = dict(battery["pcs"])
+
+    with _run_lock(run_id):
+        # re-read under the lock, so a concurrent validation's rank changes are
+        # not overwritten by the copy this call loaded before it started
+        results = load_results(run_id)
+        for m in results["models"]:
+            if m["candidate_id"] == candidate_id:
+                m["cobra"] = battery
+        scope = results.setdefault("cobra_scope", {})
+        scope["n_run"] = sum(1 for m in results["models"] if m.get("cobra"))
+        scope["n_run_on_demand"] = sum(
+            1 for m in results["models"]
+            if (m.get("cobra") or {}).get("ran_on") == "demand")
+        (run_dir / "results.json").write_text(
+            json.dumps(to_jsonable(results), indent=2))
+    return battery
+
+
+def validate_on_demand(run_id: str, candidate_id: str,
+                       n_permutations: int | None = None) -> dict:
+    """Run the y-randomisation test for one kept model after the run finished.
+
+    `spec["n_validated"]` tests only the first few kept models, so most carry the
+    verdict `untested` - which is deliberately not the same as "passed", and is
+    ranked below it. This is how to settle one of them without re-running anything.
+
+    Three things here are *not* a mirror of `cobra_on_demand`:
+
+    1. The null searches `Xp_aug`, the full column pool, because the test redoes
+       the whole descriptor selection on every shuffle. Handing it `Xp` - which
+       carries only the twins this model happens to name - would give the null a
+       narrower search than the observed model had, and so an optimistically small
+       p-value.
+    2. A p-value changes the *verdict*, and `rank` is verdict-first, so every row
+       may move. `rerank` re-applies the run's own ordering.
+    3. The null can collapse: if every permutation fails, `p_value` is None and the
+       verdict stays `untested`. That result is still written, with its note,
+       because "ran and could not be scored" is a different fact from "not run".
+    """
+    built = rebuild_model_matrix(run_id, candidate_id)
+    results, model, wf = built["results"], built["model"], built["workflow"]
+    spec = results.get("spec") or {}
+    tr = built["train_index"]
+    n_perm = int(n_permutations if n_permutations is not None
+                 else spec.get("n_permutations", 50))
+    cv = results.get("cross_validation") or {}
+    folds = int(cv.get("folds") or 5)
+    seed = int(spec.get("seed", 0))
+    sel_method = wf["spec"]["selection"]
+    sel_params = _match_selection_size(
+        sel_method, wf["spec"].get("selection_params", {}),
+        len(model["features"]))
+
+    run_dir = RUNS_DIR / run_id
+    man = Manifest.load(run_dir)
+    with man.step("y_randomisation_on_demand", candidate=candidate_id,
+                  n_permutations=n_perm, selection=sel_method,
+                  selection_params=sel_params, requested_utc=utc_now()) as st:
+        rand = validity.y_randomisation(
+            model["model"], model["hyperparameters"],
+            built["Xp_aug"].iloc[tr], built["y"][tr],
+            sel_method, sel_params, n_perm, folds, seed,
+            max_descriptors=spec.get("max_descriptors"),
+            groups=built["ligand_key"][tr])
+        rand["ran_on"] = "demand"
+        rand["requested_utc"] = utc_now()
+        rand["n_columns_searched"] = int(built["Xp_aug"].shape[1])
+        st.outputs = {"p_value": rand.get("p_value"),
+                      "null_mean": rand.get("null_mean"),
+                      "n_permutations": rand.get("n_permutations"),
+                      "n_failed": rand.get("n_failed")}
+
+    with _run_lock(run_id):
+        results = load_results(run_id)
+        target = next(m for m in results["models"]
+                      if m["candidate_id"] == candidate_id)
+        target["y_randomisation"] = rand
+        target["validity"] = validity.assess(target, spec.get("thresholds") or {},
+                                             rand)
+        models = rerank(results)
+        scope = results.setdefault("validation_scope", {})
+        scope.update({
+            "n_kept": len(models),
+            "n_tested": sum(1 for m in models if m.get("y_randomisation")),
+            "n_tested_on_demand": sum(
+                1 for m in models
+                if (m.get("y_randomisation") or {}).get("ran_on") == "demand"),
+            "n_permutations": n_perm,
+            "on_demand": "POST /api/runs/{run_id}/validate",
+        })
+        (run_dir / "results.json").write_text(
+            json.dumps(to_jsonable(results), indent=2))
+        man.set("summary", {**(man.data.get("summary") or {}),
+                            "best_cv_r2": models[0].get("cv_r2") if models else None,
+                            "best_verdict": (models[0]["validity"]["verdict"]
+                                             if models else None)})
+    return {"y_randomisation": rand, "validity": target["validity"],
+            "rank": target["rank"],
+            "ranks": [{"candidate_id": m["candidate_id"], "rank": m["rank"],
+                       "verdict": (m.get("validity") or {}).get("verdict")}
+                      for m in models],
+            "validation_scope": results["validation_scope"]}
+
+
+# --------------------------------------------------------------------------- #
 def load_results(run_id: str) -> dict:
     p = RUNS_DIR / run_id / "results.json"
     if not p.exists():
         raise FileNotFoundError(f"No results for run {run_id}")
     return json.loads(p.read_text())
+
+
+def _labels_for(keys, registry: dict) -> list[str]:
+    """Registry keys as the labels the interface shows, de-duplicated, in order.
+
+    The library used to list a run by its id and its outcome, which said nothing
+    about what was actually tried. Reading the design back out of the spec is what
+    makes two runs comparable at a glance - and it has to go through the same
+    registries the Workflows step reads, or the table and the picker will disagree
+    about what a strategy is called.
+    """
+    out: list[str] = []
+    for k in keys:
+        label = (registry.get(k) or {}).get("label", k)
+        if label not in out:
+            out.append(label)
+    return out
+
+
+def design_summary(spec: dict) -> dict:
+    """What a finished run actually tried, in the words the interface uses."""
+    wfs = spec.get("workflows") or []
+    cap = spec.get("max_descriptors")
+    return {
+        "splitting": _labels_for([w.get("split") for w in wfs], workflows.SPLITS),
+        "preprocessing": _labels_for([w.get("preprocessing") for w in wfs],
+                                     workflows.PREPROCESSING),
+        "selection": _labels_for([w.get("selection") for w in wfs],
+                                 workflows.SELECTORS),
+        "models": _labels_for(spec.get("models") or [], modeling.MODELS),
+        "n_workflows": len(wfs),
+        # "auto" rather than a number, because that is what it means: one
+        # descriptor per three training rows, decided from the data.
+        "max_descriptors": ("auto" if cap in (None, "")
+                            else str(int(cap))),
+        "hold_out": _hold_out_label(spec.get("test_size")),
+    }
+
+
+def _hold_out_label(test_size) -> str:
+    """"80/20", as a chemist would say it, from the fraction held out."""
+    frac = workflows.clean_test_size(test_size)
+    if frac == 0:
+        return "100/0 (no hold-out)"
+    return f"{round(100 * (1 - frac))}/{round(100 * frac)}"
 
 
 def list_runs() -> list[dict]:
@@ -668,14 +1228,35 @@ def list_runs() -> list[dict]:
             continue
         prog = json.loads(prog_p.read_text()) if prog_p.exists() else {}
         summary = man.get("summary", {})
+        spec = man.get("spec") or {}
         out.append({
             "run_id": man.get("run_id", d.name),
+            # Runs from before naming existed have none; the interface falls back
+            # to the id rather than showing an empty cell.
+            "project_name": spec.get("project_name") or None,
             "created_utc": man.get("created_utc"),
             "status": man.get("status"),
-            "outcome": (man.get("spec") or {}).get("outcome"),
-            "feature_sets": (man.get("spec") or {}).get("feature_sets"),
+            "outcome": spec.get("outcome"),
+            "feature_sets": spec.get("feature_sets"),
+            "design": design_summary(spec),
             "n_steps": len(man.get("steps", [])),
             "progress": prog,
+            # Which data this run came from. `session_id` was already in the
+            # manifest's spec and simply not surfaced; `table_hash` is the hash of
+            # the *modelling subset*, so it collapses across re-uploads of one file
+            # and differs when the outcome or the row filter differ - which is the
+            # honest marker of "these models are mutually comparable".
+            "session_id": spec.get("session_id"),
+            # The code that produced it. `git_commit` alone is not enough: two
+            # runs under one commit can differ by an uncommitted edit, and the
+            # per-file hashes in `source_hash` are what catch that.
+            "code_version": {
+                "source_hash": (man.get("code_version") or {}).get("source_hash"),
+                "git_commit": (man.get("code_version") or {}).get("git_commit"),
+            },
+            "table_hash": (man.get("dataset") or {}).get("table_hash"),
+            "n_rows": (man.get("dataset") or {}).get("n_rows"),
+            "n_ligands": (man.get("dataset") or {}).get("n_ligands"),
             **summary,
         })
     return out

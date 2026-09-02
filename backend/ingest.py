@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import chem
+from . import chem, thermo
 
 # --------------------------------------------------------------------------- #
 # column name patterns
@@ -42,6 +42,33 @@ PATTERNS = {
               r"\bligand[_ ]?class\b"],
 }
 OUTCOME_KINDS = ("ee", "yield")
+# Derived, never mapped from a column. ΔΔG‡ is the modelling target this
+# literature works in (CLAUDE.md), so it is offered as an outcome alongside the
+# measurements - but it is computed here from `ee` with the full-precision gas
+# constant, and a `ddg` column in the uploaded file is deliberately ignored.
+# The published sheets carry their own `ddg` computed with R truncated to
+# 0.001987; trusting a column whose constant is unknown would put a number in the
+# provenance chain that this app cannot explain, and two rows could disagree
+# silently. The difference is ≤1.6e-4 kcal/mol, so nothing is lost by recomputing.
+DERIVED_OUTCOMES = ("ddg",)
+# What "the best ligand" means for each outcome, which is not the same question
+# as which column holds it. ee and ΔΔG‡ are **signed** - positive is the
+# enantiomer obtained with an (R,R) ligand - so the most selective ligand is the
+# one with the largest magnitude in *either* direction. Yield is unsigned and the
+# largest value is simply the best.
+#
+# COBRA's extrapolation test and its simulated campaign both need this, and both
+# assumed "higher": on Case Study I that meant holding out the best (R,R) ligand
+# (+1.04 kcal/mol) while training on a *more* selective (S,S) one (-1.26), and a
+# campaign threshold of 0.8 x best-so-far that inverts once the best is negative.
+OUTCOME_OBJECTIVE = {"ee": "magnitude", "ddg": "magnitude", "yield": "higher"}
+DEFAULT_OBJECTIVE = "higher"
+
+
+def objective_for(outcome: str) -> str:
+    """Ranking direction for an outcome; unknown columns rank by value."""
+    return OUTCOME_OBJECTIVE.get(str(outcome), DEFAULT_OBJECTIVE)
+MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES
 
 
 @dataclass
@@ -473,4 +500,40 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
 
     out = out.reset_index(drop=True)
     report["rows_out"] = int(len(out))
+
+    # ΔΔG‡, derived from the ee column that survives replicate aggregation.
+    # Deliberately after the aggregation, not before: ee is the measurement, so
+    # the mean of the replicate ee values is the quantity to convert. Converting
+    # first and averaging ΔΔG‡ would average a non-linear function of the
+    # measurement and give a different number with no experimental meaning.
+    if "ee" in out.columns:
+        # A reference/notes/numeric column the user carried through may itself be
+        # called `ddg`. Renaming it is the safe direction: overwriting it would
+        # silently replace their numbers with ours under the same heading, and
+        # dropping it would lose data they asked to keep.
+        if "ddg" in out.columns:
+            out = out.rename(columns={"ddg": "ddg_in_file"})
+            report["ddg_column_renamed"] = (
+                "A column in your file was already called 'ddg'. It has been kept "
+                "as 'ddg_in_file' and is not modelled; the 'ddg' this app models "
+                "is computed from your ee column with the full-precision gas "
+                "constant. See ingest.DERIVED_OUTCOMES.")
+        conv = thermo.convert_column(out["ee"].tolist())
+        out["ddg"] = pd.to_numeric(pd.Series(conv["ddg_kcal"], index=out.index),
+                                   errors="coerce")
+        report["ddg_conversion"] = {
+            "derived_from": "ee",
+            "n_converted": conv["n_converted"],
+            "n_unusable": conv["n_unusable"],
+            # 100% ee is a detection limit, not a number, so it is refused and the
+            # row keeps its ee and gets a blank ΔΔG‡. The outcome-NaN filter in
+            # the pipeline then drops it from a ΔΔG‡ run only.
+            "refused": conv["refused"],
+            "notes": conv["notes"][:20],
+            "temperature_k": conv["temperature_k"],
+            "constants": conv["constants"],
+            "censored_policy": conv["censored_policy"],
+            "note": "Computed by this app from the ee column. A ddg column in the "
+                    "uploaded file is ignored - see ingest.DERIVED_OUTCOMES.",
+        }
     return out, report

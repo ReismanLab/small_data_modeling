@@ -75,8 +75,38 @@ table.grid th, table.grid td {
   border-bottom: 1px solid var(--line); padding: 6px 9px; text-align: left;
   white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis;
 }
+/* The escape hatch from the nowrap/ellipsis default above, for a cell whose whole
+   content has to be readable - a model's descriptor list, typically five names.
+   `text-overflow: ellipsis` never fired on those cells anyway: under
+   `table-layout: auto` a max-width on a td is a suggestion, so the cell simply
+   widened and pushed the right-hand columns out of the window. */
+table.grid td.wrap {
+  white-space: normal; overflow: visible; text-overflow: clip;
+  /* min-width, not only max: `table-layout: auto` treats a max-width as a
+     ceiling and will happily squeeze the cell to 90px to fit seventeen other
+     columns, which wrapped every descriptor name over three lines. Measured:
+     the longest real BUNNY name, Sterimol_B5_N2_Ni(Å)_morfeus_max, needs 247px
+     including the cell padding, so 260 leaves a little headroom. A longer name
+     from some future library wraps rather than widening the table further. */
+  min-width: 260px; max-width: 340px;
+  overflow-wrap: anywhere; line-height: 1.5;
+}
+table.grid td.wrap .one { display: block; }
 table.grid th { color: var(--muted); font-weight: 600; background: #fafbfd; }
+/* A sortable header: the whole cell is the control, so the arrow is an
+   indicator rather than the target. */
+table.grid th.sortable { cursor: pointer; user-select: none; }
+table.grid th.sortable:hover { color: var(--ink); background: #f2f5fa; }
+table.grid th.sortable .arrow { opacity: 0.45; margin-left: 4px; }
+table.grid th.sortable.active { color: var(--ink); }
+table.grid th.sortable.active .arrow { opacity: 1; }
 table.grid tr:hover td { background: #fafbfd; }
+/* The row a just-finished on-demand test moved. Without it the reorder is
+   invisible and reads as "nothing happened". */
+table.grid tr.movedrow td {
+  background: #fff8e1; box-shadow: inset 0 0 0 9999px rgba(240, 173, 78, 0.12);
+}
+table.grid tr.movedrow td:first-child { border-left: 3px solid #f0ad4e; }
 .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
 
 .issue { border-radius: 8px; padding: 10px 13px; margin-bottom: 8px; font-size: 13px; }

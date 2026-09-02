@@ -14,8 +14,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import features, featurestore, workflows
-from .paths import RUNS_DIR, SAVED_MODELS_DIR
+from . import features, featurestore
+from .paths import SAVED_MODELS_DIR
 from .provenance import code_version, environment, to_jsonable, utc_now
 
 
@@ -24,51 +24,66 @@ def _slug(name: str) -> str:
     return s or "model"
 
 
+def _fit_for_prediction(model: dict, Xp, y, tr, te, seed: int):
+    """Fit the estimator that will actually predict: on train **and** hold-out.
+
+    The scores describing this model were measured on the training split; the
+    model you screen with should use every measurement you have, which is standard
+    practice and normally better. But the two are then different fits, and that has
+    to be said rather than hidden:
+
+    - the coefficients change, so `equation`/`importances` must be recomputed here
+      or they would contradict the estimator in the same file;
+    - `performance.test` becomes an in-sample statistic for this fit, so it keeps
+      its label naming the split it was measured on;
+    - nothing is left over to check this fit against, which is the price.
+
+    Returns (estimator, record). `fitted_on` travels with the model all the way to
+    the screening table, so a refitted model is never ranked against a train-only
+    one on numbers that mean different things.
+    """
+    from . import modeling
+    feats = model["features"]
+    rows = np.concatenate([tr, te]) if te is not None and len(te) else tr
+    est = modeling.build(model["model"], model["hyperparameters"], seed)
+    est.fit(Xp.iloc[rows][feats].to_numpy(float), y[rows])
+    record = {
+        "fitted_on": "train+test" if len(rows) > len(tr) else "train",
+        "n_fitted_rows": int(len(rows)),
+        "n_train_rows": int(len(tr)),
+        "n_holdout_rows": int(len(te)) if te is not None else 0,
+        "note": (
+            "Fitted on every measured row, training split and hold-out together. "
+            "The performance figures in this file were measured on the training "
+            "split alone - they estimate how well the procedure generalises, not "
+            "how well this exact fit does, and this fit has no hold-out left to "
+            "check it against."
+            if len(rows) > len(tr) else
+            "There was no hold-out, so this is the same fit the scores describe."),
+    }
+    return est, record
+
+
 def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
     """Refit the chosen model from the run's own artifacts and store it."""
     import joblib
 
-    run_dir = RUNS_DIR / run_id
-    results = json.loads((run_dir / "results.json").read_text())
-    model = next((m for m in results["models"] if m["candidate_id"] == candidate_id), None)
-    if model is None:
-        raise KeyError(f"Model {candidate_id} is not among the kept models of {run_id}")
+    from . import pipeline
 
-    wf = next(w for w in results["workflows"] if w["workflow_id"] == model["workflow_id"])
-    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv")
-    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
-    y = table[results["outcome"]].to_numpy(float)
-    Xd = X.drop(columns=["ligand_smiles"])
-    tr = np.array(wf["split"]["train_index"], int)
-
-    # Rebuild the matrix exactly as the run did, in the same order: the first pass
-    # over the whole table, then the recipe fitted on this workflow's training
-    # rows, then the pruned near-duplicates put back on the same scale. A refined
-    # model's feature list can name one of those, and it has to resolve here or
-    # the saved model is not the model that was scored.
-    Xd_full = Xd
-    pf = results.get("prefilter")
-    if pf and pf.get("kept_columns"):
-        Xd = Xd[[c for c in pf["kept_columns"] if c in Xd.columns]]
-    pre = workflows.Preprocessor(
-        workflows.PREPROCESSING[wf["spec"]["preprocessing"]]["steps"]).fit(
-            Xd.iloc[tr], scale_reference=Xd_full.iloc[tr])
-    Xp = pre.transform(Xd)
-    extra = [c for c in model["features"] if c not in Xp.columns]
-    if extra:
-        Xp = pd.concat([Xp, pre.transform_extra(Xd_full, extra)], axis=1)
-    missing = [c for c in model["features"] if c not in Xp.columns]
-    if missing:
-        raise KeyError(
-            f"Cannot rebuild this model: {len(missing)} of its descriptors are "
-            f"not reconstructible from the run's descriptor matrix - "
-            f"{', '.join(c.split('::')[-1] for c in missing[:3])}. The run's "
-            f"artifacts may be from an older version.")
+    # Rebuilding the matrix the run scored this model on is subtle enough - first
+    # pass, then the recipe fitted on this workflow's training rows, then the
+    # pruned near-duplicates put back on the same scale - that it lives in one
+    # place. It is shared with the on-demand COBRA battery; two copies would drift
+    # and a saved model would quietly stop being the model that was scored.
+    built = pipeline.rebuild_model_matrix(run_id, candidate_id)
+    results, model, wf = built["results"], built["model"], built["workflow"]
+    Xp, Xd_full, pre = built["Xp"], built["Xd_full"], built["preprocessor"]
+    y, tr = built["y"], built["train_index"]
 
     from . import modeling
-    est = modeling.build(model["model"], model["hyperparameters"],
-                        int(results["spec"]["seed"]))
-    est.fit(Xp.iloc[tr][model["features"]].to_numpy(float), y[tr])
+    te = built["test_index"]
+    est, fit_record = _fit_for_prediction(
+        model, Xp, y, tr, te, int(results["spec"]["seed"]))
 
     slug = _slug(name)
     d = SAVED_MODELS_DIR / slug
@@ -96,8 +111,16 @@ def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
         "hyperparameters": model["hyperparameters"],
         "features": model["features"],
         "n_features": model["n_features"],
-        "equation": model.get("coefficients"),
-        "importances": model.get("importances"),
+        # Recomputed from the estimator in this file, not copied from the run:
+        # the run's coefficients belong to the train-only fit and would contradict
+        # the model that predicts. The train-only pair is kept beside them, since
+        # comparing the two is the honest way to see what the extra rows did.
+        "equation": modeling.coefficients(est, model["features"]),
+        "importances": modeling.importances(est, model["features"]),
+        "equation_train_only": model.get("coefficients"),
+        "importances_train_only": model.get("importances"),
+        "fit": fit_record,
+        "fitted_on": fit_record["fitted_on"],
         "performance": {"cv": model.get("cv"), "train": model.get("train"),
                         "test": model.get("test"), "cv_r2": model.get("cv_r2")},
         "validity": model.get("validity"),
@@ -117,7 +140,17 @@ def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
             "n_train": int(len(tr)),
             "table_hash": results["dataset"]["table_hash"],
             "outcome_stats": results["dataset"]["outcome_stats"],
+            # The EVALUATION training split - what the scores were measured on.
+            # Keeps its meaning even though the shipped estimator was fitted on
+            # more, so nothing here starts describing a different fit.
             "train_ligands": [results["dataset"]["ligands"][i] for i in tr],
+            # What the shipped estimator was actually fitted on. `in_training_set`
+            # reads this: with a train+test refit, reporting a held-out molecule as
+            # unseen would be false.
+            "fitted_ligands": sorted({
+                results["dataset"]["ligands"][i]
+                for i in (list(tr) + list(te))}),
+            "n_fitted": int(len(tr) + len(te)),
             # every ligand this model has already seen a measurement for,
             # including the hold-out split: those are not screening candidates
             "measured_ligands": results["dataset"]["ligands"],
@@ -161,16 +194,101 @@ def list_saved() -> list[dict]:
             m = json.loads(p.read_text())
         except Exception:
             continue
+        # Widened: every one of these was already in metadata.json and was simply
+        # dropped by the projection. Screening needs them to say which data a
+        # model came from and how it was split, without opening each folder.
+        perf = m.get("performance") or {}
+        wf = m.get("workflow") or {}
+        td = m.get("training_data") or {}
         out.append({k: m.get(k) for k in
                     ("name", "folder", "saved_utc", "outcome", "model_label",
-                     "n_features", "run_id", "feature_sets", "note")} |
-                   {"cv_r2": (m.get("performance") or {}).get("cv_r2"),
-                    "verdict": (m.get("validity") or {}).get("verdict")})
+                     "n_features", "run_id", "feature_sets", "note",
+                     "candidate_id", "features", "model",
+                     "hyperparameters", "fitted_on")} |
+                   {"cv_r2": perf.get("cv_r2"),
+                    "test": perf.get("test"),
+                    "verdict": (m.get("validity") or {}).get("verdict"),
+                    "session_id": td.get("session_id"),
+                    "table_hash": td.get("table_hash"),
+                    "n_train": td.get("n_train"),
+                    "workflow_spec": wf.get("spec"),
+                    "split": {k: (wf.get("split") or {}).get(k) for k in
+                              ("strategy", "n_train", "n_test",
+                               "requested_test_size", "achieved_test_fraction",
+                               "grouped_by_ligand")},
+                    "saved": True})
     return out
 
 
 def get_saved(folder: str) -> dict:
     return json.loads((_folder(folder) / "metadata.json").read_text())
+
+
+def bundle_from_run(run_id: str, candidate_id: str) -> tuple[dict, dict]:
+    """(bundle, meta) for a kept model, without needing it saved to disk.
+
+    Assembled from the same `rebuild_model_matrix` that `save` uses, so a
+    prediction from an unsaved model is the *same* prediction a saved one would
+    give. Every field `_predict_with` reads comes out of `results.json`, which is
+    already on disk - nothing here is invented.
+    """
+    from . import modeling, pipeline
+    built = pipeline.rebuild_model_matrix(run_id, candidate_id)
+    results, model, wf = built["results"], built["model"], built["workflow"]
+    Xp, tr, y = built["Xp"], built["train_index"], built["y"]
+    te = built["test_index"]
+    # The same refit `save` does, so an unsaved model and a saved copy still give
+    # identical predictions - which is the invariant that lets the screening table
+    # offer both.
+    est, fit_record = _fit_for_prediction(
+        model, Xp, y, tr, te, int((results.get("spec") or {}).get("seed", 0)))
+    bundle = {"estimator": est, "preprocessor": built["preprocessor"],
+              "features": model["features"],
+              "descriptor_columns": list(built["Xd_full"].columns)}
+    ligands_all = results["dataset"]["ligands"]
+    meta = {
+        # A label a chemist can read in a column heading. The run id stays in
+        # `run_id` for provenance; "ridge from run-20260827-200411-c95745" as a
+        # table header is 40 characters of hash nobody is reading.
+        "name": (f"#{model.get('rank')} {model['model_label']}"
+                 if model.get("rank") else model["model_label"]),
+        "outcome": results["outcome"],
+        "model_label": model["model_label"],
+        "feature_sets": (results.get("spec") or {}).get("feature_sets") or [],
+        "feature_provenance": results["feature_provenance"],
+        "performance": {"cv_r2": model.get("cv_r2"),
+                        "test": model.get("test")},
+        "validity": model.get("validity"),
+        "training_data": {
+            "session_id": results.get("session_id"),
+            "table_hash": results["dataset"]["table_hash"],
+            "outcome_stats": results["dataset"]["outcome_stats"],
+            "train_ligands": [ligands_all[i] for i in tr],
+            "fitted_ligands": sorted({ligands_all[i]
+                                      for i in (list(tr) + list(te))}),
+            "n_fitted": int(len(tr) + len(te)),
+            "measured_ligands": ligands_all,
+        },
+        "equation": modeling.coefficients(est, model["features"]),
+        "equation_train_only": model.get("coefficients"),
+        "fit": fit_record,
+        "fitted_on": fit_record["fitted_on"],
+        "run_id": run_id, "candidate_id": candidate_id,
+        "workflow": {"spec": wf.get("spec")},
+        "saved": False,
+    }
+    return bundle, meta
+
+
+def predict_from_run(run_id: str, candidate_id: str,
+                     ligands: list[str]) -> dict:
+    """Screen with a kept model that was never saved."""
+    bundle, meta = bundle_from_run(run_id, candidate_id)
+    out = _predict_with(bundle, meta, ligands)
+    out["model"]["run_id"] = run_id
+    out["model"]["candidate_id"] = candidate_id
+    out["model"]["saved"] = False
+    return out
 
 
 def predict(folder: str, ligands: list[str]) -> dict:
@@ -184,9 +302,28 @@ def predict(folder: str, ligands: list[str]) -> dict:
     d = _folder(folder)
     meta = get_saved(folder)
     bundle = joblib.load(d / "model.joblib")
+    return _predict_with(bundle, meta, ligands, folder=folder)
 
-    X, record = features.build_matrix(ligands, meta["feature_sets"],
-                                      drop_incomplete=True)
+
+def _predict_with(bundle: dict, meta: dict, ligands: list[str],
+                  folder: str | None = None) -> dict:
+    """Predict with an already-loaded estimator, from disk or rebuilt in memory.
+
+    Split out of `predict` so a **kept model that was never saved** can be
+    screened: `pipeline.rebuild_model_matrix` reconstructs the exact matrix the run
+    scored, and refitting the estimator on it is four lines. Everything below - the
+    database-drift check, the pruned-twin `transform_extra` fallback,
+    `within_training_range`, `already_measured` - is the same either way, and it was
+    the only reason screening was limited to saved models.
+    """
+    # Pinned to the columns this model was fitted on, which is not the same as
+    # "every column the database has". It matters twice: the model must never be
+    # handed a descriptor it never saw, and a candidate whose only gaps are in
+    # columns this model does not use should still be predictable - with the
+    # unpinned build it was discarded for a gap that could not affect it.
+    X, record = features.build_matrix(
+        ligands, meta["feature_sets"], drop_incomplete=True,
+        keep_columns=bundle.get("descriptor_columns"))
     drift = []
     saved_fps = {f["feature_set"]: f for f in meta["feature_provenance"]["feature_sets"]}
     for fp in record["feature_sets"]:
@@ -250,9 +387,13 @@ def predict(folder: str, ligands: list[str]) -> dict:
     stats = meta["training_data"]["outcome_stats"]
     inside = (pred >= stats["min"] - 2 * stats["std"]) & \
              (pred <= stats["max"] + 2 * stats["std"])
-    train_set = set(meta["training_data"]["train_ligands"])
+    td = meta["training_data"]
+    # What the estimator was fitted on, which with a train+test refit is more than
+    # the evaluation training split. Older bundles have no `fitted_ligands`, so
+    # they fall back to the split - correct for them, since they were train-only.
+    train_set = set(td.get("fitted_ligands") or td["train_ligands"])
     # older bundles have no "measured_ligands"; fall back to the train split
-    measured = set(meta["training_data"].get("measured_ligands") or train_set)
+    measured = set(td.get("measured_ligands") or train_set)
 
     rows = [{
         "ligand_smiles": lg,

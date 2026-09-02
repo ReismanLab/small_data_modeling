@@ -91,6 +91,11 @@ def swap_candidates(source: str, features: list[str],
     else:
         source = "correlated_twins"
         chosen = {f: list(twins.get(f, [])) for f in features}
+    # How much pruning happened *anywhere*, against how much of it is reachable
+    # from this model's own descriptors. The two are quite different numbers and
+    # conflating them gave the wrong diagnosis - see below.
+    n_pruned_total = len([d for d in (twin_of or {}) if d in set(available)])
+    n_keepers = len(twins)
     record = {
         "swap_source": source,
         "n_candidates": {f: len(v) for f, v in chosen.items()},
@@ -98,14 +103,39 @@ def swap_candidates(source: str, features: list[str],
         # both counts, always, so the cost of the choice is visible
         "n_if_correlated_twins": sum(len(twins.get(f, [])) for f in features),
         "n_if_descriptor_group": sum(len(groups.get(f, [])) for f in features),
+        "n_pruned_with_a_twin_recorded": n_pruned_total,
+        "n_descriptors_with_a_pruned_twin": n_keepers,
     }
     if source == "correlated_twins" and not record["n_candidates_total"]:
-        record["note"] = (
-            "Nothing to swap: this preprocessing recipe dropped no descriptor for "
-            "correlating with the ones this model uses. A recipe that prunes "
-            "nothing - 'Minimal' - leaves no discarded twin to recover. Use "
-            "'Standard' or 'Strict pruning', or switch the swap source to the "
-            "declared descriptor groups.")
+        # Two quite different causes, and the note used to give the first one
+        # regardless. Measured on a real run: the recipe had pruned 340 columns
+        # and 94 of the 172 survivors had a twin, but the selector chose two
+        # descriptors and neither was the survivor of a correlated pair - so the
+        # message blamed a recipe that prunes nothing, which was simply false.
+        n_group = record["n_if_descriptor_group"]
+        elsewhere = (f" {n_group} alternative(s) are available from the declared "
+                     f"descriptor groups - switch the swap source to reach them."
+                     if n_group else "")
+        if not n_pruned_total:
+            record["nothing_to_swap_because"] = "nothing was pruned"
+            record["note"] = (
+                "Nothing to swap: no descriptor was pruned for correlating with "
+                "another anywhere in this run, so there is no discarded twin to "
+                "recover. A recipe that prunes nothing - 'Minimal' - and no "
+                "unsupervised first pass leaves this search with no candidates. "
+                "Use 'Standard' or 'Strict pruning', or turn the first pass on."
+                + elsewhere)
+        else:
+            record["nothing_to_swap_because"] = "this model's descriptors have no twin"
+            record["note"] = (
+                f"Nothing to swap, but not because nothing was pruned: "
+                f"{n_pruned_total} descriptor(s) were dropped as near-duplicates "
+                f"and {n_keepers} of the survivors have a twin to put back. None "
+                f"of this model's {len(features)} descriptor(s) is one of them - "
+                f"they were never the survivor of a correlated pair, so there is "
+                f"no reading of the same property to substitute. That is a "
+                f"property of the descriptors this model chose, not of the "
+                f"preprocessing recipe." + elsewhere)
     return chosen, record
 
 
@@ -116,7 +146,7 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                  min_gain: float | None = None, groups_cv=None, prepare=None,
                  swap_source: str = "correlated_twins",
                  twin_of: dict[str, str] | None = None,
-                 n_repeats: int = 1) -> dict:
+                 n_repeats: int = 1, metric: str = "rmse") -> dict:
     """Greedily swap descriptors within their groups while CV R2 improves.
 
     `X_all` is the preprocessed matrix for every row, including descriptors that
@@ -134,11 +164,21 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
     hp = result["hyperparameters"]
     current = list(result["features"])
 
+    # Which number a swap has to improve. The training rows are fixed throughout
+    # this search, so SST and n are fixed, so RMSE and R2 are both monotone in
+    # SSE and accept *exactly* the same swaps - verified. MAE does not. The
+    # metric is threaded through anyway so the record names the criterion the run
+    # asked for rather than one it happened to share an ordering with.
+    metric = metric if metric in ("r2", "rmse", "mae") else "rmse"
+    field = {"r2": "cv_r2", "rmse": "cv_rmse", "mae": "cv_mae"}[metric]
+    lower_better = metric != "r2"
+
     Xtr_all = X_all.iloc[train_idx]
-    best_r2 = result.get("cv_r2")
-    if best_r2 is None:
-        return {**result, "refinement": {"performed": False,
-                                         "reason": "no cross-validation score"}}
+    best = result.get(field)
+    if best is None:
+        return {**result, "refinement": {
+            "performed": False,
+            "reason": f"no cross-validated {metric.upper()} to improve on"}}
 
     trials: list[dict] = []
     history: list[dict] = []
@@ -153,7 +193,7 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
 
     groups, source_record = alternatives(current)
 
-    def cv_r2(cols: list[str]) -> float | None:
+    def cv_metric(cols: list[str]) -> float | None:
         """The swap criterion, on the same repeated protocol as the leaderboard.
 
         One fold assignment is not a usable criterion here: on 13 ligands its
@@ -164,7 +204,8 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
         A = A_full[:, [col_pos[c] for c in cols]]
         rep = modeling.cv_scores(model_key, hp, A, ytr, n_folds, seed, groups_cv,
                                  None, n_repeats)
-        return None if rep.get("r2") is None else round(float(rep["r2"]), 4)
+        v = rep.get(metric)
+        return None if v is None else round(float(v), 4)
 
     # How noisy is the criterion? Measure it on the starting model, then require a
     # gain larger than that noise. A flat 0.005 was smaller than it by 30x.
@@ -172,7 +213,7 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                                   A_full[:, [col_pos[c] for c in current]],
                                   ytr, n_folds, seed, groups_cv, None,
                                   max(3, n_repeats))
-    noise = float(baseline.get("r2_std") or 0.0)
+    noise = float(baseline.get(f"{metric}_std") or 0.0)
     if min_gain is None:
         # one standard error of the mean over repeats, floored so that a
         # suspiciously quiet criterion cannot wave everything through
@@ -187,15 +228,20 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                     continue
                 trial = list(current)
                 trial[pos] = alt
-                r2 = cv_r2(trial)
+                v = cv_metric(trial)
+                # `delta` is signed so that positive is always an improvement,
+                # whichever direction the metric runs in.
                 trials.append({"round": rnd + 1, "out": feat, "in": alt,
-                               "cv_r2": r2, "delta": None if r2 is None
-                               else round(r2 - best_r2, 4)})
-                if r2 is not None and r2 > best_r2 + min_gain:
+                               "score": v, "cv_r2": v if metric == "r2" else None,
+                               "delta": None if v is None else round(
+                                   (best - v) if lower_better else (v - best), 4)})
+                gained = v is not None and (
+                    v < best - min_gain if lower_better else v > best + min_gain)
+                if gained:
                     history.append({"round": rnd + 1, "replaced": feat,
-                                    "with": alt, "cv_r2_before": best_r2,
-                                    "cv_r2_after": r2})
-                    current, best_r2, improved = trial, r2, True
+                                    "with": alt, "score_before": best,
+                                    "score_after": v, "metric": metric})
+                    current, best, improved = trial, v, True
                     break
             if improved:
                 break
@@ -208,21 +254,29 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
         "n_trials": len(trials),
         "n_swaps_accepted": len(history),
         "swaps": history,
-        "trials": sorted([t for t in trials if t["cv_r2"] is not None],
-                         key=lambda t: -t["cv_r2"])[:50],
+        "metric": metric,
+        # Best first under whichever direction the metric runs.
+        "trials": sorted([t for t in trials if t["score"] is not None],
+                         key=lambda t: (t["score"] if lower_better
+                                        else -t["score"]))[:50],
         "min_gain_required": round(float(min_gain), 4),
         "criterion_noise_std": round(noise, 4),
         "criterion_n_repeats": n_repeats,
         "min_gain_reason": (
-            f"{min_gain:.4f} = the standard error of the criterion over "
+            f"{min_gain:.4f} = the standard error of the {metric.upper()} over "
             f"{n_repeats} fold assignments (sd {noise:.3f}). A swap has to beat "
             f"the noise in its own measurement, and the old flat 0.005 did not."),
-        "cv_r2_before": result.get("cv_r2"),
-        "cv_r2_after": best_r2,
+        "score_before": result.get(field),
+        "score_after": best,
+        # Kept under the old names too, because saved models and old run folders
+        # read them; they are None when the run did not rank by R2.
+        "cv_r2_before": result.get("cv_r2") if metric == "r2" else None,
+        "cv_r2_after": best if metric == "r2" else None,
         "cv_r2_after_is_an_optimum": True,
-        "caveat": "cv_r2_after is the best of many descriptor combinations scored "
-                  "by cross-validation, so it is biased upward. Use the hold-out "
-                  "and the y-randomisation p-value to judge this model.",
+        "caveat": f"score_after is the best of many descriptor combinations "
+                  f"scored by cross-validated {metric.upper()}, so it is biased "
+                  f"in the favourable direction. Use the hold-out and the "
+                  f"y-randomisation p-value to judge this model.",
         "candidates_considered": {f: groups.get(f, []) for f in result["features"]},
         "twin_r": {},
     }
@@ -239,5 +293,6 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                                n_repeats=n_repeats)
     refined["refinement"] = refinement
     refined["refined_from"] = {"features": result["features"],
-                              "cv_r2": result.get("cv_r2")}
+                              "cv_r2": result.get("cv_r2"),
+                              "score": result.get(field), "metric": metric}
     return refined

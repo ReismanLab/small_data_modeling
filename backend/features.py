@@ -400,11 +400,39 @@ class FeatureSet:
                     partial[lg] = gaps
                     for c in gaps:
                         blank_columns[c] = blank_columns.get(c, 0) + 1
+        # The percentages, from the boolean matrix itself rather than from
+        # `blank_columns`. The loop above `continue`s for an absent ligand
+        # *before* the gap scan, so an absent ligand contributes to no column
+        # count - deriving an overall figure from those counts under-reports
+        # badly. Absent and partial cells are also reported apart, because they
+        # need different remedies: one needs the ligand calculating, the other
+        # needs a handful of columns calculating.
+        n_cells = int(na.size)
+        n_missing = int(na.sum())
+        absent_set = set(absent)
+        absent_rows = [i for i, lg in enumerate(keys) if lg in absent_set]
+        n_absent_cells = int(na[absent_rows].sum()) if absent_rows else 0
+        per_ligand = [{"ligand": lg,
+                       "n_missing": int(na[i].sum()),
+                       "pct_missing": round(100.0 * na[i].sum() / max(1, na.shape[1]), 1),
+                       "reason": "absent" if lg in absent_set else "partial"}
+                      for i, lg in enumerate(keys) if na[i].any()]
         return {
             "absent": absent,
             "partial": partial,
             "unusable_rows": unusable_rows,
             "n_complete": sum(not u for u in unusable_rows),
+            "n_descriptors": int(na.shape[1]),
+            "n_cells": n_cells,
+            "n_cells_missing": n_missing,
+            "pct_cells_missing": round(100.0 * n_missing / max(1, n_cells), 2),
+            "n_cells_missing_absent_ligands": n_absent_cells,
+            "n_cells_missing_partial_ligands": n_missing - n_absent_cells,
+            "per_ligand_missing": sorted(per_ligand,
+                                         key=lambda d: -d["n_missing"])[:200],
+            # Columns with a gap for at least one ligand that *has* a row - the
+            # set the "drop the incomplete descriptors" option removes.
+            "n_blank_columns": len(blank_columns),
             "blank_columns": dict(sorted(blank_columns.items(),
                                          key=lambda kv: -kv[1])),
             # Never silent: folding is exact for reflection-invariant descriptors
@@ -628,8 +656,10 @@ def coverage(ligands: list[str], set_keys: list[str],
                       for fs in sets for i in fs.quality_issues()]
     # per row, so this figure always equals the number of rows build_matrix keeps
     unusable_rows = [False] * len(ligands)
+    absent_all: set[str] = set()          # untruncated, unlike per_set's copy
     for fs in sets:
         c = fs.coverage_for(ligands)
+        absent_all |= set(c["absent"])
         missing = c["absent"] + list(c["partial"])
         unusable_rows = [a or b for a, b in zip(unusable_rows, c["unusable_rows"])]
         per_set[fs.key] = {
@@ -646,6 +676,13 @@ def coverage(ligands: list[str], set_keys: list[str],
             "absent_ligands": c["absent"][:200],
             "partial_ligands": dict(list(c["partial"].items())[:200]),
             "blank_columns": c["blank_columns"],
+            "n_blank_columns": c["n_blank_columns"],
+            "n_cells": c["n_cells"],
+            "n_cells_missing": c["n_cells_missing"],
+            "pct_cells_missing": c["pct_cells_missing"],
+            "n_cells_missing_absent_ligands": c["n_cells_missing_absent_ligands"],
+            "n_cells_missing_partial_ligands": c["n_cells_missing_partial_ligands"],
+            "per_ligand_missing": c["per_ligand_missing"],
             "n_descriptors": len(fs.descriptor_columns),
             "fingerprint": fs.fingerprint(),
         }
@@ -658,15 +695,61 @@ def coverage(ligands: list[str], set_keys: list[str],
                     list(fs.df["_key"])).explain_misses(c["absent"])
 
     n_bad = sum(unusable_rows)
+    # Rows and molecules, each under its own name. Every `n_*` key below is a ROW
+    # count and stays one, so nothing reading this breaks; the `*_molecules` keys
+    # are the countable entity - what gets split, folded and held out. A molecule
+    # is complete only if every one of its rows is.
+    # `as_keys` returns None for an unreadable SMILES and keeps its position, so
+    # the key list can contain None. Those rows are already reported separately in
+    # `unreadable_query_ligands`; excluding them here keeps the molecule counts -
+    # and `sorted()` below, which used to raise on a None - well defined.
+    bad_mols = {lg for lg, bad in zip(ligands, unusable_rows)
+                if bad and lg is not None}
+    all_mols = {lg for lg in ligands if lg is not None}
     return {
         "feature_sets": set_keys,
         "per_set": per_set,
+        "n_rows": len(ligands),
+        "n_molecules": len(all_mols),
+        "n_complete_molecules": len(all_mols - bad_mols),
+        "n_incomplete_molecules": len(bad_mols),
+        "rows_exceed_molecules": len(ligands) > len(all_mols),
         "n_ligands": len(ligands),
         "n_complete": len(ligands) - n_bad,
         "n_incomplete": n_bad,
-        "incomplete_ligands": sorted({lg for lg, bad in zip(ligands, unusable_rows)
-                                      if bad})[:200],
+        "incomplete_ligands": sorted(bad_mols)[:200],
         "total_descriptors": sum(v["n_descriptors"] for v in per_set.values()),
+        # The overall figure, over every set at once, so "how much is missing" has
+        # a single answer rather than one per database. Absent and partial are
+        # kept apart: one needs the ligand calculating, the other a few columns.
+        "n_cells": sum(v["n_cells"] for v in per_set.values()),
+        "n_cells_missing": sum(v["n_cells_missing"] for v in per_set.values()),
+        "pct_cells_missing": round(
+            100.0 * sum(v["n_cells_missing"] for v in per_set.values())
+            / max(1, sum(v["n_cells"] for v in per_set.values())), 2),
+        "n_cells_missing_absent_ligands": sum(
+            v["n_cells_missing_absent_ligands"] for v in per_set.values()),
+        "n_cells_missing_partial_ligands": sum(
+            v["n_cells_missing_partial_ligands"] for v in per_set.values()),
+        # The descriptors the "drop the incomplete descriptors" option removes,
+        # prefixed as `build_matrix` names them.
+        "incomplete_columns": sorted({
+            f"{k}::{c}" for k, v in per_set.items() for c in v["blank_columns"]}),
+        "n_incomplete_columns": len({
+            f"{k}::{c}" for k, v in per_set.items() for c in v["blank_columns"]}),
+        # How many rows survive under each of the three options, so the interface
+        # can state the consequence rather than the setting. Counted in ROWS, like
+        # `n_ligands`/`n_complete` above - mixing a distinct-ligand count with a
+        # row count here gave 13 survivors on a table where every ligand was
+        # absent, which is the units mistake this project keeps finding.
+        "n_ligands_if_dropping_ligands": len(ligands) - n_bad,
+        # `absent_ligands` in `per_set` is truncated to 200, so testing membership
+        # against it over-reported survivors on a large table. Use the untruncated
+        # absent set instead.
+        "n_ligands_if_dropping_columns": sum(
+            1 for lg in ligands if lg is not None and lg not in absent_all),
+        "n_molecules_if_dropping_ligands": len(all_mols - bad_mols),
+        "n_molecules_if_dropping_columns": len(all_mols - absent_all),
         "can_proceed_with_all": n_bad == 0,
         "unreadable_query_ligands": unreadable,
         "n_unreadable_query_ligands": len(unreadable),
@@ -680,11 +763,30 @@ def coverage(ligands: list[str], set_keys: list[str],
 
 
 def build_matrix(ligands: list[str], set_keys: list[str],
-                 drop_incomplete: bool = True) -> tuple[pd.DataFrame, dict]:
+                 drop_incomplete: bool = True,
+                 drop_incomplete_columns: bool = False,
+                 keep_columns: list[str] | None = None
+                 ) -> tuple[pd.DataFrame, dict]:
     """Assemble the descriptor matrix. Columns are prefixed '<set>::<descriptor>'.
 
     Returns (matrix indexed 0..n-1, record) where record carries the exact
     database fingerprints used and which ligands were dropped.
+
+    Three mutually exclusive ways to deal with a gap, not two booleans:
+
+    - `drop_incomplete=True` (the default): lose the *ligands* that have a gap.
+    - `drop_incomplete_columns=True`: lose the *descriptors* that have a gap, and
+      keep every ligand. On BUNNY the commonest cause of a gap is the 48 handed
+      octant/quadrant columns blanked for a mirror-resolved ligand, so dropping 4
+      of 17 ligands to protect 48 of 515 columns is usually the wrong trade.
+      Applied **before** the ligand mask, so the ligands it rescues are then
+      complete and are kept.
+    - both `False`: keep everything, and the per-fold preprocessing fills the gaps
+      with the training median - a made-up number the model treats as measured.
+
+    `keep_columns` pins the column list, for a *saved* model being asked to
+    predict: it must be handed the descriptors it was fitted on, not whatever the
+    current settings would produce.
     """
     if not set_keys:
         raise ValueError("Choose at least one descriptor database before running.")
@@ -700,6 +802,26 @@ def build_matrix(ligands: list[str], set_keys: list[str],
               for fs, b in zip(sets, blocks)}
     X = pd.concat(blocks, axis=1)
     X.insert(0, "ligand_smiles", ligands)
+
+    # Columns first, so a ligand rescued by dropping a column counts as complete.
+    dropped_columns: list[str] = []
+    if keep_columns is not None:
+        want = [c for c in keep_columns if c in X.columns]
+        dropped_columns = [c for c in X.columns
+                           if c != "ligand_smiles" and c not in set(keep_columns)]
+        X = X[["ligand_smiles"] + want]
+    elif drop_incomplete_columns:
+        gaps = X.drop(columns=["ligand_smiles"]).isna().any(axis=0)
+        dropped_columns = [c for c in gaps.index if bool(gaps[c])]
+        if dropped_columns:
+            X = X.drop(columns=dropped_columns)
+        if len(X.columns) <= 1:
+            raise ValueError(
+                f"Dropping every descriptor with a gap would leave nothing: all "
+                f"{len(dropped_columns)} of them are blank for at least one "
+                f"ligand. That usually means a ligand is absent from the database "
+                f"entirely rather than missing a few columns - drop those ligands "
+                f"instead, or request the calculations.")
 
     incomplete = X.drop(columns=["ligand_smiles"]).isna().any(axis=1)
     record = {
@@ -722,6 +844,17 @@ def build_matrix(ligands: list[str], set_keys: list[str],
         "n_incomplete": int(incomplete.sum()),
         "dropped_ligands": X.loc[incomplete, "ligand_smiles"].tolist() if drop_incomplete else [],
         "drop_incomplete": drop_incomplete,
+        "drop_incomplete_columns": bool(drop_incomplete_columns),
+        "dropped_columns": dropped_columns,
+        "n_dropped_columns": len(dropped_columns),
+        "columns_pinned_to_saved_model": keep_columns is not None,
+        "gap_policy": ("the columns the saved model was fitted on"
+                       if keep_columns is not None else
+                       "descriptors with a gap were dropped"
+                       if drop_incomplete_columns else
+                       "ligands with a gap were dropped" if drop_incomplete else
+                       "everything kept; gaps filled per fold with the training "
+                       "median"),
         "built_utc": utc_now(),
     }
     if drop_incomplete and incomplete.any():

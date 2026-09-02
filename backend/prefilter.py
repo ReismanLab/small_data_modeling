@@ -61,6 +61,28 @@ DEFAULT_MAX_CORRELATION = 0.95
 DEFAULT_CONSTANT_TOL = 1e-8
 
 
+def one_row_per_molecule(ligands) -> list[int]:
+    """The first row index of each distinct molecule, in first-seen order.
+
+    Both filters here are estimates over rows, and with replicates kept a molecule
+    contributes as many rows as it has measurements - so a molecule measured twice
+    counts twice toward every variance and every correlation, while one measured
+    once counts once. The descriptor rows of a molecule are **identical** (they come
+    from one library lookup keyed on canonical SMILES), so those extra rows carry no
+    information about the descriptors at all: they only reweight the statistic
+    toward the molecules that happen to have been repeated, and inflate the
+    effective sample size the |r| is judged on.
+
+    Deduplicating is therefore not an approximation, it is the correct estimate.
+    """
+    seen: dict[str, int] = {}
+    for i, lg in enumerate(ligands):
+        key = str(lg)
+        if key not in seen:
+            seen[key] = i
+    return list(seen.values())
+
+
 def _minmax(df: pd.DataFrame) -> pd.DataFrame:
     """Each column to [0, 1]. A constant column becomes all zeros."""
     lo = df.min()
@@ -128,26 +150,38 @@ def _abs_corr(df: pd.DataFrame) -> np.ndarray:
 
 
 def curve(df: pd.DataFrame, min_variance: float = DEFAULT_MIN_VARIANCE,
-          thresholds: list[float] | None = None) -> dict:
+          thresholds: list[float] | None = None,
+          include: float | None = None,
+          fit_rows: np.ndarray | None = None) -> dict:
     """How many descriptors survive at each correlation threshold.
 
     Returned per point: the threshold, `independence` = 1 - threshold (how much
     of a column's variation has to be its own), and the count. The variance
     filter is applied first, since it changes the pool the correlation filter
     walks over.
+
+    `include` adds one threshold to the grid exactly. Without it the chosen
+    threshold falls between two grid points 0.025 apart while the count shown
+    beside the plot is computed at the exact value, so the marker sat off the
+    curve and the two numbers disagreed by a few descriptors for no reason.
     """
     df = df.astype(float)
-    var = scaled_variances(df)
-    rng_rel = relative_ranges(df)
+    # Same basis as `apply`, or the curve would answer a different question from
+    # the count in the box beside it.
+    basis = df if fit_rows is None else df.iloc[np.asarray(fit_rows, dtype=int)]
+    var = scaled_variances(basis)
+    rng_rel = relative_ranges(basis)
     kept_var = [c for c in df.columns
                 if rng_rel.get(c, 0.0) > DEFAULT_CONSTANT_TOL
                 and var.get(c, 0.0) >= float(min_variance)]
-    sub = df[kept_var]
+    sub = basis[kept_var]
     corr = _abs_corr(sub)
     cols = list(sub.columns)
 
     if thresholds is None:
         thresholds = [round(t, 3) for t in np.arange(0.50, 1.0001, 0.025)]
+    if include is not None:
+        thresholds = sorted(set(thresholds) | {round(float(include), 4)})
     points = []
     for thr in thresholds:
         drop, _ = _greedy_correlated(corr, cols, float(thr))
@@ -158,6 +192,7 @@ def curve(df: pd.DataFrame, min_variance: float = DEFAULT_MIN_VARIANCE,
     return {
         "n_in": int(df.shape[1]),
         "n_rows": int(df.shape[0]),
+        "n_rows_used": int(basis.shape[0]),
         "min_variance": float(min_variance),
         "n_after_variance": len(kept_var),
         "n_dropped_by_variance": int(df.shape[1] - len(kept_var)),
@@ -201,7 +236,9 @@ def apply(df: pd.DataFrame, min_variance: float = DEFAULT_MIN_VARIANCE,
         "n_in": int(df.shape[1]),
         "n_rows_total": int(df.shape[0]),
         "n_rows_used": int(basis.shape[0]),
-        "fitted_on": "every row" if fit_rows is None else "the rows given",
+        "fitted_on": ("every row" if fit_rows is None
+                      else f"{len(fit_rows)} rows, one per molecule"
+                      if len(fit_rows) < df.shape[0] else "every row"),
         "unsupervised": True,
         "note": "Neither filter sees the outcome, so neither can manufacture a "
                 "correlation. Both do see the descriptor values of rows you will "

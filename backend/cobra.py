@@ -85,11 +85,13 @@ def leave_one_out(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
 
     ok = ~np.isnan(pred)
     if ok.sum() < 3:
-        return {"q2": None, "mae": None, "n": int(ok.sum()),
-                "note": "too few ligands to leave one out"}
+        return {"ran": False, "q2": None, "mae": None, "n": int(ok.sum()),
+                "note": f"only {int(ok.sum())} ligand(s) could be predicted with "
+                        f"one left out, which is too few to score"}
     sst = float(((y[ok] - y[ok].mean()) ** 2).sum())
     sse = float(((y[ok] - pred[ok]) ** 2).sum())
     return {
+        "ran": True,
         "q2": round(1.0 - sse / sst, 4) if sst > 1e-12 else None,
         "mae": round(float(np.abs(y[ok] - pred[ok]).mean()), 4),
         "rmse": round(float(np.sqrt(sse / ok.sum())), 4),
@@ -152,14 +154,16 @@ def y_scrambling(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
             null.append(v)
 
     if observed is None or not null:
-        return {"observed_r2": observed, "n_cycles": len(null),
-                "note": "no usable null distribution"}
+        return {"ran": False, "observed_r2": observed, "n_cycles": len(null),
+                "note": "no usable null distribution: every shuffled outcome "
+                        "failed to produce a score"}
     arr = np.array(null)
     denom = observed if abs(observed) > 1e-9 else np.nan
     # p-value in the usual (1 + #{null >= observed}) / (1 + n) form, so it is
     # never exactly zero and is comparable with validity.y_randomisation
     p = (1 + int((arr >= observed).sum())) / (len(arr) + 1)
     return {
+        "ran": True,
         "observed_r2": round(float(observed), 4),
         "n_cycles": len(arr),
         "null_max": round(float(arr.max()), 4),
@@ -207,8 +211,9 @@ def bootstrap(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
     unique = np.array(list(dict.fromkeys(key.tolist())))
     n_out = max(1, int(round(len(unique) * float(fraction_out))))
     if len(unique) - n_out < 3:
-        return {"note": f"only {len(unique)} ligands; holding out {n_out} leaves "
-                        f"too few to fit", "n_cycles": 0}
+        return {"ran": False, "n_cycles": 0,
+                "note": f"only {len(unique)} ligands; holding out {n_out} leaves "
+                        f"too few to fit"}
 
     per_row: dict[int, list[float]] = {}
     coefs: list[dict] = []
@@ -248,6 +253,7 @@ def bootstrap(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
                                       if k not in drop])), 4) if per_coef else None
 
     return {
+        "ran": True,
         "n_cycles": int(n_cycles),
         "fraction_out": float(fraction_out),
         "n_ligands_out_per_cycle": n_out,
@@ -267,9 +273,45 @@ def bootstrap(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
 # --------------------------------------------------------------------------- #
 # 4. extrapolation to the extremes
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# what "best" means, and who moves together
+# --------------------------------------------------------------------------- #
+# ee and ΔΔG‡ are **signed**: positive is the enantiomer obtained with an (R,R)
+# ligand, negative with an (S,S) one. So the most selective ligand is the one with
+# the largest *magnitude*, in either direction, and ranking by the signed value
+# picks the best (R,R) ligand while leaving a possibly better (S,S) one in the
+# training set. Yield is unsigned and the largest value genuinely is the best.
+#
+# This mattered concretely: on Case Study I (ΔΔG‡ from -1.26 to +1.04, 13 ligands,
+# fraction 0.1 so k = 1) `extrapolate` held out +1.04 and *trained on* -1.26 - the
+# most selective ligand in the set was in the training data of the test that
+# exists to ask whether the model can reach it.
+OBJECTIVES = ("higher", "magnitude")
+
+
+def merit(values, objective: str = "higher") -> np.ndarray:
+    """The scale on which "better" is larger, for this outcome."""
+    v = np.asarray(values, float)
+    return np.abs(v) if objective == "magnitude" else v
+
+
+def _by_ligand(n: int, groups) -> list[np.ndarray]:
+    """Row indices per ligand, in first-seen order; one row each when ungrouped.
+
+    Everything below holds out and adds *whole ligands*, because two rows of one
+    ligand carry identical descriptors - predicting one while training on the
+    other is recall, not prediction.
+    """
+    if groups is None:
+        return [np.array([i]) for i in range(n)]
+    g = np.asarray(groups)
+    return [np.flatnonzero(g == k) for k in dict.fromkeys(g.tolist())]
+
+
 def extrapolate(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
                 fraction: float = DEFAULT_TOP_FRACTION,
-                direction: str = "top", seed: int = 0) -> dict:
+                direction: str = "top", seed: int = 0,
+                groups=None, objective: str = "higher") -> dict:
     """Hold out the *best* few ligands by measured outcome, and predict them.
 
     This is the test that matters for optimisation and the one a random hold-out
@@ -279,6 +321,14 @@ def extrapolate(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
     among ligands you have measured is a different problem from ranking ones you
     have not.
 
+    "Best" is `objective`-dependent - see `merit`. On a signed outcome it is the
+    largest |ΔΔG‡| in either direction; ranking by the signed value instead leaves
+    the most selective ligand in the training set, which inverts the whole point.
+
+    Whole **ligands** are held out when `groups` is given: a replicate row of a
+    held-out ligand left in training carries identical descriptors, so the score
+    would be recall.
+
     Reported alongside the MAE: whether the predictions even *rank* the held-out
     extremes above the training set, which is the weaker claim you actually need
     for a screening decision.
@@ -286,34 +336,55 @@ def extrapolate(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
     A = X.to_numpy(float)
     y = np.asarray(y, float)
     n = len(y)
-    k = max(1, int(round(n * float(fraction))))
-    if n - k < 3:
-        return {"note": f"{n} ligands is too few to hold out {k} and still fit",
-                "n_held_out": k}
-    order = np.argsort(y)
-    te = order[-k:] if direction == "top" else order[:k]
+    ligands = _by_ligand(n, groups)
+    m = merit(y, objective)
+    # one merit per ligand, so replicates cannot vote twice
+    per_ligand = np.array([float(np.mean(m[rows])) for rows in ligands])
+    k = max(1, int(round(len(ligands) * float(fraction))))
+    order = np.argsort(per_ligand)
+    chosen = order[-k:] if direction == "top" else order[:k]
+    te = np.sort(np.concatenate([ligands[i] for i in chosen]))
     tr = np.setdiff1d(np.arange(n), te)
+    if len(tr) < 3:
+        return {"ran": False, "n_held_out": k,
+                "note": f"{len(ligands)} ligand(s) is too few to hold out the "
+                        f"best {k} and still have enough rows left to fit"}
 
     _est, p = _predict(model_key, hp, A[tr], y[tr], A[te], seed)
     train_max = float(y[tr].max())
     train_min = float(y[tr].min())
+    # The comparison has to happen on the merit scale, or "beyond everything it
+    # was trained on" means "more positive than", which is not the question.
+    m_train_max = float(m[tr].max())
+    m_te = merit(y[te], objective)
+    m_pred = merit(p, objective)
     return {
+        "ran": True,
         "direction": direction,
+        "objective": objective,
+        "ranked_by": "|outcome|" if objective == "magnitude" else "outcome",
+        "grouped_by_ligand": groups is not None,
         "fraction": float(fraction),
         "n_held_out": int(k),
+        "n_rows_held_out": int(len(te)),
+        # the rows, so "did it really hold out whole ligands" is checkable after
+        # the fact rather than inferred from the values
+        "held_out_index": [int(i) for i in te],
         "mae": round(float(np.abs(y[te] - p).mean()), 4),
         "rmse": round(float(np.sqrt(((y[te] - p) ** 2).mean())), 4),
         "measured": [round(float(v), 4) for v in y[te]],
         "predicted": [round(float(v), 4) for v in p],
         "training_range": [round(train_min, 4), round(train_max, 4)],
+        "training_max_merit": round(m_train_max, 4),
         # did it predict them beyond everything it was trained on?
-        "n_placed_outside_training_range": int(
-            (p > train_max).sum() if direction == "top" else (p < train_min).sum()),
-        "mean_shortfall": round(float(np.mean(y[te] - p)) if direction == "top"
-                                else float(np.mean(p - y[te])), 4),
+        "n_placed_outside_training_range": int((m_pred > m_train_max).sum()),
+        "mean_shortfall": round(float(np.mean(m_te - m_pred)), 4),
         "note": "A positive mean shortfall means the model systematically "
                 "under-predicts the best ligands, which is the usual failure: "
-                "trained on a narrow range, it regresses towards that range.",
+                "trained on a narrow range, it regresses towards that range."
+                + (" Measured on |outcome|, since ee and ΔΔG‡ are signed and the "
+                   "most selective ligand is the largest in either direction."
+                   if objective == "magnitude" else ""),
     }
 
 
@@ -324,7 +395,8 @@ def optimisation_cycles(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray
                         n_cycles: int = 50,
                         fraction_out: float = DEFAULT_CYCLE_OUT,
                         cutoff: float = DEFAULT_CUTOFF, bag_size: int = 3,
-                        n_bags: int = 3, seed: int = 0) -> dict:
+                        n_bags: int = 3, seed: int = 0,
+                        groups=None, objective: str = "higher") -> dict:
     """Simulate the campaign the model would actually be used for.
 
     COBRA's procedure: set aside a fraction of the systems as unmeasured, draw
@@ -337,35 +409,55 @@ def optimisation_cycles(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray
     Precision is the number to read: of the ligands this model told you to make,
     what fraction were actually good. That is the quantity a screening budget is
     spent on, and it is not monotone in R².
+
+    Two things are `objective`-dependent, and both were wrong on a signed outcome.
+    "Good" is judged on the merit scale (|ΔΔG‡| for ee and ΔΔG‡), because
+    `cutoff * best_so_far` inverts when the best-so-far is negative: at cutoff 0.8
+    and a best of -0.30 the bar becomes -0.24, which is *stricter* than the best
+    ligand ever measured, so nothing can qualify. And on an outcome straddling
+    zero, "80% of the best" interpolates the bar toward ΔΔG‡ = 0 - which is
+    racemic, the worst possible catalyst, not a mediocre one.
+
+    Bags are drawn as whole **ligands** when `groups` is given, for the same
+    reason as everywhere else here.
     """
     rng = np.random.default_rng(seed)
     A = X.to_numpy(float)
     y = np.asarray(y, float)
     n = len(y)
-    n_out = max(bag_size, int(round(n * float(fraction_out))))
-    if n - n_out < 3 or n_out < bag_size:
-        return {"note": f"{n} ligands cannot be split into a training set and "
-                        f"{n_bags} bags of {bag_size}", "n_cycles": 0}
+    ligands = _by_ligand(n, groups)
+    m = merit(y, objective)
+    n_lig = len(ligands)
+    n_out = max(bag_size, int(round(n_lig * float(fraction_out))))
+    if n_lig - n_out < 3 or n_out < bag_size:
+        return {"ran": False, "n_cycles": 0,
+                "note": f"{n_lig} ligands cannot be split into a training set and "
+                        f"{n_bags} bags of {bag_size}"}
+
+    def rows_of(keys):
+        return [int(i) for k in keys for i in ligands[k]]
 
     tp = fp = tn = fn = 0
     history: list[dict] = []
     for c in range(int(n_cycles)):
-        pool = rng.permutation(n)
+        pool = rng.permutation(n_lig)
         unmeasured = list(pool[:n_out])
-        train = list(pool[n_out:])
+        train = rows_of(pool[n_out:])
         for b in range(int(n_bags)):
-            bag = unmeasured[b * bag_size:(b + 1) * bag_size]
+            bag_keys = unmeasured[b * bag_size:(b + 1) * bag_size]
+            bag = rows_of(bag_keys)
             if len(bag) < 1 or len(train) < 3:
                 break
             # "good" is judged against the best result seen so far, exactly as it
             # would be during a real campaign - not against the global maximum,
             # which nobody knows yet.
-            threshold = float(cutoff) * float(y[train].max())
+            threshold = float(cutoff) * float(m[train].max())
             _est, p = _predict(model_key, hp, A[train], y[train],
                               A[bag], seed + c)
+            p_merit = merit(p, objective)
             for i, row in enumerate(bag):
-                predicted_good = bool(p[i] >= threshold)
-                actually_good = bool(y[row] >= threshold)
+                predicted_good = bool(p_merit[i] >= threshold)
+                actually_good = bool(m[row] >= threshold)
                 if predicted_good and actually_good:
                     tp += 1
                 elif predicted_good and not actually_good:
@@ -374,12 +466,17 @@ def optimisation_cycles(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray
                     fn += 1
                 else:
                     tn += 1
-            train = train + list(bag)          # the bag has now been "measured"
+            train = train + bag                # the bag has now been "measured"
         history.append({"cycle": c + 1, "tp": tp, "fp": fp, "tn": tn, "fn": fn})
 
     total = tp + fp + tn + fn
     return {
+        "ran": True,
         "n_cycles": int(n_cycles),
+        "objective": objective,
+        "judged_on": "|outcome|" if objective == "magnitude" else "outcome",
+        "grouped_by_ligand": groups is not None,
+        "n_ligands": int(n_lig),
         "fraction_out": float(fraction_out),
         "cutoff_fraction_of_best": float(cutoff),
         "bag_size": int(bag_size), "n_bags": int(n_bags),
@@ -405,18 +502,31 @@ def battery(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
             groups=None, seed: int = 0, tests: tuple[str, ...] = TESTS,
             n_cycles: int = DEFAULT_CYCLES, cycle_repeats: int = 50,
             select=None, top_fraction: float = DEFAULT_TOP_FRACTION,
-            cutoff: float = DEFAULT_CUTOFF) -> dict:
+            cutoff: float = DEFAULT_CUTOFF,
+            objective: str = "higher") -> dict:
     """Run the requested tests and collect COBRA's summary numbers.
 
     The summary (`pcs`) is COBRA's radar: fit quality, LOO, chance, stability,
     extrapolation, campaign. It is deliberately *not* reduced to one score -
     a model can be excellent on five of them and useless on the sixth, and which
     one that is decides whether you should make the ligand.
+
+    `objective` says what "best" means for this outcome - `"magnitude"` for the
+    signed ones (ee, ΔΔG‡), `"higher"` for yield. `ingest.OUTCOME_OBJECTIVE` is
+    the table; the pipeline passes it. Without it both `extrapolate` and
+    `optimisation_cycles` silently assume more-positive-is-better, which on ΔΔG‡
+    holds out the best (R,R) ligand and trains on a more selective (S,S) one.
     """
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}, got {objective!r}")
     out: dict = {"model": model_key, "hyperparameters": hp,
                  "n_rows": int(len(y)), "n_descriptors": int(X.shape[1]),
                  "n_ligands": int(len(set(np.asarray(groups).tolist())))
                  if groups is not None else int(len(y)),
+                 "objective": objective,
+                 "best_means": ("the largest |outcome|, in either direction"
+                                if objective == "magnitude"
+                                else "the largest outcome"),
                  "reference": {
                      "paper": "Cao, Cavallo et al., Cell Rep. Phys. Sci. 2024, "
                               "5, 102348",
@@ -445,13 +555,58 @@ def battery(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
                                      DEFAULT_BOOTSTRAP_OUT, groups, seed)
     if "extrapolate" in tests:
         out["extrapolate"] = extrapolate(model_key, hp, X, y, top_fraction,
-                                          "top", seed)
+                                          "top", seed, groups, objective)
     if "optimisation_cycles" in tests:
         out["optimisation_cycles"] = optimisation_cycles(
             model_key, hp, X, y, cycle_repeats, DEFAULT_CYCLE_OUT, cutoff,
-            seed=seed)
+            seed=seed, groups=groups, objective=objective)
 
     g = lambda k, f: (out.get(k) or {}).get(f)          # noqa: E731
+
+    # Which test each of the twelve summary metrics comes from, so a missing one
+    # can say *why* it is missing. Two quite different things produce a None here
+    # and they must not read the same: a test that could not run on this many
+    # ligands, and a test that ran but whose metric has no denominator. On a real
+    # 13-ligand run `campaign_precision` came back None with the campaign having
+    # made hundreds of decisions - the model simply never called a ligand good -
+    # and an interface reporting that as "not run" would state a falsehood.
+    SOURCE = {
+        "adjusted_r2": "fit", "mae_fit": "fit",
+        "q2_loo": "leave_one_out", "mae_loo": "leave_one_out",
+        "mae_extrapolated": "extrapolate",
+        "scaled_r2_max": "y_scrambling", "scaled_r2_mean": "y_scrambling",
+        "mad_bootstrap_predictions": "bootstrap",
+        "mad_bootstrap_coefficients": "bootstrap",
+        "campaign_precision": "optimisation_cycles",
+        "campaign_recall": "optimisation_cycles",
+        "campaign_accuracy": "optimisation_cycles",
+    }
+    UNDEFINED = {
+        "campaign_precision":
+            "The campaign ran, but this model never predicted that a ligand would "
+            "be good, so precision has no denominator. That is itself a finding: a "
+            "model that recommends nothing cannot spend a screening budget badly, "
+            "and cannot spend it at all.",
+        "campaign_recall":
+            "The campaign ran, but no ligand in it was actually good by the "
+            "cutoff, so there was nothing to recall.",
+        "mad_bootstrap_coefficients":
+            "This model has no coefficients to track - the spread is only defined "
+            "for linear models. The spread of the predictions is reported instead.",
+        "q2_loo":
+            "The outcome had no variance across the ligands that could be "
+            "predicted, so Q\u00b2 has no denominator.",
+        "adjusted_r2":
+            "Too few ligands for the degrees-of-freedom correction, which needs "
+            "more rows than descriptors plus one.",
+        "scaled_r2_max":
+            "This model's own R\u00b2 is about zero, so scaling the null by it is "
+            "undefined. Read null_max against observed_r2 directly.",
+        "scaled_r2_mean":
+            "This model's own R\u00b2 is about zero, so scaling the null by it is "
+            "undefined. Read null_mean against observed_r2 directly.",
+    }
+
     out["pcs"] = {
         "adjusted_r2": out["fit"].get("adjusted_r2", out["fit"].get("r2")),
         "mae_fit": out["fit"].get("mae"),
@@ -466,4 +621,30 @@ def battery(model_key: str, hp: dict, X: pd.DataFrame, y: np.ndarray,
         "campaign_accuracy": g("optimisation_cycles", "accuracy"),
         "campaign_recall": g("optimisation_cycles", "recall"),
     }
+
+    unavailable = {}
+    for key, value in out["pcs"].items():
+        if value is not None:
+            continue
+        src = SOURCE[key]
+        block = out.get(src)
+        if block is None:
+            unavailable[key] = {
+                "reason": "not_requested",
+                "explanation": f"The {src.replace('_', ' ')} test was not part of "
+                               f"this battery.",
+            }
+        elif block.get("ran") is False:
+            unavailable[key] = {
+                "reason": "could_not_run",
+                "explanation": block.get("note", "This test could not run."),
+            }
+        else:
+            unavailable[key] = {
+                "reason": "undefined",
+                "explanation": UNDEFINED.get(
+                    key, "The test ran, but this metric is not defined for it."),
+            }
+    out["pcs_unavailable"] = unavailable
+    out["n_pcs_available"] = sum(1 for v in out["pcs"].values() if v is not None)
     return out

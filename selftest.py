@@ -76,13 +76,34 @@ def main() -> None:
             {"split": "random", "preprocessing": "standard", "selection": "forward_bic"},
             {"split": "stratified_outcome", "preprocessing": "standard",
              "selection": "correlation_top_k"},
-            {"split": "scaffold", "preprocessing": "raw", "selection": "random_forest"},
+            # "raw" here was scoring ridge, LASSO, PLS and the Gaussian process
+            # on unscaled descriptors, which is a different model from the one
+            # named - the run now refuses it, and the refusal is checked below.
+            # "minimal" scales but keeps the correlated pairs, so this workflow
+            # still differs from the two above it.
+            {"split": "scaffold", "preprocessing": "minimal", "selection": "random_forest"},
         ],
         "models": ["ols", "ridge", "lasso", "random_forest", "gaussian_process", "pls"],
         "cv_folds": 5, "n_best": 4, "n_best_scope": "per_workflow",
         "refine": True, "validate": True,
         "n_validated": 2, "n_permutations": 12, "use_cache": True,
     }
+    # The guard, on purpose: a penalty or a kernel fitted on raw descriptor
+    # values is not the model that was asked for, so the run must refuse rather
+    # than rank it.
+    try:
+        pipeline.run(sessions.clean_table(state["session_id"]),
+                     {**spec, "workflows": [{"split": "random",
+                                             "preprocessing": "raw",
+                                             "selection": "correlation_top_k"}],
+                      "models": ["ridge"], "refine": False, "validate": False,
+                      "cobra": False},
+                     session_id=state["session_id"])
+        check("unscaled ridge is refused", False, "the run went ahead")
+    except ValueError as exc:
+        check("unscaled ridge is refused", "unscaled descriptors" in str(exc),
+              str(exc)[:80])
+
     t0 = time.perf_counter()
     res = pipeline.run(sessions.clean_table(state["session_id"]), spec,
                       session_id=state["session_id"])

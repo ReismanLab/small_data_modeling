@@ -128,8 +128,13 @@ def assess(result: dict, thresholds: dict | None = None,
         "check": "samples_per_feature", "value": spf,
         "threshold": t["min_samples_per_feature"],
         "passed": spf is not None and spf >= t["min_samples_per_feature"],
-        "explanation": "Training rows per retained descriptor. Low values mean the "
-                       "model has enough freedom to fit noise.",
+        "explanation": (
+            "Distinct training *molecules* per retained descriptor. Low values "
+            "mean the model has enough freedom to fit noise. Counted in "
+            "molecules, not rows: replicate rows of one molecule carry identical "
+            "descriptors, so they add no degrees of freedom - a run before "
+            "2026-09 reported rows here and so read high by the replication "
+            "factor."),
     })
 
     # This check is always listed, so that a model which was never tested against

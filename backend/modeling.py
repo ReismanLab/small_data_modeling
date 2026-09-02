@@ -17,72 +17,111 @@ from . import metrics
 
 MODELS: dict[str, dict] = {
     "ols": {
-        "label": "Linear regression (OLS)",
-        "description": "Plain least squares. Only sensible after feature selection.",
-        "default": True, "linear": True,
+        # This *is* the multivariate linear model this literature publishes -
+        # least squares on the descriptors the selection step chose, one stated
+        # coefficient each. Named for what it is, because "OLS" left chemists
+        # looking for an MVLR entry that was already here. The registry key stays
+        # `ols` so saved models and cache entries keep resolving.
+        "label": "Multivariate linear regression (MVLR)",
+        "description": "Least squares on the descriptors the selection step chose - "
+                       "the multivariate linear model with one interpretable "
+                       "coefficient per descriptor. Only sensible after feature "
+                       "selection: with more descriptors than ligands it fits "
+                       "noise exactly.",
+        # Least squares is equivariant under a linear rescaling of a descriptor:
+        # scaling changes the coefficients but not the fit or the prediction. So
+        # this is the one linear model here that does not *need* it - though the
+        # coefficients are only comparable with each other once it is scaled.
+        "default": True, "linear": True, "needs_scaling": False,
         "grid": [{}],
     },
     "ridge": {
         "label": "Ridge regression",
         "description": "Linear with an L2 penalty; stable when descriptors correlate.",
-        "default": True, "linear": True,
+        # The L2 penalty is applied to the coefficients as they are, so a
+        # descriptor measured in thousands is penalised a thousand times less than
+        # the same information measured in units. Unscaled ridge is a different
+        # model, not a worse-conditioned one.
+        "default": True, "linear": True, "needs_scaling": True,
         "grid": [{"alpha": a} for a in (0.01, 0.1, 1.0, 10.0, 100.0)],
     },
     "lasso": {
         "label": "LASSO regression",
         "description": "Linear with an L1 penalty; drives coefficients to zero.",
-        "default": True, "linear": True,
+        "default": True, "linear": True, "needs_scaling": True,
         "grid": [{"alpha": a} for a in (0.001, 0.01, 0.1, 1.0)],
     },
     "elasticnet": {
         "label": "Elastic net",
         "description": "Blend of L1 and L2 penalties.",
-        "default": False, "linear": True,
+        "default": False, "linear": True, "needs_scaling": True,
         "grid": [{"alpha": a, "l1_ratio": r}
                  for a in (0.01, 0.1, 1.0) for r in (0.2, 0.5, 0.8)],
     },
     "pls": {
         "label": "Partial least squares",
         "description": "Latent-variable regression; classic for many correlated descriptors.",
-        "default": False, "linear": True,
+        # Components are directions of maximum covariance, so the descriptor with
+        # the largest raw variance dominates the first one whatever it means.
+        "default": False, "linear": True, "needs_scaling": True,
         "grid": [{"n_components": k} for k in (1, 2, 3, 4)],
     },
     "random_forest": {
         "label": "Random forest",
         "description": "Bagged trees. Robust, captures non-linearity, no scaling needed.",
-        "default": True, "linear": False,
+        # Trees split on order, not distance, so a monotone rescaling changes
+        # nothing at all.
+        "default": True, "linear": False, "needs_scaling": False,
         "grid": [{"n_estimators": 400, "max_depth": d, "min_samples_leaf": l}
                  for d in (None, 4, 8) for l in (1, 2)],
     },
     "gradient_boosting": {
         "label": "Gradient boosting",
         "description": "Boosted trees. Often the strongest tree model on small tables.",
-        "default": False, "linear": False,
+        "default": False, "linear": False, "needs_scaling": False,
         "grid": [{"n_estimators": n, "learning_rate": lr, "max_depth": d}
                  for n in (200, 500) for lr in (0.03, 0.1) for d in (2, 3)],
     },
     "gaussian_process": {
         "label": "Gaussian process",
         "description": "Smooth non-linear fit that also reports its own uncertainty.",
-        "default": True, "linear": False,
+        # One length scale over every descriptor: an unscaled table makes the
+        # kernel a function of whichever descriptor happens to be largest.
+        "default": True, "linear": False, "needs_scaling": True,
         "grid": [{"length_scale": ls, "alpha": a}
                  for ls in (1.0, 5.0) for a in (1e-3, 1e-1)],
     },
     "svr": {
         "label": "Support vector regression",
         "description": "Kernel regression, tolerant of a few outliers.",
-        "default": False, "linear": False,
+        "default": False, "linear": False, "needs_scaling": True,
         "grid": [{"C": c, "gamma": g, "epsilon": 0.1}
                  for c in (1.0, 10.0, 100.0) for g in ("scale", 0.1)],
     },
     "knn": {
         "label": "k-nearest neighbours",
         "description": "Predict from the most similar ligands. A useful sanity baseline.",
-        "default": False, "linear": False,
+        # "Nearest" is a Euclidean distance over the descriptor columns, so
+        # without scaling the largest-valued descriptor decides the neighbours.
+        "default": False, "linear": False, "needs_scaling": True,
         "grid": [{"n_neighbors": k, "weights": w}
                  for k in (2, 3, 5) for w in ("uniform", "distance")],
     },
 }
+
+
+# Which estimators are changed by a linear rescaling of a descriptor column. Every
+# preprocessing recipe here z-scores except "No preprocessing", so this matters in
+# exactly one combination - and in that one it is not a matter of conditioning: a
+# penalty, a distance or a kernel computed on unscaled descriptors is a different
+# model, whose coefficients answer a question nobody asked.
+def needs_scaling(model_key: str) -> bool:
+    return bool(MODELS[model_key].get("needs_scaling", False))
+
+
+def unscaled_models(model_keys) -> list[str]:
+    """The chosen models that a recipe without a scaling step would misuse."""
+    return [k for k in model_keys if k in MODELS and needs_scaling(k)]
 
 
 def build(model_key: str, hp: dict, seed: int = 0):
@@ -136,7 +175,27 @@ def _fit_predict(est, Xtr, ytr, Xte):
 # the whole signal, so leave-one-ligand-out is used instead: it is unique, exactly
 # reproducible, uses the most training data, and on 13 ligands is *cheaper* than
 # repeating 5-fold five times.
-LOO_MAX_LIGANDS = 25
+# Below this many molecules the train/validation split is leave-one-molecule-out.
+#
+# Set to 15 on request. Note what the measurement on this repo's own data says,
+# because the number is a judgement and not a result: leave-one-out is *both*
+# stabler and cheaper than 5-fold x 5 repeats over the whole 13-25 band - it is
+# unique, so it scores +0.5411 for every seed exactly, where 5-fold over 60 fold
+# assignments ran 0.487 +/- 0.172; and on 13 molecules it costs 13 fits against
+# 25. So in the 15-25 band this choice buys a less reproducible number for more
+# compute. It is kept because k-fold is what a reader expects to see, and because
+# the protocol is reported with its reason either way - but do not raise it back
+# to 25 believing you have found a bug.
+LOO_MAX_LIGANDS = 15
+
+
+# What the interface sends to ask for leave-one-ligand-out explicitly. It used to
+# send `0`, which fell into the same bucket as `None`/`""`/`"auto"` and was read as
+# *decide for me*. Below 26 ligands that is invisible, because the automatic choice
+# happens to be leave-one-out anyway - but at 26 and above an explicit request for
+# leave-one-out silently returned 5-fold, the opposite of what was asked.
+LOO_REQUEST = "loo"
+AUTO_REQUESTS = (None, "", "auto")
 
 
 def choose_cv(n_ligands: int, requested: int | str | None = None
@@ -147,21 +206,44 @@ def choose_cv(n_ligands: int, requested: int | str | None = None
     Tuning the validation protocol to maximise the score is precisely how an
     optimistic estimate is manufactured - the protocol is part of the measuring
     instrument, not part of the model.
+
+    `requested` is a fold count, `LOO_REQUEST` for leave-one-ligand-out, or one of
+    `AUTO_REQUESTS` to decide from the dataset size.
     """
-    if requested not in (None, "", "auto", 0):
-        k = int(max(2, min(int(requested), max(2, n_ligands))))
+    # Old specs (and old cache entries) sent 0 from the "leave one ligand out"
+    # option, which this function then read as "decide for me". Honour the
+    # intention rather than silently reinterpreting it.
+    if requested == 0:
+        requested = LOO_REQUEST
+    if requested == LOO_REQUEST:
+        return n_ligands, 1, (
+            f"leave-one-ligand-out ({n_ligands} folds), as you asked - it is "
+            f"unique, so there is no fold assignment to average over")
+    if requested not in AUTO_REQUESTS:
+        asked = int(requested)
+        k = int(max(2, min(asked, max(2, n_ligands))))
         if k >= n_ligands:
             return n_ligands, 1, (
+                f"leave-one-ligand-out ({n_ligands} folds): you asked for {asked}-"
+                f"fold, and with {n_ligands} ligands that is one ligand per fold"
+                if asked != n_ligands else
                 f"leave-one-ligand-out ({n_ligands} folds), as you asked - it is "
                 f"unique, so there is no fold assignment to average over")
-        return k, 5, (f"{k}-fold as you asked, averaged over 5 fold assignments; "
-                      f"the assignment is arbitrary and the spread is reported")
+        # A clamp that is applied and not recorded is the same trap as a
+        # parameter recorded and not applied.
+        clamped = ("" if k == asked else
+                   f" (you asked for {asked}, which is more folds than there are "
+                   f"ligands to fill them)")
+        return k, 5, (f"{k}-fold as you asked{clamped}, averaged over 5 fold "
+                      f"assignments; the assignment is arbitrary and the spread "
+                      f"is reported")
     if n_ligands <= LOO_MAX_LIGANDS:
         return n_ligands, 1, (
-            f"leave-one-ligand-out ({n_ligands} folds), chosen because "
-            f"{n_ligands} ligands is too few for k-fold: the choice of fold "
-            f"assignment moved CV R2 by more than a unit on a dataset this size, "
-            f"and leave-one-out has no such choice to make")
+            f"leave-one-molecule-out ({n_ligands} folds), chosen automatically "
+            f"because {n_ligands} molecules is at or below the {LOO_MAX_LIGANDS} "
+            f"where k-fold becomes usable: the choice of fold assignment moved "
+            f"CV R2 by more than a unit on a dataset this size, and "
+            f"leave-one-out has no such choice to make")
     return 5, 5, (
         f"5-fold over {n_ligands} ligands, averaged across 5 fold assignments "
         f"because any one assignment is arbitrary; the spread is reported beside "
@@ -254,6 +336,29 @@ def cv_folds(n: int, n_folds: int, seed: int, groups=None, y=None,
     return list(shuffled.split(np.arange(n), groups=g)), k, True
 
 
+def pooled_r2(y: np.ndarray, oof: np.ndarray) -> tuple[float | None, int]:
+    """Out-of-fold R2 over the rows that actually got a prediction, and how many.
+
+    Both sums must span the *same* rows. `sst` used to be computed once over every
+    row while `sse` covered only the predicted ones, so a row that never landed in
+    a validation fold - `cv_folds` drops a fold whose training side has fewer than
+    two rows - inflated R2, in one direction only. Reaching that state needs a
+    degenerate fold and is rare, which is exactly why it wanted a named function
+    and a test rather than a comment.
+    """
+    y = np.asarray(y, float)
+    oof = np.asarray(oof, float)
+    ok = ~np.isnan(oof)
+    if ok.sum() <= 2:
+        return None, int(ok.sum())
+    yk = y[ok]
+    sst = float(((yk - yk.mean()) ** 2).sum())
+    if sst <= 1e-12:
+        return None, int(ok.sum())
+    sse = float(((yk - oof[ok]) ** 2).sum())
+    return 1.0 - sse / sst, int(ok.sum())
+
+
 def cv_scores(model_key: str, hp: dict, X: np.ndarray, y: np.ndarray,
               n_folds: int = 5, seed: int = 0, groups=None, prepare=None,
               n_repeats: int = 1) -> dict:
@@ -270,28 +375,59 @@ def cv_scores(model_key: str, hp: dict, X: np.ndarray, y: np.ndarray,
     first repeat (for the parity plot, which needs one prediction per ligand).
     """
     per_repeat: list[float] = []
+    per_repeat_rmse: list[float] = []
+    per_repeat_mae: list[float] = []
     first = None
-    sst = float(((y - y.mean()) ** 2).sum())
+    n_scored_min = len(y)
     for r in range(max(1, int(n_repeats))):
         oof = cv_predictions(model_key, hp, X, y, n_folds, seed + 1000 * r,
                              groups, prepare)
         if first is None:
             first = oof
+        # Both sums over the *same* rows - see `pooled_r2`.
+        r2, n_ok = pooled_r2(y, oof)
+        if r2 is None:
+            continue
         ok = ~np.isnan(oof)
-        if sst > 1e-12 and ok.sum() > 2:
-            per_repeat.append(1.0 - float(((y[ok] - oof[ok]) ** 2).sum()) / sst)
+        per_repeat.append(r2)
+        # All three over the *same* rows and the same repeats, so the metric the
+        # run ranks by and the R2 it reports describe one set of fits. RMSE used
+        # to come from the first assignment only, which put a single-assignment
+        # error beside a many-assignment R2.
+        per_repeat_rmse.append(
+            float(np.sqrt(((y[ok] - oof[ok]) ** 2).sum() / n_ok)))
+        per_repeat_mae.append(float(np.abs(y[ok] - oof[ok]).sum() / n_ok))
+        n_scored_min = min(n_scored_min, n_ok)
     if not per_repeat:
-        return {"r2": None, "predictions": first, "n_repeats": 0}
+        return {"r2": None, "rmse": None, "mae": None, "predictions": first,
+                "n_repeats": 0, "n_scored": 0, "n_rows": len(y)}
     arr = np.array(per_repeat)
-    return {
+    out = {
         "r2": round(float(arr.mean()), 4),
         "r2_std": round(float(arr.std(ddof=1)), 4) if len(arr) > 1 else 0.0,
         "r2_min": round(float(arr.min()), 4),
         "r2_max": round(float(arr.max()), 4),
         "r2_per_repeat": [round(float(v), 4) for v in arr],
+        # The RMSE over the same repeats as the R2 beside it. It used to come
+        # from the first assignment only, so a single-assignment error sat next
+        # to a many-assignment R2 in the results table.
+        "rmse": round(float(np.mean(per_repeat_rmse)), 4),
+        "rmse_std": (round(float(np.std(per_repeat_rmse, ddof=1)), 4)
+                     if len(per_repeat_rmse) > 1 else 0.0),
+        "mae": round(float(np.mean(per_repeat_mae)), 4),
+        "mae_std": (round(float(np.std(per_repeat_mae, ddof=1)), 4)
+                    if len(per_repeat_mae) > 1 else 0.0),
         "n_repeats": len(arr),
+        "n_rows": int(len(y)),
+        "n_scored": int(n_scored_min),
         "predictions": first,
     }
+    if n_scored_min < len(y):
+        out["scoring_note"] = (
+            f"{len(y) - n_scored_min} of {len(y)} training rows never landed in "
+            f"a validation fold, so they are outside this score. Both sums are "
+            f"taken over the {n_scored_min} rows that were predicted.")
+    return out
 
 
 def cv_predictions(model_key: str, hp: dict, X: np.ndarray, y: np.ndarray,
@@ -359,11 +495,24 @@ def evaluate(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
     rep = cv_scores(model_key, hp, A, ytr, n_folds, seed, groups, prepare,
                     n_repeats)
     oof = rep["predictions"]
-    cv = metrics.score(ytr, oof)
+    # `metrics.score` does not mask NaN, so it is given only the rows that were
+    # actually predicted - otherwise one unscored row makes every error measure
+    # NaN. The R2 and the RMSE below then both come from `cv_scores`, over the
+    # same repeats, rather than one being a first-assignment figure.
+    seen = ~np.isnan(oof)
+    cv = metrics.score(ytr[seen], oof[seen]) if seen.any() else {}
     # The headline is the mean over fold assignments, not one arbitrary one. On a
     # real 13-ligand run the choice of assignment was worth 1.2 of R2.
     if rep.get("r2") is not None:
         cv["r2"] = rep["r2"]
+    if rep.get("rmse") is not None:
+        cv["rmse"] = rep["rmse"]
+    if rep.get("mae") is not None:
+        cv["mae"] = rep["mae"]
+    cv["n_scored"] = rep.get("n_scored")
+    cv["n_rows"] = rep.get("n_rows")
+    if rep.get("scoring_note"):
+        cv["scoring_note"] = rep["scoring_note"]
     leaky = None
     if prepare is not None:
         # same folds, but on the matrix whose descriptors were chosen using every
@@ -389,8 +538,18 @@ def evaluate(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
                "n_repeats": rep.get("n_repeats"),
                "r2_std": rep.get("r2_std"),
                "r2_min": rep.get("r2_min"), "r2_max": rep.get("r2_max"),
-               "r2_per_repeat": rep.get("r2_per_repeat"), **cv},
+               "r2_per_repeat": rep.get("r2_per_repeat"),
+               "rmse_std": rep.get("rmse_std"),
+               "mae_std": rep.get("mae_std"), **cv},
         "cv_r2": cv.get("r2"),
+        # RMSE and MAE under their own names, averaged over the same fold
+        # assignments as the R2. The run ranks by one of these three and reports
+        # all of them, so the criterion and the reported figures cannot describe
+        # different fits.
+        "cv_rmse": cv.get("rmse"),
+        "cv_mae": cv.get("mae"),
+        "cv_rmse_std": rep.get("rmse_std"),
+        "cv_mae_std": rep.get("mae_std"),
         "cv_r2_std": rep.get("r2_std"),
         "cv_r2_spread": (None if rep.get("r2_max") is None
                          else round(rep["r2_max"] - rep["r2_min"], 4)),
@@ -417,7 +576,19 @@ def evaluate(model_key: str, hp: dict, Xtr: pd.DataFrame, ytr: np.ndarray,
     else:
         result["test"], result["test_r2"] = None, None
 
-    result["samples_per_feature"] = round(len(ytr) / max(1, len(cols)), 2)
+    # Molecules per descriptor, not ROWS per descriptor. Replicate rows of one
+    # molecule carry identical descriptor vectors, so they add no degrees of
+    # freedom against overfitting - counting them inflated this figure by exactly
+    # the replication factor. On a real 30-row / 17-molecule table with 4
+    # descriptors that was 7.5 (a pass against the 5.0 guard) where the honest
+    # figure is 4.25 (a fail). `validity.assess` reads this, so the units error
+    # was changing a verdict rather than a caption.
+    n_molecules = (len(set(np.asarray(groups).tolist())) if groups is not None
+                   else len(ytr))
+    result["n_molecules_train"] = int(n_molecules)
+    result["samples_per_feature"] = round(n_molecules / max(1, len(cols)), 2)
+    result["rows_per_feature"] = round(len(ytr) / max(1, len(cols)), 2)
+    result["samples_per_feature_unit"] = "molecules per descriptor"
     return result
 
 
@@ -442,6 +613,7 @@ def grid_for(model_key: str, n_train: int, n_features: int | None = None,
 def catalog() -> list[dict]:
     return [{"key": k, "label": v["label"], "description": v["description"],
              "default": v["default"], "linear": v["linear"],
+             "needs_scaling": bool(v.get("needs_scaling", False)),
              "n_settings": len(v["grid"])} for k, v in MODELS.items()]
 
 

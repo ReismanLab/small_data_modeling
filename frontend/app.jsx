@@ -1456,18 +1456,23 @@ function unscaledClashes(catalog, spec) {
    it was only ever reported afterwards, and the figure reported was resolved from
    the whole dataset while the folds are clamped to the ligands left after the
    hold-out. Both numbers are computed here the way the backend computes them. */
-function resolvedProtocol(nLigands, testSize, cvFolds) {
+function resolvedProtocol(nLigands, testSize, cvFolds, looMax) {
   if (!nLigands) return null;
+  // The threshold comes from the backend (`catalog.loo_max_molecules`). It was
+  // written in here as 25 while `modeling.LOO_MAX_LIGANDS` moved to 15, which is
+  // exactly the drift the split notes had: the interface promising a protocol the
+  // run does not use.
+  const cut = looMax ?? 15;
   const trainLigands = Math.max(2, nLigands - Math.max(
     1, Math.round((testSize ?? 0.2) * nLigands)));
   let folds, repeats, why;
   if (cvFolds === "loo" || cvFolds === 0) {
     folds = trainLigands; repeats = 1; why = "as you asked";
   } else if (cvFolds === null || cvFolds === undefined || cvFolds === "") {
-    if (nLigands <= 25) {
+    if (nLigands <= cut) {
       folds = trainLigands; repeats = 1;
-      why = `chosen for you: ${nLigands} molecules is too few for k-fold`;
-    } else { folds = 5; repeats = 5; why = "chosen for you"; }
+      why = `chosen for you: ${nLigands} molecules is at or below ${cut}, too few for k-fold`;
+    } else { folds = 5; repeats = 5; why = `chosen for you: over ${cut} molecules`; }
   } else {
     folds = Math.max(2, Math.min(+cvFolds, trainLigands));
     repeats = folds >= trainLigands ? 1 : 5;
@@ -1572,6 +1577,16 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
             </select>
           </div>
           <div>
+            {/* The number the inner loop DECIDES by. R2 is reported either way -
+                see the hint below for what this does and does not change. */}
+            <label className="field">Ranking / selection metric</label>
+            <select value={spec.metric || catalog.metric_default || "rmse"}
+                    onChange={e => setSpec({ ...spec, metric: e.target.value })}>
+              {(catalog.metrics || []).map(m =>
+                <option key={m.key} value={m.key}>{m.label}</option>)}
+            </select>
+          </div>
+          <div>
             <label className="field">Models to keep</label>
             <input type="number" min="1" max="50" value={spec.n_best}
               onChange={e => setSpec({ ...spec, n_best: +e.target.value })} />
@@ -1598,7 +1613,8 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           const nMol = clean.n_molecules
             || new Set(clean.ligands || []).size
             || (clean.ligands || []).length;
-          const p = resolvedProtocol(nMol, spec.test_size, spec.cv_folds);
+          const p = resolvedProtocol(nMol, spec.test_size, spec.cv_folds,
+                                     catalog.loo_max_molecules);
           if (!p) return null;
           return (
             <div className="issue info" style={{ marginTop: 10 }}>
@@ -1622,12 +1638,13 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           The <b>train / validation</b> split is the inner loop - it scores
           candidate models and picks the descriptors. It is grouped by ligand and
           balanced on the outcome, and it is <b>not tuned</b>: choosing the fold
-          assignment that scores best is how an optimistic number is made. Below
-          26 ligands it uses <b>leave one ligand out</b>, because on 13 ligands the
-          choice of 5-fold assignment moved CV R&sup2; from &minus;0.53 to +0.69 -
-          more than the signal - while leave-one-out is unique and reproduces
-          exactly. Above that it uses 5-fold averaged over 5 assignments, with the
-          spread reported beside the mean.
+          assignment that scores best is how an optimistic number is made. At or
+          below <b>{catalog.loo_max_molecules} molecules</b> it uses <b>leave one
+          molecule out</b>, because on 13 molecules the choice of 5-fold assignment
+          moved CV R&sup2; from &minus;0.53 to +0.69 - more than the signal - while
+          leave-one-out is unique and reproduces exactly. Above that it uses 5-fold
+          averaged over 5 assignments, with the spread reported beside the mean.
+          Either can be chosen explicitly above, at any dataset size.
         </p>
       </div>
 
@@ -2909,6 +2926,9 @@ many-assignment R2.">CV RMSE</span></div>
    with model 11 meant scrolling past two screens of explanation each. The
    explanation still exists, one click away and in its own tab. */
 function ResultsTable({ res, runId, setError, onRefresh }) {
+  // What this run ranked and refined by. Read off the results rather than
+  // assumed: an older run has no `metric` field and was ranked by R2.
+  const rankedBy = res.metric || "r2";
   const models = res.models || [];
   // Where a just-tested model ended up. `rank` is verdict-first, so testing a row
   // usually moves it - and a silent reorder under the cursor reads as "nothing
@@ -2955,7 +2975,7 @@ function ResultsTable({ res, runId, setError, onRefresh }) {
           <tr>
             <th colSpan="5" style={{ borderRight: "2px solid #dfe3e8" }}>
               the model</th>
-            <th colSpan="6" style={{ borderRight: "2px solid #dfe3e8" }}>
+            <th colSpan="7" style={{ borderRight: "2px solid #dfe3e8" }}>
               how well it predicts</th>
             <th colSpan="6">COBRA battery</th>
             <th></th>
@@ -2963,7 +2983,8 @@ function ResultsTable({ res, runId, setError, onRefresh }) {
           <tr>
             <th>#</th><th>model</th><th>selection</th><th>preprocessing</th>
             <th style={{ borderRight: "2px solid #dfe3e8" }}>descriptors</th>
-            <th title={CV_NESTED_TIP + " " + CV_OPTIMISED_TIP}>CV R&sup2;</th>
+            <th title={CV_NESTED_TIP + " " + CV_OPTIMISED_TIP}>
+              CV R&sup2;{rankedBy === "r2" && <span className="muted"> \u25c0 ranked</span>}</th>
             <th title={"The same figure before descriptor swapping - unsearched, "
               + "so it is an estimate rather than an optimum. A wide gap means "
               + "the swap search did most of the work. " + CV_NESTED_TIP}>
@@ -2973,7 +2994,16 @@ This is the statistic the verdict uses.">hold-out Q&sup2;</th>
             <th title="R2 on the held-out ligands referenced to the held-out set's
 own mean - what sklearn's r2_score reports, so this is the one comparable with a
 published R2_test.">hold-out R&sup2;</th>
-            <th>CV RMSE</th>
+            {/* The criterion the run ranked by is marked, because otherwise the
+                row order looks wrong to anyone reading the R2 column. */}
+            <th title={"Root mean squared error from the same cross-validation, "
+              + "in the outcome's own units - so it can be compared with your "
+              + "experimental error."}>
+              CV RMSE{rankedBy === "rmse" && <span className="muted"> \u25c0 ranked</span>}</th>
+            <th title={"Mean absolute error from the same cross-validation. Does "
+              + "not square the residuals, so one badly predicted ligand does not "
+              + "dominate."}>
+              CV MAE{rankedBy === "mae" && <span className="muted"> \u25c0 ranked</span>}</th>
             <th style={{ borderRight: "2px solid #dfe3e8" }}
                 title="y-randomisation: how often the whole descriptor search does
 this well on a shuffled outcome.">p vs chance</th>
@@ -3029,7 +3059,8 @@ that were good. Higher is better.">precision</th>
 number as the column to the left.">same</span>}</td>
                 <td>{num(t.q2_external ?? t.r2, 2)}</td>
                 <td>{num(t.r2, 2)}</td>
-                <td>{num(m.cv && m.cv.rmse, 2)}</td>
+                <td>{num(m.cv_rmse ?? (m.cv && m.cv.rmse), 2)}</td>
+                <td>{num(m.cv_mae ?? (m.cv && m.cv.mae), 2)}</td>
                 <td style={{ borderRight: "2px solid #dfe3e8" }}>
                   {m.y_randomisation
                     ? num(m.y_randomisation.p_value, 3)

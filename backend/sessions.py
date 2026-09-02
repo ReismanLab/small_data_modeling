@@ -60,8 +60,23 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
     }
 
 
+# A project name is a label, not an identifier: two projects may share one, and
+# the session id remains the key. Bounded so it cannot become a wall of text in a
+# table cell, and stripped of control characters.
+MAX_PROJECT_NAME = 120
+
+
+def clean_project_name(name: str | None, fallback: str = "") -> str:
+    """A display name: collapsed whitespace, bounded, never a path component."""
+    text = re.sub(r"\s+", " ", str(name or "")).strip()
+    text = "".join(c for c in text if c.isprintable())
+    if not text:
+        text = re.sub(r"\s+", " ", str(fallback or "")).strip()
+    return text[:MAX_PROJECT_NAME]
+
+
 def create(upload_path: Path, original_name: str, sheet: str | None = None,
-           header_row: int | None = None) -> dict:
+           header_row: int | None = None, project_name: str | None = None) -> dict:
     sid = new_id("ds")
     d = SESSIONS_DIR / sid
     (d / "upload").mkdir(parents=True, exist_ok=True)
@@ -74,6 +89,10 @@ def create(upload_path: Path, original_name: str, sheet: str | None = None,
     info = read.pop("file_info")
     state = {
         "session_id": sid,
+        # Falls back to the filename stem rather than being left blank: an unnamed
+        # project in the library reads as a run id again, which is the thing this
+        # is here to fix.
+        "project_name": clean_project_name(project_name, Path(original_name).stem),
         "created_utc": utc_now(),
         "file": {**info, "original_name": original_name,
                  "stored_at": str(stored), "sha256_16": file_hash(stored)},
@@ -81,7 +100,9 @@ def create(upload_path: Path, original_name: str, sheet: str | None = None,
         "history": [{"utc": utc_now(), "action": "upload",
                      "detail": {"file": original_name, "rows": info["n_rows"],
                                 "header_row": info["header_row"],
-                                "sheet": info.get("sheet_used")}}],
+                                "sheet": info.get("sheet_used"),
+                                "project_name": clean_project_name(
+                                    project_name, Path(original_name).stem)}}],
     }
     _write(d, state)
     return state
@@ -234,11 +255,21 @@ def set_mapping(session_id: str, mapping: dict,
             "columns": list(clean.columns),
             "table_hash": frame_hash(clean),
             "ligands": clean["ligand_smiles"].tolist(),
-            "available_outcomes": [k for k in ingest.OUTCOME_KINDS
+            # `ligands` is one entry per ROW. The distinct count is what gets
+            # split, folded and held out, so the interface needs it separately -
+            # without it the protocol preview counted rows and could promise
+            # 5-fold where the run does leave-one-molecule-out.
+            "n_rows": int(len(clean)),
+            "n_molecules": int(clean["ligand_smiles"].astype(str).nunique()),
+            "replicate_policy": replicate_policy,
+            # MODELLABLE_OUTCOMES, not OUTCOME_KINDS: ΔΔG‡ is derived rather
+            # than mapped, and it is the target this literature models.
+            "available_outcomes": [k for k in ingest.MODELLABLE_OUTCOMES
                                    if k in clean.columns and clean[k].notna().any()],
             "group_columns": [c for c in clean.columns
                               if c not in ("ligand_smiles", "ligand_input", "ee",
-                                           "yield", "source_row", "n_replicates")],
+                                           "yield", "ddg", "source_row",
+                                           "n_replicates")],
         }
         state["mode"] = "train" if state["clean"]["available_outcomes"] \
             else "virtual_screening"
@@ -246,6 +277,22 @@ def set_mapping(session_id: str, mapping: dict,
                              "detail": {"mapping": merged,
                                         "replicate_policy": replicate_policy,
                                         "blocking": len(blocking)}})
+    _write(d, state)
+    return state
+
+
+def set_project_name(session_id: str, name: str) -> dict:
+    """Rename the project. Recorded in the history, like every other decision."""
+    d = _dir(session_id)
+    state = get(session_id)
+    old = state.get("project_name", "")
+    new = clean_project_name(
+        name, Path(state["file"].get("original_name", "project")).stem)
+    if not new:
+        raise ValueError("A project name cannot be empty.")
+    state["project_name"] = new
+    state["history"].append({"utc": utc_now(), "action": "renamed_project",
+                             "detail": {"from": old, "to": new}})
     _write(d, state)
     return state
 
@@ -269,10 +316,26 @@ def list_sessions() -> list[dict]:
             continue
         out.append({
             "session_id": s["session_id"], "created_utc": s["created_utc"],
+            "project_name": s.get("project_name"),
             "file": s["file"].get("original_name"),
             "n_rows": s["file"].get("n_rows"),
             "mode": s.get("mode"),
             "outcomes": (s.get("clean") or {}).get("available_outcomes", []),
+            # `rows_out` is a ROW count and was published under `n_ligands`.
+            # Both, named, and the old key kept so nothing reading it breaks.
+            "n_rows": (s.get("clean") or {}).get("rows_out"),
+            "n_molecules": len({str(l) for l in
+                                ((s.get("clean") or {}).get("ligands") or [])}) or None,
             "n_ligands": (s.get("clean") or {}).get("rows_out"),
+            # The identity of the *file*, which is what a chemist means by "the
+            # data". `project_name` is free text and editable, and `session_id`
+            # fragments one file across re-uploads - measured: four sessions
+            # sharing one sha256_16, two of them under different project names.
+            "file_sha256_16": (s.get("file") or {}).get("sha256_16"),
+            "table_hash": s.get("table_hash"),
+            "clean_table_hash": (s.get("clean") or {}).get("table_hash"),
+            "feature_sets_seen": sorted({
+                fs for h in (s.get("history") or [])
+                for fs in ((h.get("detail") or {}).get("feature_sets") or [])}),
         })
     return out

@@ -1209,6 +1209,118 @@ def _forward_bic(A: np.ndarray, y: np.ndarray, cols: list[str],
 # =========================================================================== #
 # catalog for the GUI
 # =========================================================================== #
+# =========================================================================== #
+# 3b. the criterion the train/validation loop optimises
+# =========================================================================== #
+#
+# Which number decides things: which candidate model is ranked first, which
+# descriptor a swap keeps, which subset a selector prefers. R2 is still computed
+# and reported for every model either way - this only chooses the *decision*
+# variable.
+#
+# One property of this registry is worth stating because it is easy to expect
+# otherwise. **Within one training set, RMSE and R2 rank identically.**
+# R2 = 1 - SSE/SST and RMSE = sqrt(SSE/n), and SST and n are fixed once the rows
+# are fixed, so both are monotone in SSE and every candidate ordering agrees -
+# verified over 25 candidates on the same 40 rows. So choosing `rmse` over `r2`
+# does *not* change which descriptors are selected or which swaps are kept inside
+# a workflow. What it changes is real but narrower:
+#
+#   - the leaderboard *across* workflows, where different hold-outs mean different
+#     SST and n. Measured over 400 random pairs of 30-row subsets, R2 and RMSE
+#     disagree about which model is better in 18% of them.
+#   - what the number means to read. RMSE is in the outcome's own units, so an
+#     RMSE of 0.30 kcal/mol can be compared with the experimental noise floor;
+#     an R2 of 0.62 cannot.
+#
+# `mae` is a genuinely different loss and reorders candidates on the *same* rows
+# too (verified). It is the robust choice when one ligand is an outlier you do not
+# want dominating the fit statistic, since RMSE squares that residual.
+METRICS: dict[str, dict] = {
+    "rmse": {
+        "label": "RMSE (root mean squared error)",
+        "description": "Default. In the outcome's own units, so it can be read "
+                       "against your experimental error. Squares each residual, "
+                       "so one badly predicted ligand weighs heavily. Within a "
+                       "single workflow this ranks candidates identically to R2; "
+                       "across workflows with different hold-outs it does not.",
+        "lower_is_better": True,
+        "units": "outcome",
+        "default": True,
+    },
+    "mae": {
+        "label": "MAE (mean absolute error)",
+        "description": "Also in the outcome's own units, but does not square the "
+                       "residuals, so a single outlying ligand does not dominate. "
+                       "This is the one option that reorders candidates within a "
+                       "workflow as well as across them.",
+        "lower_is_better": True,
+        "units": "outcome",
+        "default": False,
+    },
+    "r2": {
+        "label": "R2 (coefficient of determination)",
+        "description": "Unit-free and familiar, and what a published R2_CV is. "
+                       "Referenced to the variance of the rows being scored, so "
+                       "it rewards a model on a wide-ranging set over the same "
+                       "model on a narrow one.",
+        "lower_is_better": False,
+        "units": None,
+        "default": False,
+    },
+}
+
+DEFAULT_METRIC = "rmse"
+
+
+def clean_metric(value) -> str:
+    """The run's decision metric, refusing an unknown name rather than defaulting.
+
+    A metric silently replaced by the default is the same trap as a hold-out
+    fraction recorded but never applied: the manifest would name a criterion the
+    run did not use.
+    """
+    if value in (None, "", "auto"):
+        return DEFAULT_METRIC
+    key = str(value).strip().lower()
+    if key not in METRICS:
+        raise ValueError(
+            f"Unknown ranking metric '{value}'. Choose one of "
+            f"{', '.join(METRICS)}.")
+    return key
+
+
+def metric_value(cv: dict, metric: str) -> float | None:
+    """Pull one metric out of a `modeling.cv_scores` result.
+
+    `cv_scores` computes all three over the same repeats, so this is a read and
+    never a recomputation - which is what keeps the reported R2 and the ranking
+    criterion describing the same fits.
+    """
+    v = cv.get({"r2": "r2", "rmse": "rmse", "mae": "mae"}[metric])
+    return None if v is None else float(v)
+
+
+def better(a: float | None, b: float | None, metric: str) -> bool:
+    """Is `a` a better score than `b` under `metric`? `None` is never better."""
+    if a is None:
+        return False
+    if b is None:
+        return True
+    return a < b if METRICS[metric]["lower_is_better"] else a > b
+
+
+def sort_key(value: float | None, metric: str) -> float:
+    """A sort key that is always ascending-is-better, with `None` last.
+
+    Written as a plain number rather than a tuple so it composes with the
+    verdict-first ordering the results table already uses.
+    """
+    if value is None:
+        return float("inf")
+    return value if METRICS[metric]["lower_is_better"] else -value
+
+
 def catalog() -> dict:
     def pack(reg: dict) -> list[dict]:
         return [{"key": k, "label": v["label"], "description": v["description"],
@@ -1228,11 +1340,21 @@ def catalog() -> dict:
                  "supervised": v.get("supervised"),
                  "steps": v.get("steps")} for k, v in reg.items()]
 
+    from .modeling import LOO_MAX_LIGANDS
+
     return {"splits": pack(SPLITS),
             "preprocessing": pack(PREPROCESSING),
             "selection": pack(SELECTORS),
             "test_size": {"default": DEFAULT_TEST_SIZE,
-                          "min": MIN_TEST_SIZE, "max": MAX_TEST_SIZE}}
+                          "min": MIN_TEST_SIZE, "max": MAX_TEST_SIZE},
+            # The metric the inner loop optimises, and the molecule count below
+            # which it uses leave-one-out. Both were duplicated as literals in
+            # `app.jsx` - the same drift the split notes had, where the interface
+            # states a threshold the backend no longer uses.
+            "metrics": [{"key": k, **{kk: vv for kk, vv in v.items()}}
+                        for k, v in METRICS.items()],
+            "metric_default": DEFAULT_METRIC,
+            "loo_max_molecules": int(LOO_MAX_LIGANDS)}
 
 
 def default_workflows() -> list[dict]:
