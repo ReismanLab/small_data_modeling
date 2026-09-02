@@ -40,7 +40,8 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
     detected = ingest.detect_columns(df)
     mapping = {k: detected.get(k) for k in
                ("ligand", "ee", "yield", "ligand_name")} | \
-              {"reference": detected.get("reference", []),
+              {ingest.GENERIC_OUTCOME: detected.get(ingest.GENERIC_OUTCOME),
+               "reference": detected.get("reference", []),
                "notes": detected.get("notes", []),
                # "group" belongs here too: without it the rxn/batch columns
                # detection just found were thrown away at upload, so
@@ -52,7 +53,8 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
                # quietly decide it - on a BUNNY-style upload every one of these
                # is a measurement, not a descriptor.
                "descriptor_columns": []}
-    issues, summary = ingest.validate(df, mapping)
+    issues, summary = ingest.validate(
+        df, mapping, detected.get("identity_kind", identity.DEFAULT_KIND))
     df.to_csv(d / "raw.csv", index=False)
     return {
         "file_info": info,
@@ -247,7 +249,8 @@ def set_mapping(session_id: str, mapping: dict,
     # Merge on key presence, not on truthiness: sending ligand_name=None means
     # "there is no such column", and must be able to clear a wrong detection.
     merged = dict(state["mapping"])
-    for key in ("ligand", "ee", "yield", "ligand_name"):
+    for key in ("ligand", "ee", "yield", "ligand_name",
+                ingest.GENERIC_OUTCOME):
         if key in mapping:
             merged[key] = mapping[key] or None
     # "group" is here so a detected rxn/batch column survives a user-confirmed
@@ -262,7 +265,12 @@ def set_mapping(session_id: str, mapping: dict,
             merged[key] = list(mapping[key])
         merged.setdefault(key, [])
 
-    issues, summary = ingest.validate(df, merged)
+    # Resolved BEFORE validating, because validation asks a different question
+    # of a structure column and an identifier column.
+    id_kind = identity.clean_kind(
+        identity_kind if identity_kind is not None
+        else state.get("identity_kind"))
+    issues, summary = ingest.validate(df, merged, id_kind)
     state.update(mapping=merged, mapping_source="user-confirmed",
                  issues=[i.dict() for i in issues], summary=summary,
                  replicate_policy=replicate_policy)
@@ -271,9 +279,6 @@ def set_mapping(session_id: str, mapping: dict,
     state["blocking_issues"] = blocking
     state["can_proceed"] = not blocking
 
-    id_kind = identity.clean_kind(
-        identity_kind if identity_kind is not None
-        else state.get("identity_kind"))
     state["identity_kind"] = id_kind
     state["identity"] = identity.describe(id_kind)
 
@@ -297,10 +302,17 @@ def set_mapping(session_id: str, mapping: dict,
             # than mapped, and it is the target this literature models.
             "available_outcomes": [k for k in ingest.MODELLABLE_OUTCOMES
                                    if k in clean.columns and clean[k].notna().any()],
-            "group_columns": [c for c in clean.columns
-                              if c not in ("ligand_smiles", "ligand_input", "ee",
-                                           "yield", "ddg", "source_row",
-                                           "n_replicates")],
+            # Built by exclusion, so a new outcome or descriptor column would
+            # otherwise be offered as something to group by. `ddg_in_file` and
+            # the chosen descriptor columns are excluded for the same reason:
+            # they are data about the row, not a label for which experiment it
+            # belongs to.
+            "group_columns": [
+                c for c in clean.columns
+                if c not in {"ligand_smiles", "ligand_input", "source_row",
+                             "n_replicates", "ddg", "ddg_in_file",
+                             *ingest.MODELLABLE_OUTCOMES}
+                and c not in set(merged.get("descriptor_columns") or [])],
         }
         state["mode"] = "train" if state["clean"]["available_outcomes"] \
             else "virtual_screening"

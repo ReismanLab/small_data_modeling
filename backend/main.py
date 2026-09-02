@@ -16,7 +16,8 @@ from fastapi.staticfiles import StaticFiles
 from . import (cache, chem, depict, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime,
-               sessions, store, thermo, validity, workflows)
+               sessions, store, thermo, validity, workflows,
+               identity)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable
 
@@ -571,13 +572,54 @@ def workflow_catalog():
 # --------------------------------------------------------------------------- #
 # 4. estimate and run
 # --------------------------------------------------------------------------- #
+def _session_identity(session_id: str, spec: dict) -> dict:
+    """Fill the identity fields from the SESSION, not from the client.
+
+    Same argument as `project_name` just below: how a ligand is identified, which
+    columns hold its descriptors and which file the data came from are facts
+    about the upload. A client that sent `identity_kind: "smiles"` for a
+    name-keyed table would get every ligand reported unreadable, and one that
+    sent the wrong descriptor columns would model different numbers than the
+    Data step showed.
+    """
+    st = sessions.get(session_id)
+    spec = dict(spec)
+    spec["identity_kind"] = identity.clean_kind(st.get("identity_kind"))
+    if not spec.get("descriptor_columns"):
+        spec["descriptor_columns"] = list(
+            (st.get("mapping") or {}).get("descriptor_columns") or [])
+    # The session stores it under "file", not "file_info" - reading the wrong key
+    # left `source_file_sha256_16` as None on a real run, and that hash is the
+    # ONLY provenance an in-file run has: with no database to fingerprint, it is
+    # what makes an edited spreadsheet a visibly different run.
+    spec["file_sha256_16"] = ((st.get("file") or {}).get("sha256_16")
+                              or st.get("file_sha256_16"))
+    return spec
+
+
 def _prepare(session_id: str, spec: dict):
-    """Shared setup: tidy table, descriptor matrix, aligned outcome."""
+    """Shared setup: tidy table, descriptor matrix, aligned outcome.
+
+    Mirrors `pipeline._run_inner`'s branch: descriptors come either from a
+    curated database or from the columns of the uploaded spreadsheet. The two
+    must stay in step, because this is what prices the run - an estimate computed
+    over a library matrix for a run that will use file columns would be an
+    estimate of a different run.
+    """
     table = sessions.clean_table(session_id)
-    X, record = features.build_matrix(
-        table["ligand_smiles"].tolist(), spec.get("feature_sets", []),
-        spec.get("drop_incomplete", True),
-        spec.get("drop_incomplete_columns", False))
+    in_file = list(spec.get("descriptor_columns") or [])
+    if in_file:
+        X, record = features.matrix_from_table(
+            table, in_file,
+            spec.get("drop_incomplete", True),
+            spec.get("drop_incomplete_columns", False),
+            file_sha256_16=spec.get("file_sha256_16"),
+            identity_kind=spec.get("identity_kind", "smiles"))
+    else:
+        X, record = features.build_matrix(
+            table["ligand_smiles"].tolist(), spec.get("feature_sets", []),
+            spec.get("drop_incomplete", True),
+            spec.get("drop_incomplete_columns", False))
     sub = table.iloc[X.index].reset_index(drop=True)
     X = X.reset_index(drop=True)
     outcome = spec.get("outcome", "ee")
@@ -650,7 +692,7 @@ def _selection_width(X: pd.DataFrame, spec: dict):
 
 @app.post("/api/sessions/{session_id}/estimate")
 def estimate(session_id: str, body: dict):
-    spec = {**pipeline.DEFAULT_SPEC, **body}
+    spec = _session_identity(session_id, {**pipeline.DEFAULT_SPEC, **body})
     spec["workflows"] = spec["workflows"] or workflows.default_workflows()
     spec["models"] = spec["models"] or modeling.default_models()
     _, X, sub, record = _prepare(session_id, spec)
@@ -696,7 +738,7 @@ def _background(session_id: str, spec: dict, run_id: str):
 @app.post("/api/sessions/{session_id}/run")
 def start_run(session_id: str, body: dict):
     from .provenance import new_id
-    spec = {**pipeline.DEFAULT_SPEC, **body}
+    spec = _session_identity(session_id, {**pipeline.DEFAULT_SPEC, **body})
     # Read from the session rather than trusted from the client, so the name in
     # the manifest is the name the data was uploaded under and cannot drift.
     spec["project_name"] = sessions.get(session_id).get("project_name") or ""

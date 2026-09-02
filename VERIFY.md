@@ -195,6 +195,27 @@ contribute and *any* test written there passes with it deleted.
 | in the `kennard_stone` branch, walk `X` directly instead of `_standardised_by_molecule` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
 | in `_standardised_by_molecule`, `return np.nan_to_num(M), keys` before the divide | `workflows.py` | `test_kennard_stone_survives_a_degenerate_descriptor_matrix` |
 | drop `test_size_note` from the `kennard_stone` registry entry | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| in `clean_metric`, `return DEFAULT_METRIC` for an unknown name | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
+| flip `lower_is_better` on `rmse` to `False` | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
+| in `rerank`, ignore the recorded metric and use `DEFAULT_METRIC` | `pipeline.py` | `test_reranking_uses_the_metric_the_run_actually_ranked_by` |
+| `LOO_MAX_LIGANDS` back to 25 | `modeling.py` | `test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip` |
+| in `normalise_name`, drop the `casefold()` | `identity.py` | `test_one_function_computes_the_identity_key_on_both_sides` |
+| in `normalise_name`, drop the whitespace collapse | `identity.py` | `test_one_function_computes_the_identity_key_on_both_sides` |
+| in `collisions`, `merged = {}` | `identity.py` | `test_one_function_computes_the_identity_key_on_both_sides` |
+| in `clean_kind`, `return DEFAULT_KIND` instead of raising | `identity.py` | `test_one_function_computes_the_identity_key_on_both_sides` |
+| give `name` every capability in `KINDS` | `identity.py` | `test_the_scaffold_split_refuses_a_table_with_no_structures` |
+| delete the `identity.require` call in the `scaffold` branch | `workflows.py` | `test_the_scaffold_split_refuses_a_table_with_no_structures` |
+| in `detect_columns`, `descriptor_columns` candidates = `numeric_extra` | `ingest.py` | `test_a_possible_outcome_is_never_offered_as_a_descriptor` |
+| in `detect_columns`, delete the identifier-column fallback | `ingest.py` | `test_the_published_doyle_model_is_reproduced` |
+| in `build_clean_table`, drop the `descriptor_columns` loop | `ingest.py` | `test_descriptors_already_in_the_spreadsheet_reach_a_model` |
+| in `matrix_from_table`, `"source_file": None` in the hash | `features.py` | `test_descriptors_already_in_the_spreadsheet_reach_a_model` |
+| in `matrix_from_table`, `elif False:` for `drop_incomplete_columns` | `features.py` | `test_descriptors_already_in_the_spreadsheet_reach_a_model` |
+| in `_session_identity`, read `st["file_info"]` | `main.py` | `test_descriptors_already_in_the_spreadsheet_reach_a_model` |
+| drop `GENERIC_OUTCOME` from `MODELLABLE_OUTCOMES` | `ingest.py` | `test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself` |
+| in `detect_columns`, never set `result[GENERIC_OUTCOME]` | `ingest.py` | `test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself` |
+| in `ddgToEe`, use a literal `0.001987` | `app.jsx` | `test_the_screening_ee_display_shares_the_backends_constants` |
+| in `ddgToEe`, delete the `z > 40` / `z < -40` clamps | `app.jsx` | `test_the_screening_ee_display_shares_the_backends_constants` |
+| drop `thermo` from the `/api/workflows` payload | `main.py` | `test_the_screening_ee_display_shares_the_backends_constants` |
 
 `git checkout -- backend/` puts everything back.
 

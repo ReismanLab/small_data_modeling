@@ -273,6 +273,114 @@ no groups. Each registry entry now carries its own `test_size_note`, read by
 both `make_split`'s achieved-fraction note and the interface's `holdOutMeta`, so
 the two cannot drift.
 
+**The train/validation loop decides by RMSE, and R2 is still reported.**
+`spec["metric"]` is `rmse` (default), `mae` or `r2`, refused rather than
+defaulted; `cv_scores` computes all three over the *same* repeats, so the
+criterion and the reported figures describe one set of fits. Be precise about the
+scope, because it is easy to expect more: **within one workflow the training rows
+are fixed, so SST and n are fixed, so RMSE and R2 are both monotone in SSE and
+rank candidates identically** — verified over 25 candidates on 40 rows, and
+selftest reproduces 0.7794 unchanged. It does not change which descriptors are
+selected or which swaps are accepted inside a workflow. What it changes: the
+leaderboard *across* workflows, where different hold-outs mean different SST and
+n (measured: R2 and RMSE disagree on 18% of random pairs), and what the number
+means — an RMSE of 0.30 kcal/mol can be read against the noise floor, an R2 of
+0.62 cannot. `mae` is the one option that reorders within a workflow too.
+`rerank` reads the metric back off `results.json` rather than assuming, because
+it is handed the results and not the spec.
+
+**`LOO_MAX_LIGANDS` is 15, and the number is a judgement against the
+measurement.** Below it the inner loop is leave-one-molecule-out. This repo's own
+data says leave-one-out is *both* stabler and cheaper over the whole 13–25 band —
+unique, so +0.5411 for every seed exactly, against 0.487 ± 0.172 for 5-fold over
+60 assignments, and 13 fits against 25 — so in the 15–25 band the current
+threshold buys a less reproducible number for more compute. It is 15 on request
+and kept because k-fold is what a reader expects; **do not raise it back to 25
+believing you have found a bug.** Both protocols remain selectable explicitly at
+any size. The threshold was written into `app.jsx` twice as a literal 25; the
+interface now reads `catalog.loo_max_molecules`.
+
+**Ligands can be identified by name, and it is a declared alternative rather than
+a fallback** (`identity.py`, `spec["identity_kind"]`). The no-text-matching rule
+stands: `c1ccncc1` and `C1=CC=CN=C1` are one pyridine and text comparison says
+otherwise. But **all fourteen ROBERT and Chem. Sci. benchmark datasets carry no
+structure column at all** — `TPMANMe2`, `L9`, `R118`, `Rh19`, `01_Zr`,
+`Ac13-N16` — so the choice there is not "structures or text", it is "text or
+nothing".
+
+- **One function computes the key on both sides.** The table and the descriptor
+  store are joined on it, so a `strip()` on one side and not the other joins to
+  nothing and reports every ligand as missing — the same failure from the other
+  direction. `identity.key` is the only way either side may compute it.
+- **Normalisation is four things**: NFKC (which strips the BOM welded to six of
+  the benchmark CSVs' first header cells), outer whitespace, internal whitespace
+  runs, case. **Not punctuation** — `L9` and `L-9` stay distinct, because
+  guessing a hyphen is noise would be text-matching chemistry by another route.
+  Case folding is the one rule that can merge labels a chemist meant to keep
+  apart, so `collisions()` reports it.
+- **What it costs is named from one capability list**, not restated per site:
+  enantiomer folding, the scaffold split, structure drawing, the stereochemistry
+  checks including invariant 6, and tautomer/salt diagnosis. The scaffold split
+  **refuses** — under a name key its "scaffolds" would be the identifiers, one
+  group per ligand, giving a random split presenting itself as the hardest
+  available. `needs_identity` lets the interface disable it up front.
+- `identity_kind` is an explicit parameter on `make_split`, not read off the
+  frame: the only place to hang it on a DataFrame is `.attrs`, which pandas does
+  not carry reliably through slicing.
+- The key column keeps the name `ligand_smiles` under both modes, because every
+  saved model, cache entry and run folder on disk reads it.
+
+**Descriptors can come from the uploaded spreadsheet** (`features.matrix_from_table`,
+`spec["descriptor_columns"]`). `X` only ever came from a curated library, and an
+uploaded table's numeric columns were recorded as `ingest.numeric_other` —
+written once and read nowhere. The rejected alternative was a placeholder library
+with invented SMILES: no code changes, and `matrix_hash`, `diagnose_absent`,
+enantiomer folding and the scaffold split would all describe a molecule that is
+not the ligand. So the file is the source and **its own sha256 carries the
+provenance** — there is no database version to fingerprint, and an edited
+spreadsheet must be a visibly different run. `descriptor_groups` is a single
+group, because a library declares its property families and a column called
+`NqC-B` does not. The two sources are **mutually exclusive and refused up
+front**: a library column is looked up by ligand identity while a file column is
+read off the row.
+
+**Detection was offering the target as a descriptor, and that was the worst bug
+in this file.** It runs before the chemist picks the outcome, so every numeric
+column — including the target — was in `numeric_other`, and `ddG` was in the
+descriptor candidates of the dataset whose target is `ddG`. Accepting the
+defaults would have fitted the outcome on itself: R2 = 1 and a leak with no
+symptom. Anything that could be the outcome is now withheld, and the withheld
+list is reported so a descriptor genuinely called `ddG_calc` can be ticked
+deliberately.
+
+**A target that is neither ee nor yield is modelled as itself**
+(`ingest.GENERIC_OUTCOME`, the `outcome` column). `ee` was the only numeric slot,
+so a free energy had to go in it — and `build_clean_table` then reads it as a
+percentage and *derives* a ΔΔG‡ with RT·ln[(100+x)/(100−x)]. On a ddG of 0.92 that
+gives **0.011 kcal/mol**, wrong by two orders of magnitude, and any |value| ≥ 100
+is refused as a detection limit. Every published benchmark target is a free
+energy, a barrier, a rate or a quantum yield, so without its own slot the whole
+suite would be modelled through a transform written for percentages. Nothing is
+derived from it.
+
+**The reproduction works.** `chemsci F` / `robert B` is the cleanest test in the
+suite because the three descriptors in the deposited file *are* the three terms
+of the published equation, so there is no selection step to get wrong. Lau, Doyle
+et al., *JACS* 2021 report **adjusted R² = 0.74**; OLS on all 29 rows gives
+**0.7435**. Under this app's protocol: CV R² 0.61 against ROBERT 2025's published
+MVL 0.60, hold-out R² 0.92, p = 0.0099. `data/benchmarks/make_tables.py` writes
+one uploadable CSV per dataset (19 of 29 ready, all 14 core sets), and
+`data/benchmarks/REPRODUCTION.md` holds the three-way targets.
+
+**The screening view can show ee instead of ΔΔG‡, for reading only.** Monotone,
+so the ranking never moves. The hazard is a second copy of the gas constant — the
+paper truncated R to 0.001987 and ours is SI-exact — so the constants are served
+in `/api/workflows` under `thermo` and a test fails if any is hard-coded in
+`app.jsx`'s code. It saturates rather than overflowing (−18.8 kcal/mol, seen on a
+real selection, is −100.0% ee and is marked, not hidden); the mean is averaged in
+ΔΔG‡ *then* converted, since a mean of ee values would average a bounded ratio;
+and the spread stays in kcal/mol, because a difference has no single ee value.
+
 **Cross-validation is nested, and it has to be.** Feature selection and
 preprocessing are refitted inside every fold (`pipeline.fold_prepare` →
 `modeling.cv_predictions(prepare=...)`), and the folds are grouped by ligand

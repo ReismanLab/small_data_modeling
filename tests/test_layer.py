@@ -3233,6 +3233,76 @@ def test_a_possible_outcome_is_never_offered_as_a_descriptor():
     assert d["descriptor_columns"] == []
 
 
+def test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself():
+    """A mistake that is easy to make and nearly invisible once made.
+
+    `ee` was the only numeric target slot, so a free energy had to be mapped into
+    it - and `build_clean_table` then reads it as a percentage and *derives* a
+    ΔΔG‡ from it with RT·ln[(100+x)/(100-x)]. On a ddG of 1.05 kcal/mol that
+    gives 0.0125, a number with no meaning at all; on any |value| >= 100 the row
+    is refused as a detection limit. Every published benchmark target is a free
+    energy, a barrier, a rate or a quantum yield, so without a slot of its own
+    the whole suite would be modelled through a transform written for
+    percentages.
+    """
+    from backend import ingest
+
+    df = pd.DataFrame({
+        "Label": [f"L{i}" for i in range(8)],
+        "ddG": [0.92, 0.90, 1.63, 0.94, 1.21, 0.65, 1.70, 1.05],
+        "Pol": [3.1, 3.4, 2.9, 3.8, 3.0, 3.3, 3.6, 3.2],
+    })
+
+    # detection takes it as the target, because there is no ee and no yield
+    d = ingest.detect_columns(df)
+    assert d["ee"] is None and d["yield"] is None
+    assert d[ingest.GENERIC_OUTCOME] == "ddG", d[ingest.GENERIC_OUTCOME]
+    assert "no ee or yield" in d["evidence"][ingest.GENERIC_OUTCOME]
+
+    clean, _rep = ingest.build_clean_table(
+        df, {"ligand": "Label", ingest.GENERIC_OUTCOME: "ddG",
+             "descriptor_columns": ["Pol"]},
+        replicate_policy="none", identity_kind="name")
+    # carried through untouched, under its own name
+    assert list(clean["outcome"]) == df["ddG"].tolist()
+    # and NOTHING derived from it
+    assert "ddg" not in clean.columns, (
+        "a ΔΔG‡ must not be derived from a target that is already a free energy")
+    assert "ee" not in clean.columns
+    assert ingest.GENERIC_OUTCOME in ingest.MODELLABLE_OUTCOMES
+
+    # the contrast: the same numbers in the `ee` slot ARE read as percentages,
+    # which is why the separate slot is needed rather than a convention
+    as_ee, _r2 = ingest.build_clean_table(
+        df, {"ligand": "Label", "ee": "ddG"},
+        replicate_policy="none", identity_kind="name")
+    assert "ddg" in as_ee.columns
+    assert abs(float(as_ee["ddg"].iloc[0]) - 0.0109) < 0.002, (
+        "reading 0.92 as 0.92% ee gives ~0.011 kcal/mol - the wrong number by "
+        "two orders of magnitude, and this is what happened before the slot "
+        "existed")
+
+    # a value past 100 is refused as a detection limit in the ee slot, and is a
+    # perfectly ordinary measurement in the generic one
+    big = pd.DataFrame({"Label": ["a", "b"], "k": [140.0, 12.0],
+                        "d": [1.0, 2.0]})
+    ok_generic, _r3 = ingest.build_clean_table(
+        big, {"ligand": "Label", ingest.GENERIC_OUTCOME: "k",
+              "descriptor_columns": ["d"]},
+        replicate_policy="none", identity_kind="name")
+    assert list(ok_generic["outcome"]) == [140.0, 12.0]
+
+    # replicates are averaged like any other measurement
+    rep_df = pd.DataFrame({"Label": ["a", "a", "b"], "t": [1.0, 3.0, 5.0],
+                           "d": [1.0, 1.0, 2.0]})
+    merged, _r4 = ingest.build_clean_table(
+        rep_df, {"ligand": "Label", ingest.GENERIC_OUTCOME: "t",
+                 "descriptor_columns": ["d"]},
+        replicate_policy="mean", identity_kind="name")
+    assert sorted(merged["outcome"].tolist()) == [2.0, 5.0], (
+        merged["outcome"].tolist())
+
+
 def test_the_published_doyle_model_is_reproduced():
     """The point of all of this: a published model, recovered from the published
     data through the app's own ingest.
@@ -3338,6 +3408,21 @@ def test_descriptors_already_in_the_spreadsheet_reach_a_model():
     _X2, rec2 = features.matrix_from_table(clean, ["d1", "d2"],
                                            file_sha256_16="different")
     assert rec2["matrix_hash"] != rec["matrix_hash"]
+
+    # and the hash must actually be FILLED on a real run. `_session_identity`
+    # read `st["file_info"]` where the session stores `st["file"]`, so a real
+    # in-file run recorded `source_file_sha256_16: None` - and with no database
+    # to fingerprint, that hash is the only provenance such a run has.
+    from backend import main as backend_main
+    import inspect
+    # Comments stripped: the comment explaining this hazard has to be allowed to
+    # name the wrong key it warns about.
+    src = inspect.getsource(backend_main._session_identity)
+    code = "\n".join(ln for ln in src.splitlines()
+                     if not ln.strip().startswith("#"))
+    assert 'st.get("file_info")' not in code, (
+        'the session stores the upload under "file", not "file_info"')
+    assert 'st.get("file")' in code, code
     # one group, because a spreadsheet column does not say what it measures
     assert list(rec["descriptor_groups"]) == ["file::all"]
     assert rec["n_resolved_via_mirror"] == 0, "nothing here is structure-derived"

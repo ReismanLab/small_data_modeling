@@ -81,7 +81,20 @@ DEFAULT_OBJECTIVE = "higher"
 def objective_for(outcome: str) -> str:
     """Ranking direction for an outcome; unknown columns rank by value."""
     return OUTCOME_OBJECTIVE.get(str(outcome), DEFAULT_OBJECTIVE)
-MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES
+# A target that is neither ee nor yield: a free energy, a barrier, a rate, a
+# quantum yield. Modelled AS ITSELF, with no transformation of any kind.
+#
+# This exists because of a mistake that is easy to make and hard to see. Mapping
+# a ddG column into the `ee` slot - the only numeric slot there was - makes the
+# app read it as a percentage and *derive* a ΔΔG‡ from it with
+# RT·ln[(100+x)/(100-x)]. On a ddG of 1.05 that gives 0.0125 kcal/mol, a number
+# with no meaning, and on any |value| >= 100 it refuses the row as a detection
+# limit. Every published benchmark target is of this kind, so without a slot of
+# its own the whole suite would be modelled through a transform written for
+# percentages.
+GENERIC_OUTCOME = "outcome"
+
+MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES + (GENERIC_OUTCOME,)
 
 
 @dataclass
@@ -316,10 +329,23 @@ def detect_columns(df: pd.DataFrame) -> dict:
     # Offered as candidates rather than chosen, because guessing which numeric
     # column is the measurement and which are descriptors is exactly the guess
     # that should be the chemist's.
+    result[GENERIC_OUTCOME] = None
     result["candidates"]["outcome_other"] = [
         c for c in df.columns
         if c != result["ligand"] and c not in (result["ee"], result["yield"])
         and _numeric_share(df[c]) > 0.5 and _match(c, "outcome_other")]
+    # Chosen when there is no ee or yield at all. With one, the chemist has a
+    # target already and a second guess would only get in the way; without one,
+    # leaving this unset means the file cannot be modelled and the reason is not
+    # obvious from anything on screen.
+    if not (result["ee"] or result["yield"]) \
+            and result["candidates"]["outcome_other"]:
+        result[GENERIC_OUTCOME] = result["candidates"]["outcome_other"][0]
+        result["evidence"][GENERIC_OUTCOME] = (
+            f"no ee or yield column was found, so '{result[GENERIC_OUTCOME]}' is "
+            f"taken as the target and modelled as itself - no ΔΔG‡ is derived "
+            f"from it, because that transform is written for a bounded "
+            f"percentage")
 
     # -- supporting columns ------------------------------------------------- #
     used = {result["ligand"], result["ee"], result["yield"]}
@@ -384,11 +410,57 @@ def detect_columns(df: pd.DataFrame) -> dict:
 # --------------------------------------------------------------------------- #
 # validation
 # --------------------------------------------------------------------------- #
-def validate(df: pd.DataFrame, mapping: dict) -> tuple[list[Issue], dict]:
+def _smiles_issues(df: pd.DataFrame, lig: str, check: dict, canon: list,
+                   issues: list, summary: dict) -> None:
+    """The checks that only mean anything for a structure column.
+
+    Extracted so `validate` can skip all of them under a name key. Running them
+    anyway produced two blocking errors on every benchmark file - "29 of 29
+    ligand entries could not be read as a structure" and "only 0 rows have both a
+    valid ligand and an ee value" - both true about SMILES parsing and both the
+    wrong question to ask of a table of identifiers.
+    """
+    bad = [i + 2 for i, c in enumerate(canon) if c is None]
+    if bad:
+        sev = "error" if len(bad) > 0.5 * len(df) else "warning"
+        reasons: dict[str, int] = {}
+        for u in check["unreadable"]:
+            reasons[u["reason"]] = reasons.get(u["reason"], 0) + 1
+        detail = "; ".join(f"{n}× {r}" for r, n in
+                           sorted(reasons.items(), key=lambda kv: -kv[1])[:3])
+        examples = ", ".join(f"row {u['row'] + 2}: {u['value']!r}"
+                             for u in check["unreadable"][:3])
+        issues.append(Issue(
+            "INVALID_SMILES", sev,
+            f"{len(bad)} of {len(df)} ligand entries could not be read as a "
+            f"structure ({detail}).",
+            f"These rows are dropped, and their ligands will be missing from "
+            f"every model. Fix them in the file and upload again. First few — "
+            f"{examples}.",
+            column=lig, rows=bad))
+
+    # Salts and counterions: a likely cause of a ligand later being reported as
+    # absent from the descriptor library when it is present as the free base.
+    frags = chem.fragment_report([c for c in canon if c])
+    if frags["n_multi_fragment"]:
+        summary["fragments"] = frags
+        issues.append(Issue(
+            "MULTI_FRAGMENT_LIGAND", "warning",
+            f"{frags['n_multi_fragment']} ligand(s) describe more than one "
+            f"disconnected species — usually a salt or counterion.",
+            "The descriptor library almost certainly stores the free ligand, so "
+            "these will be reported as having no descriptors. Strip the "
+            "counterion in your file, or use chem.largest_fragment().",
+            column=lig))
+
+
+def validate(df: pd.DataFrame, mapping: dict,
+             identity_kind: str = identity.DEFAULT_KIND
+             ) -> tuple[list[Issue], dict]:
     """Check a (possibly user-corrected) column mapping. Returns issues + summary."""
     issues: list[Issue] = []
     lig = mapping.get("ligand")
-    outcomes = [k for k in OUTCOME_KINDS if mapping.get(k)]
+    outcomes = [k for k in (*OUTCOME_KINDS, GENERIC_OUTCOME) if mapping.get(k)]
     summary: dict = {"n_rows": int(len(df))}
 
     if not chem.rdkit_available():
@@ -416,58 +488,71 @@ def validate(df: pd.DataFrame, mapping: dict) -> tuple[list[Issue], dict]:
                             "Choose one of the listed columns.", column=lig))
         return issues, summary
 
+    raw = df[lig].astype("object")
+
+    # Under a name key there is no structure to validate, and running the SMILES
+    # checks anyway produced two BLOCKING errors on every benchmark file - "29 of
+    # 29 ligand entries could not be read as a structure" and "only 0 rows have
+    # both a valid ligand and an ee value". Both were true statements about
+    # SMILES parsing and both were the wrong question.
+    id_kind = identity.clean_kind(identity_kind)
+    if id_kind != "smiles":
+        keys = [identity.key(v, id_kind) for v in raw]
+        blank = [i + 2 for i, k in enumerate(keys) if k is None]
+        summary["identity_kind"] = id_kind
+        summary["n_valid_ligands"] = int(sum(k is not None for k in keys))
+        summary["n_unique_ligands"] = len({k for k in keys if k is not None})
+        if blank:
+            issues.append(Issue(
+                "BLANK_LIGAND_IDENTIFIER",
+                "error" if len(blank) > 0.5 * len(df) else "warning",
+                f"{len(blank)} of {len(df)} rows have no identifier in "
+                f"'{lig}'.",
+                "These rows are dropped, because there is nothing to match them "
+                "on. Fill the identifier in the file and upload again.",
+                column=lig, rows=blank))
+        coll = identity.collisions(raw.tolist(), id_kind)
+        summary["identity_collisions"] = coll
+        if coll.get("n_merged"):
+            issues.append(Issue(
+                "IDENTIFIERS_DIFFER_ONLY_BY_CASE", "warning",
+                coll["note"],
+                "If those really are different ligands, make their labels differ "
+                "by more than case or spacing. If they are the same ligand, this "
+                "is correct and their rows are replicates.",
+                column=lig))
+        canon = keys                # the identity keys play the same role below
+    else:
+        canon = None
+
     # Full validation of the ligand column, now that the user has told us which
     # column it is. Reasons are reported per row, because "could not be parsed"
-    # and "impossible valence" call for different corrections.
-    raw = df[lig].astype("object")
-    check = chem.validate_smiles_column(raw, lig)
-    canon = check["canonical"]
-    summary["smiles_check"] = {k: v for k, v in check.items() if k != "canonical"}
-
-    bad = [i + 2 for i, c in enumerate(canon) if c is None]
-    if bad:
-        sev = "error" if len(bad) > 0.5 * len(df) else "warning"
-        reasons: dict[str, int] = {}
-        for u in check["unreadable"]:
-            reasons[u["reason"]] = reasons.get(u["reason"], 0) + 1
-        detail = "; ".join(f"{n}× {r}" for r, n in
-                           sorted(reasons.items(), key=lambda kv: -kv[1])[:3])
-        examples = ", ".join(f"row {u['row'] + 2}: {u['value']!r}"
-                             for u in check["unreadable"][:3])
-        issues.append(Issue(
-            "INVALID_SMILES", sev,
-            f"{len(bad)} of {len(df)} ligand entries could not be read as a "
-            f"structure ({detail}).",
-            f"These rows are dropped, and their ligands will be missing from "
-            f"every model. Fix them in the file and upload again. First few — "
-            f"{examples}.",
-            column=lig, rows=bad))
-    summary["n_valid_ligands"] = int(sum(c is not None for c in canon))
-
-    # Salts and counterions: a likely cause of a ligand later being reported as
-    # absent from the descriptor library when it is present as the free base.
-    frags = chem.fragment_report([c for c in canon if c])
-    if frags["n_multi_fragment"]:
-        summary["fragments"] = frags
-        issues.append(Issue(
-            "MULTI_FRAGMENT_LIGAND", "warning",
-            f"{frags['n_multi_fragment']} ligand(s) describe more than one "
-            f"disconnected species — usually a salt or counterion.",
-            "The descriptor library almost certainly stores the free ligand, so "
-            "these will be reported as having no descriptors. Strip the "
-            "counterion in your file, or use chem.largest_fragment().",
-            column=lig))
+    # and "impossible valence" call for different corrections. Skipped entirely
+    # under a name key: there is no structure to parse, and running these anyway
+    # produced two BLOCKING errors on every benchmark file - "29 of 29 ligand
+    # entries could not be read as a structure" and "only 0 rows have both a
+    # valid ligand and an ee value". Both true about SMILES parsing, both the
+    # wrong question.
+    if canon is None:
+        check = chem.validate_smiles_column(raw, lig)
+        canon = check["canonical"]
+        summary["smiles_check"] = {k: v for k, v in check.items()
+                                   if k != "canonical"}
+        _smiles_issues(df, lig, check, canon, issues, summary)
 
     ser = pd.Series(canon)
     dup_mask = ser.duplicated(keep=False) & ser.notna()
     if dup_mask.any():
         issues.append(Issue(
             "DUPLICATE_LIGANDS", "warning",
-            f"{int(dup_mask.sum())} rows share a structure with another row "
-            f"({ser[dup_mask].nunique()} distinct duplicated ligands).",
+            f"{int(dup_mask.sum())} rows share "
+            f"{'a structure' if id_kind == 'smiles' else 'an identifier'} with "
+            f"another row ({ser[dup_mask].nunique()} distinct duplicated "
+            f"ligands).",
             "Replicates are averaged unless you say otherwise on the next screen.",
             column=lig, rows=[i + 2 for i in np.flatnonzero(dup_mask.to_numpy())]))
     summary["n_unique_ligands"] = int(ser.dropna().nunique())
+    summary["n_valid_ligands"] = int(sum(c is not None for c in canon))
 
     # -- outcomes ----------------------------------------------------------- #
     if not outcomes:
@@ -569,6 +654,14 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
     for kind in OUTCOME_KINDS:
         if mapping.get(kind):
             out[kind] = pd.to_numeric(df[mapping[kind]], errors="coerce")
+    # Copied straight through under its own name. Note what is deliberately NOT
+    # done: no ΔΔG‡ is derived from it. `ee` is a bounded percentage and the
+    # transform is written for that; a barrier in kcal/mol or a rate constant is
+    # already the quantity the descriptors act on.
+    if mapping.get(GENERIC_OUTCOME):
+        out[GENERIC_OUTCOME] = pd.to_numeric(
+            df[mapping[GENERIC_OUTCOME]], errors="coerce")
+        report["generic_outcome_column"] = mapping[GENERIC_OUTCOME]
     for col in (mapping.get("reference", []) + mapping.get("notes", [])
                 + mapping.get("group", [])):
         if col in df.columns:
@@ -604,7 +697,7 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
             out["ligand_input"].tolist(), id_kind)
     out = out[~dropped].copy()
 
-    numeric = [k for k in OUTCOME_KINDS if k in out.columns]
+    numeric = [k for k in (*OUTCOME_KINDS, GENERIC_OUTCOME) if k in out.columns]
     if replicate_policy in ("mean", "median") and numeric:
         agg = {c: (replicate_policy if c in numeric else "first")
                for c in out.columns if c != "ligand_smiles"}

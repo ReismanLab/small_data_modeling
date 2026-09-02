@@ -53,6 +53,10 @@ const OUTCOME_LABELS = {
   ee: "ee (%)",
   yield: "yield (%)",
   ddg: "\u0394\u0394G\u2021 (kcal/mol)",
+  // A target that is neither ee nor yield - a free energy, a barrier, a rate, a
+  // quantum yield - modelled as itself with no transformation. Every published
+  // benchmark target is of this kind.
+  outcome: "your target column, as measured",
 };
 const outcomeLabel = (o) => OUTCOME_LABELS[o] || o || "outcome";
 const outcomeShort = (o) => (o === "ddg" ? "\u0394\u0394G\u2021" : o);
@@ -378,6 +382,10 @@ function StepData({ session, setSession, setError }) {
   const [busy, setBusy] = useState(false);
   const [map, setMap] = useState(session ? { ...session.mapping } : null);
   const [policy, setPolicy] = useState("mean");
+  // How ligands are identified, and which columns hold descriptors. Both start
+  // from detection; both are the chemist's to change.
+  const [idKind, setIdKind] = useState(null);
+  const [descCols, setDescCols] = useState([]);
   const [project, setProject] = useState("");
   const [renaming, setRenaming] = useState(false);
   const fileRef = useRef();
@@ -387,7 +395,13 @@ function StepData({ session, setSession, setError }) {
      longer exist. Keyed on the table hash: that is what changed. */
   const hash = session && session.table_hash;
   useEffect(() => {
-    if (session) setMap({ ...session.mapping });
+    if (!session) return;
+    setMap({ ...session.mapping });
+    setIdKind(session.identity_kind || "smiles");
+    // Deliberately NOT pre-ticked from the candidates: which numeric columns are
+    // descriptors and which are further measurements is the chemist's call, and
+    // on a BUNNY-style upload every one of them is a measurement.
+    setDescCols([...((session.mapping || {}).descriptor_columns || [])]);
   }, [session && session.session_id, hash]);
 
   const upload = async (file) => {
@@ -404,7 +418,8 @@ function StepData({ session, setSession, setError }) {
     setBusy(true); setError(null);
     try {
       setSession(await post(`/api/sessions/${session.session_id}/mapping`,
-        { ...map, replicate_policy: policy }));
+        { ...map, descriptor_columns: descCols,
+          identity_kind: idKind, replicate_policy: policy }));
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
 
@@ -496,9 +511,29 @@ function StepData({ session, setSession, setError }) {
         <p className="hint">These were detected from the file. Correct anything that is
           wrong, then confirm.</p>
         <div className="grid2">
-          {single("ligand", "Ligand structure (SMILES)", session.detected.evidence.ligand)}
+          {single("ligand", idKind === "name" ? "Ligand identifier"
+                                               : "Ligand structure (SMILES)",
+                  session.detected.evidence.ligand)}
+          <div>
+            {/* Declared, not guessed. A table of identifiers read as SMILES
+                reports every ligand unreadable; a table of SMILES read as
+                identifiers splits one ligand written two ways into two. */}
+            <label className="field">How to identify a ligand</label>
+            <select value={idKind || "smiles"}
+                    onChange={e => setIdKind(e.target.value)}>
+              <option value="smiles">by structure (SMILES)</option>
+              <option value="name">by identifier, as exact text</option>
+            </select>
+          </div>
           {single("ee", "Enantiomeric excess", session.detected.evidence.ee)}
           {single("yield", "Yield", session.detected.evidence.yield)}
+          {/* Offered whenever detection found one, because for a file with no ee
+              and no yield this is the ONLY way to name a target. Modelled as
+              itself: mapping a ddG column into the ee slot made the app read it
+              as a percentage and derive a meaningless ΔΔG‡ from it. */}
+          {(session.detected.candidates.outcome_other || []).length > 0 &&
+            single("outcome", "Other target (modelled as measured)",
+                   session.detected.evidence.outcome)}
           {single("ligand_name", "Ligand name or code (optional)")}
           <div>
             <label className="field">Repeated ligands</label>
@@ -517,7 +552,100 @@ function StepData({ session, setSession, setError }) {
             {[...(session.detected.reference || []),
               ...(session.detected.notes || [])].join(", ")}
           </p>}
+
+        {/* What identifying by name costs. Named here rather than discovered
+            later as a missing feature or, worse, as a check that silently never
+            ran. The list comes from the backend's single capability table. */}
+        {idKind === "name" && session.identity &&
+          <div className="issue warning" style={{ marginTop: 12 }}>
+            <b>Ligands will be matched on their identifier, as exact text.</b>
+            <div className="fix">
+              Trimmed of whitespace and case-folded, so <code>L9</code> and
+              {" "}<code>l9</code> are one ligand &mdash; but <code>L9</code> and
+              {" "}<code>L-9</code> are not, because guessing that a hyphen is
+              noise would be text-matching chemistry. Nothing chemical can be
+              inferred from a name, so these are unavailable:
+              <ul style={{ margin: "6px 0 0 0" }}>
+                {(session.identity.unavailable || []).map(u =>
+                  <li key={u.capability}><b>{u.capability.replace(/_/g, " ")}</b>
+                    {" "}&mdash; {u.why}</li>)}
+              </ul>
+            </div>
+          </div>}
+        {session.clean && (session.clean.identity_collisions || {}).note &&
+          <div className="issue warning" style={{ marginTop: 12 }}>
+            <b>{session.clean.identity_collisions.note}</b>
+            <div className="fix">
+              {Object.entries(session.clean.identity_collisions.merged || {})
+                .slice(0, 8).map(([k, vs]) =>
+                  <div key={k}>
+                    {vs.map((v, i) => <React.Fragment key={v}>
+                      {i > 0 && ", "}<code>{v}</code></React.Fragment>)}
+                    {" "}&rarr; one ligand</div>)}
+            </div>
+          </div>}
       </div>
+
+      {/* Descriptors that are already columns of the spreadsheet. This is a real
+          chemist workflow - arguably commoner than owning a curated library -
+          and it is the only way the published benchmark sets can be opened,
+          since none of them carries a structure column. */}
+      {(session.detected.candidates.descriptor_columns || []).length > 0 &&
+        <div className="card">
+          <h2>Descriptors already in this file</h2>
+          <p className="hint">
+            {(session.detected.candidates.descriptor_columns || []).length} numeric
+            column{(session.detected.candidates.descriptor_columns || []).length === 1
+              ? " looks" : "s look"} like descriptors rather than measurements.
+            Tick the ones to model with, and then you do not need a descriptor
+            database at all &mdash; the two are mutually exclusive, because a
+            library column is looked up by ligand identity while a file column is
+            read off the row. Leave them all unticked to use a database instead.
+          </p>
+          {(session.detected.candidates
+              .descriptor_columns_excluded_as_possible_outcomes || []).length > 0 &&
+            <p className="hint"><b>Withheld, because they could be the outcome:</b>{" "}
+              {(session.detected.candidates
+                .descriptor_columns_excluded_as_possible_outcomes || [])
+                .map(c => <code key={c} style={{ marginRight: 6 }}>{c}</code>)}
+              &mdash; column detection runs before you pick a target, so offering
+              these would let an accepted default fit the outcome on itself. If
+              one of them really is a descriptor, add it below.
+            </p>}
+          <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+            {[...new Set([
+              ...(session.detected.candidates.descriptor_columns || []),
+              ...(session.detected.candidates
+                  .descriptor_columns_excluded_as_possible_outcomes || []),
+            ])].map(c => {
+              const on = descCols.includes(c);
+              const withheld = (session.detected.candidates
+                .descriptor_columns_excluded_as_possible_outcomes || []).includes(c);
+              return (
+                <button key={c} type="button"
+                        className={on ? "pick on" : "pick"}
+                        style={{ padding: "4px 10px" }}
+                        title={withheld ? "This could be your outcome column - "
+                                        + "tick it only if it is really a descriptor."
+                                        : ""}
+                        onClick={() => setDescCols(on
+                          ? descCols.filter(x => x !== c)
+                          : [...descCols, c])}>
+                  {c}{withheld && <span className="muted"> (outcome?)</span>}
+                </button>);
+            })}
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button className="ghost" type="button"
+                    onClick={() => setDescCols(
+                      [...(session.detected.candidates.descriptor_columns || [])])}>
+              Tick all {(session.detected.candidates.descriptor_columns || []).length}
+            </button>
+            <button className="ghost" type="button"
+                    onClick={() => setDescCols([])}>Clear</button>
+            <span className="muted">{descCols.length} chosen</span>
+          </div>
+        </div>}
 
       <div className="card">
         <h2>Checks</h2>
@@ -862,6 +990,10 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
                         spec, setSpec }) {
   const [sets, setSets] = useState([]);
   const [cov, setCov] = useState(null);
+  // Descriptors the chemist chose from their own file on the Data step. Read
+  // from the SESSION's confirmed mapping, not from local state, so it is the
+  // list the run will actually use.
+  const inFile = ((session && session.mapping) || {}).descriptor_columns || [];
   // One exclusive choice, not two booleans: "ligands" drops the ligands with a
   // gap, "columns" drops the descriptors with a gap and keeps the ligands,
   // "keep" keeps both and median-fills. Two booleans would allow a state whose
@@ -988,6 +1120,37 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
           <ConnectStore setError={setError}
             onDone={() => { setCov(null); loadSets(); }} />
         </div>
+        {/* This whole step is optional when the descriptors are columns of the
+            uploaded file. Without saying so, a chemist who ticked their own
+            columns on the Data step is stuck here being asked to pick a
+            database they do not need. */}
+        {inFile.length > 0 &&
+          <div className="issue info" style={{ marginTop: 12 }}>
+            <b>You do not need a database for this run.</b>
+            <div className="fix">
+              You chose {inFile.length} descriptor column
+              {inFile.length === 1 ? "" : "s"} from your own file on the Data
+              step ({inFile.slice(0, 6).join(", ")}
+              {inFile.length > 6 ? ", ..." : ""}), and the two sources are
+              mutually exclusive &mdash; a library column is looked up by ligand
+              identity while a file column is read off the row, so one matrix
+              holding both would mix two provenance chains. Skip straight to
+              Workflows, or clear your columns on the Data step to use a database
+              instead.
+              <div className="row" style={{ marginTop: 8 }}>
+                {/* `() =>`, not a bare `onClick={goNext}`: goNext takes
+                    (drop, dropCols), so passing it directly hands it the click
+                    event as `drop`. That React event then went into state and
+                    into the run body, where JSON.stringify hit its circular
+                    `window` reference and blanked the whole page. */}
+                <button className="primary" type="button"
+                        onClick={() => goNext(drop, dropCols)}>
+                  Continue with my own {inFile.length} descriptor
+                  {inFile.length === 1 ? "" : "s"}
+                </button>
+              </div>
+            </div>
+          </div>}
       </div>
 
       {batch && <div className="card"><BatchReport r={batch} /></div>}
@@ -1530,6 +1693,10 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
                         dropCols, goNext }) {
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
 
+  // How this session identifies a ligand. Read from the session, because it
+  // decides which splits can run at all.
+  const idKind = (session && session.identity_kind) || "smiles";
+
   const toggleList = (key, value) => {
     const cur = spec[key] || [];
     setSpec({ ...spec, [key]: cur.includes(value) ? cur.filter(v => v !== value)
@@ -1697,16 +1864,25 @@ function StepWorkflows({ catalog, spec, setSpec, session, featureSets, drop,
           chose above is applied to every one of these that can act on it. Whole
           ligands move together, so the fraction is a target rather than a
           guarantee, and each run records the fraction it actually achieved.</p>
-        {catalog.splits.map(s => (
+        {catalog.splits.map(s => {
+          // A split that needs a structure cannot run on an identifier-keyed
+          // table. `pipeline` refuses it anyway, but a run that dies mid-way is
+          // a worse way to learn that than a disabled option saying why.
+          const blocked = s.needs_identity && s.needs_identity !== idKind;
+          return (
           <React.Fragment key={s.key}>
-            <Pick on={spec.splits.includes(s.key)} label={s.label}
+            <Pick on={spec.splits.includes(s.key) && !blocked} label={s.label}
                   desc={s.description}
-                  meta={holdOutMeta(s, spec.test_size)}
-                  onClick={() => toggleList("splits", s.key)} />
+                  disabled={blocked}
+                  meta={blocked
+                    ? "unavailable - needs ligand structures, and this table is "
+                      + "identified by name"
+                    : holdOutMeta(s, spec.test_size)}
+                  onClick={() => { if (!blocked) toggleList("splits", s.key); }} />
             {s.key === "leave_group_out" && spec.splits.includes(s.key) &&
               <GroupColumnPicker session={session} spec={spec} setSpec={setSpec} />}
-          </React.Fragment>
-        ))}
+          </React.Fragment>);
+        })}
         {spec.test_size === 0 && <div className="issue warning"
                                        style={{ marginTop: 8 }}>
           <b>No hold-out: every molecule is used for training.</b>
@@ -1972,6 +2148,14 @@ function toRunSpec(spec, featureSets, drop, dropCols) {
     n_validated: spec.n_validated, n_permutations: spec.n_permutations,
     thresholds: spec.thresholds, use_cache: spec.use_cache,
     max_descriptors: spec.max_descriptors ?? null,
+    // The number the train/validation loop DECIDES by. R2 is reported whatever
+    // this is; see the METRICS registry for what it does and does not change.
+    metric: spec.metric || "rmse",
+    // `descriptor_columns`, `identity_kind` and `file_sha256_16` are deliberately
+    // NOT sent: `main._session_identity` fills them from the session, for the
+    // same reason `project_name` is read there - they are facts about the upload,
+    // and a client sending the wrong ones would model different numbers than the
+    // Data step showed.
   };
 }
 
@@ -4273,7 +4457,11 @@ function App() {
   }, [session]);
 
   const ready = !!(session && session.clean);
-  const configured = ready && featureSets.length > 0;
+  // Descriptors come from a database OR from the chemist's own columns. Requiring
+  // a ticked database left the Run step permanently unreachable for an in-file
+  // run - the plan was complete and the gate said "nothing to run yet".
+  const inFileCols = ((session && session.mapping) || {}).descriptor_columns || [];
+  const configured = ready && (featureSets.length > 0 || inFileCols.length > 0);
   // Step 4 must not be reachable with an empty plan: the backend would fill in
   // its own defaults and the manifest would record choices nobody made.
   const planned = configured && spec.models.length > 0 &&
