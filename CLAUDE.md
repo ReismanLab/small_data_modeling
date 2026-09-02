@@ -157,6 +157,36 @@ though it had independently chosen 5 descriptors. It is overridable per run
 (`spec["max_descriptors"]`, blank in the interface = the default), and raising it
 above the guard is recorded and flagged rather than applied quietly.
 
+**The hold-out fraction is one run-level decision, 80/20 by default, and three of
+the seven splits cannot act on it.** It used to live only in each split's registry
+`params`, and `expandWorkflows` sent `split_params: {}` for everything, so the
+fraction was whatever the registry default happened to be and there was no way to
+change it — the same trap as the group column and the chemist's descriptor list
+before them. It is now `spec["test_size"]`, cleaned by
+`workflows.clean_test_size` (refused outside 0.05–0.5, since a hold-out of 90%
+leaves two training rows) and injected by `pipeline.run` through
+`workflows.apply_test_size`, with `setdefault`, so an explicit per-split value
+still wins. Which splits can follow it is `SPLITS[...]["honours_test_size"]`:
+
+| | follows the fraction |
+|---|---|
+| `random`, `y_equidistant`, `stratified_outcome` | yes — as a target |
+| `scaffold`, `cluster` | approximately: whole scaffolds and clusters move together |
+| `kennard_stone` | approximately: it rounds a *molecule* count, and rows follow |
+| `leave_group_out` | **no** — the held-out group decides the size |
+| `all_train` | **no** — there is no hold-out |
+
+A split that cannot follow it is **not given the parameter**, because a parameter
+recorded but never acted on is worse than an absent one: the manifest would say
+0.2 for a split that held out a third. Even where it is followed it is a target
+and not a guarantee — whole ligands move together and the training set is never
+left below 5 rows — so **every split records `requested_test_size`,
+`achieved_test_fraction` and a `test_size_note` when the two differ by more than
+two points**, and `results["hold_out"]` collects them per workflow for the
+interface to state. Verified on 17 real ligands: 70/30 gave 12 train / 5 test
+(0.294) for `random` and `y_equidistant`, and `all_train` recorded 0 of 17 with
+the reason.
+
 **The hold-out split and the train/validation split are different objects, and
 the second was the neglected one.** The hold-out is the outer split, configured
 per workflow, grouped by ligand. The train/validation split is the *inner* loop:
@@ -209,6 +239,39 @@ shifts the starting offset. `stratified_outcome` bins ligands and samples at
 random inside each bin: approximately even coverage, a different partition for
 every seed. They were being conflated in conversation; the code now labels the
 binned one "Binned by outcome, random within each bin" and points at the other.
+
+**Kennard-Stone is the interpolation split, and it is the opposite of the
+scaffold one.** A maximin greedy walk: start from the two furthest-apart
+molecules, then repeatedly add the one whose *nearest* already-chosen neighbour
+is furthest away. Any prefix is therefore a maximally spread subset, which is
+what lets one function serve every hold-out fraction, and it is
+**deterministic** — `np.argmax` takes the first maximum, so there is no seed and
+no tie-breaking randomness. Three things about it are load-bearing.
+
+- **It standardises first, inside the algorithm.** Euclidean distance on raw
+  descriptors is decided by whichever column carries the largest units — the
+  same argument that marks ridge, kNN and a Gaussian process `needs_scaling`.
+  Here it is not a preprocessing *choice*, it is part of the method, so
+  `_standardised_by_molecule` does it and `record["standardised"]` says so.
+- **It walks molecules, not rows.** Replicate rows sit at distance zero from
+  each other, so a row-wise walk spends its first picks on duplicates. Measured
+  on a 12-molecule × 2-row table: 9 train / 3 test molecules, 18/6 rows,
+  achieved fraction exactly 0.25, no molecule on both sides.
+- **The hold-out is *inside* the training coverage**, which is the whole point
+  and is also the thing a chemist could misread. It measures interpolation among
+  the ligands you have, not extrapolation to new families — that is what
+  `scaffold` asks. Asserted numerically rather than described: held-out
+  molecules sat 1.367 from their nearest training molecule against 2.473 for
+  training molecules from theirs. It does see the descriptor values of the
+  molecules it holds out, which is inherent to a design-space method, but never
+  the outcome, so it cannot manufacture a correlation.
+
+The three "approximate" splits used to share one hard-coded phrase for why the
+fraction was missed — "whole groups move together" — written for the scaffold
+split and simply false of Kennard-Stone, which rounds a molecule count and has
+no groups. Each registry entry now carries its own `test_size_note`, read by
+both `make_split`'s achieved-fraction note and the interface's `holdOutMeta`, so
+the two cannot drift.
 
 **Cross-validation is nested, and it has to be.** Feature selection and
 preprocessing are refitted inside every fold (`pipeline.fold_prepare` →
@@ -290,6 +353,459 @@ count falls **512 → 125 → 64 → 38 → 13** as |r| tightens from 1.0 to 0.5
 "because that is the convention" is picking a descriptor count blind. The
 interface plots that curve (`prefilter.curve`, 0.03 s over 512 descriptors) with
 the current threshold marked.
+
+**That plot and its control used to disagree, twice over, and both halves were
+real.** The x axis was `1 - threshold` ("independence required") while the slider
+beside it read the threshold, so *raising* |r| moved the marker **left**; and the
+curve was sampled every 0.025 while the slider stepped 0.005, so the marker fell
+between two grid points while the count in the box next to it was computed at the
+exact threshold — the two differed by a few descriptors for no reason a reader
+could recover. `interactive.prefilter_curve` now plots |r| directly, keeping the
+independence figure in the hover, and `prefilter.curve(include=...)` puts the
+chosen threshold on the grid exactly, so the marker sits **on** the curve and its
+count is the count in the box (verified: 48 = 48 at |r| = 0.873 on
+`bunny_free_ligand`). One number, one direction, three places. **The plot is also
+an input**: a `CustomJS` tap handler dispatches `prefilter-threshold` on `window`
+with the x coordinate and the panel listens for it, because Bokeh is embedded as
+a script fragment and there is no Python callback to hook. The same panel has a
+number box. All three routes go through one `choose()` in the panel, so they
+cannot drift apart again; when the shown count is for a different threshold from
+the control, the panel says so rather than showing both silently.
+
+**Scaling is not optional for the models that need it, and the run refuses the
+one combination that would skip it.** Every preprocessing recipe z-scores except
+`raw` ("No preprocessing"), and the scaling is fitted on each fold's training rows
+only, so the question was never *whether* to scale but what happens when `raw` is
+paired with a model that needs it. `MODELS[...]["needs_scaling"]` marks the seven
+that do — ridge, LASSO, elastic net, PLS, kNN, SVR, Gaussian process — because a
+penalty, a distance or a kernel is computed on the descriptor values as they
+stand: unscaled ridge penalises a descriptor measured in thousands essentially not
+at all, and unscaled kNN lets the largest-valued column choose the neighbours.
+That is a **different model**, not a worse-conditioned one, so
+`pipeline.run` raises rather than scoring it, and the Workflows step disables the
+run and names the pair. `ols` and the tree models are marked `False` and are
+genuinely unaffected: least squares is equivariant under a linear rescaling of a
+column, and trees split on order.
+
+Scaling is deliberately **not** wrapped around the estimator per model (an
+`sklearn.pipeline.Pipeline` would be leak-free and automatic) because
+`modeling.py` reads `getattr(est, "coef_", None)`, and wrapping it returns `None`
+— the published equation is the point of the linear models here. `recipe_scales`
+reads the recipe's *steps* rather than a flag, so a recipe added later cannot
+claim to scale without a scaling step.
+
+**`correlation_top_k` is feature selection, not preprocessing, and the deciding
+property is that it reads the outcome.** It ranks descriptors one at a time and
+cuts, which is the shape of a preprocessing filter, and the `prescreen_to` inside
+the stepwise selector is the same operation. But an unsupervised step may be
+fitted once over the whole table — that is exactly the argument that licenses
+`prefilter.py` and the unsupervised preprocessing inside `validity.y_randomisation`
+— while a step that looks at ee or yield must be refitted inside every fold or the
+score measures the search. Fitted outside the folds it lifted the CV R² of a
+**shuffled** outcome to a median of **+0.66**. So it stays in `SELECTORS`, and each
+selector now carries `kind` (`filter` ranks singly, `wrapper` searches
+combinations judged by the model) and `supervised`, which the interface shows.
+`test_top_k_by_correlation_is_a_supervised_selector_not_preprocessing` also
+asserts that every `PREPROCESSING` step is one of `drop_constant`,
+`drop_correlated`, `scale` — all unsupervised — so moving it across would fail
+loudly.
+
+**Ligand grouping is now verified, not asserted — and three paths were row-wise.**
+`make_split` wrote `record["grouped_by_ligand"] = True` as a **literal** in five of
+the seven strategies; only `leave_group_out` computed it. So nothing checked, and
+the interface's own "not grouped by ligand" warning — which fires on `False` — was
+**structurally unreachable**. `workflows.check_grouping` now computes the
+intersection for every strategy; a shared ligand **raises** everywhere except
+`leave_group_out`, where it is the question being asked and keeps its warning.
+`grouping["inner_cv_grouped_by_ligand"]` comes from `cv_folds`' returned flag
+rather than a literal.
+
+This was not hypothetical. `run-20260828-160632` ran with
+`replicate_policy: "none"` — **30 rows for 17 ligands** — so grouping was
+load-bearing on the data being modelled, and three places ignored it:
+
+- **`cobra.extrapolate`** took no `groups` and ranked *rows*, so with replicates
+  kept it held out one row of a ligand and fitted on its twin. Now holds out whole
+  ligands; `held_out_index` is recorded so the invariant is checkable afterwards.
+- **`cobra.optimisation_cycles`** drew bags of rows and appended rows to the
+  training set. Now bags whole ligands.
+- **`sparse_mlr.press_r2`** is leave-one-out Q² in closed form from the hat matrix,
+  and leverage is a property of a *row* — it cannot be given a group. So the
+  bidirectional stepwise search ranked every subset by an inflated Q². This one is
+  **refused rather than substituted** (`pipeline.check_selector_grouping`): a
+  criterion that quietly means something other than its name is worse than one that
+  stops and names the fix.
+
+The run also warns up front when rows outnumber ligands, instead of leaving it to
+one model's card.
+
+**COBRA's "best ligands" means the largest |outcome|, and it did not.**
+`extrapolate` used `argsort(y)[-k:]` and `battery` hard-coded `direction="top"`, so
+on Case Study I's ΔΔG‡ (−1.26 … +1.04, 13 ligands, fraction 0.1 → k = 1) it held
+out **+1.04 and trained on −1.26** — the most selective ligand in the set was in
+the training data of the test that exists to ask whether the model can reach it.
+`optimisation_cycles` was worse in a subtler way: `threshold = cutoff *
+y[train].max()` **inverts** once the best-so-far is negative (0.8 × −0.30 = −0.24,
+*stricter* than the best ligand ever measured, so nothing qualifies), and on an
+outcome straddling zero "80% of the best" interpolates the bar toward ΔΔG‡ = 0 —
+which is *racemic*, the worst possible catalyst, not a mediocre one.
+
+Nothing told COBRA what `y` meant: `ingest.OUTCOME_KINDS` is a membership tuple
+with no metadata. `ingest.OUTCOME_OBJECTIVE` now carries it — `magnitude` for `ee`
+and `ddg`, `higher` for `yield` — and `pipeline` passes it to both battery call
+sites. Verified on the real run: `objective: magnitude`, and extrapolation held out
+the two most selective ligands (−1.45, −1.53) against a training range topping out
+at +0.29.
+
+**Two cross-validation numbers were computed over different row sets.**
+`cv_scores` took `sst` over **every** training row while `sse` covered only the
+rows that received an out-of-fold prediction — and `cv_folds` drops a fold whose
+training side has fewer than two rows, leaving those rows unscored. R² was
+inflated, in one direction only. `modeling.pooled_r2` now takes both sums over the
+same rows and records `n_scored` when it falls short. Reaching that state needs a
+degenerate fold, so it was latent rather than live; the named function exists
+because the arithmetic deserved a test rather than a comment. In the same place:
+`cv["rmse"]` came from the **first repeat only** while `cv["r2"]` was the
+multi-repeat mean, so a single-assignment error sat beside a many-assignment R².
+
+**The fold count reported was not the fold count that ran.** `choose_cv` is asked
+about every ligand in the table; `cv_folds` then clamps `k = min(n_folds,
+len(uniq))` over the ligands left **after the hold-out**. Verified:
+`cross_validation.folds` 17, every model's `cv.folds` 14. Resolved per workflow
+now, with `folds_that_ran` collecting the distinct values and the banner naming
+both. Related, same run: `dataset.n_ligands` read **30** — it was `len(y)`, the row
+count — so `n_rows` and `n_ligands` are both recorded under their own names.
+
+**The train/validation control always worked; two things around it did not.**
+`choose_cv` honours an explicit value — the `requested` branch returns before the
+≤25-ligand rule, and across 115 runs on disk there is not one case of `cv_folds`
+set and leave-one-out delivered. What was wrong: the interface sent **`0`** for
+"leave one ligand out", which landed in the same bucket as `None`/`""`/`"auto"` and
+was read as *decide for me*. Below 26 ligands that is invisible; at 26 and above an
+explicit request for leave-one-out silently returned 5-fold. The sentinel is now
+`modeling.LOO_REQUEST = "loo"` (and `0` is still honoured, for saved specs), the
+clamp is recorded rather than applied quietly, and the **Workflows step states the
+resolved protocol before the run** — ligand count, hold-out, training ligands,
+folds — so the automatic choice is not a surprise discovered on the results page.
+
+**"Nothing to swap" named the wrong cause.** The note fired whenever
+`n_candidates_total == 0` and always blamed a recipe that pruned nothing. On
+`run-20260828-160632` the recipe had pruned **340** columns and 94 of the 172
+survivors had a twin — the selector had simply chosen two descriptors that were
+never the survivor of a correlated pair. Two causes now, distinguished by
+`nothing_to_swap_because` and reported with the numbers, because zero twins is a
+property of the descriptors *this model* chose, not of the recipe.
+`min_gain_required`, `criterion_noise_std` and `min_gain_reason` are shown too —
+all three were computed and none displayed, and they are the answer to "it tried 90
+swaps and kept none".
+
+**Three exclusive things to do about a missing descriptor, not two.**
+`drop_incomplete` lost the *ligands*; the only alternative was median-filling.
+`spec["drop_incomplete_columns"]` drops the *descriptors* with a gap and keeps every
+ligand, applied **before** the row mask so the ligands it rescues count as
+complete. On BUNNY the commonest gap is the 48 handed octant/quadrant columns
+blanked for a mirror-resolved ligand, so dropping 4 of 17 ligands to protect 48 of
+515 columns was the wrong trade and there was no way to make the other one.
+Measured on 20 ligands with 6 mirror-resolved: **14 ligands / 512 descriptors**
+against **20 ligands / 464 descriptors**, or 20/512 with 288 filled values.
+
+It is part of the **cache key** (`drop_cols` in the `build_feature_matrix` memo
+params) because the two policies build genuinely different matrices from the same
+ligands. `features.build_matrix(keep_columns=...)` pins the list for a *saved*
+model, which fixed a second thing: a candidate whose only gaps were in columns the
+model never used was being discarded for a gap that could not affect it.
+
+The percentages come from the boolean NaN matrix, not from `blank_columns` —
+`coverage_for` `continue`s for an absent ligand *before* the gap scan, so an absent
+ligand contributes to no column count and an overall figure derived from those
+counts under-reports badly. Absent and partial cells are reported apart because
+they need different remedies.
+
+**Collinearity inside a finished model is reported as numbers**
+(`collinearity.py`, `GET /api/runs/{id}/collinearity`). The signed-r heat map
+already existed but sat behind a `<select>`, and it read
+`artifacts/descriptor_matrix.csv` — raw, all rows including the hold-out, with an
+`if c in X.columns` filter that silently omitted a swapped-in twin. The new check
+computes on the **training rows of the matrix the model was fitted on**, via
+`rebuild_model_matrix`, and refuses loudly if a feature cannot be rebuilt. Two
+numbers, because neither answers the other:
+
+- **pairwise R²** against `sparse_mlr.MAX_INTRA_MODEL_R2 = 0.5` — the limit the
+  stepwise search already enforces, so a model is judged by the rule that built it
+- **VIF**, which catches one descriptor predicted by the others *together*. A model
+  can have every pair below 0.35 and a VIF of 84; that is exactly when the
+  coefficients must not be read as separate physical effects, and no pairwise
+  number can show it. The verdict names that case (`inflated`) separately from
+  ordinary pairwise overlap (`collinear`).
+
+On a real 5-descriptor ridge model: 4 pairs over 0.5, worst 0.77, max VIF 9.0.
+
+**The results table's R² is now the model the verdict describes.**
+`model["cv_r2"]` **is** the post-refinement value — `out = {**cand, **out}` lets
+`refine_model`'s fresh `evaluate` win — and `validity.assess`, the sort key and
+`best_cv_r2` all read it. The table deliberately displayed
+`cv_r2_nested_before_refinement` instead, so the R² shown and the verdict beside it
+described **different models**. The refined figure is the headline now, marked `*`
+as an optimum, with **CV R² (before swaps)** in the next column. The caveat stands:
+`cv_r2_after` is the maximum of many correlated estimates, and the hold-out plus
+the p-value are what settle it.
+
+**A descriptor cell needs a `min-width`, not only a `max-width`.** Every
+`table.grid td` is `white-space: nowrap; max-width: 260px; overflow: hidden;
+text-overflow: ellipsis`, and under `table-layout: auto` that ellipsis never fires:
+the cell widens instead and pushes the right-hand columns out of the window. `td.wrap`
+sets `white-space: normal` with one descriptor per line — but a max-width alone let
+the other seventeen columns squeeze the cell to 91px, wrapping every name over three
+lines. Measured: the longest real BUNNY name needs **247px** including padding, so
+`min-width: 260px`.
+
+**An "untested" model can be settled afterwards**
+(`pipeline.validate_on_demand`, `POST /api/runs/{run_id}/validate`).
+`spec["n_validated"]` (5) tests only the first few kept models by index in the
+sorted loop; everything past it gets `y_randomisation = None`, which `assess` turns
+into the verdict `untested` — deliberately ranked *below* `pass`, because nobody
+testing it is not the same as it passing. Three things here are **not** a mirror of
+the COBRA on-demand path:
+
+- **The null must search `Xp_aug`, not `Xp`.** The test redoes the whole descriptor
+  selection on every shuffle, so it needs the pool the run searched.
+  `rebuild_model_matrix` re-adds only the twins *this model's* feature list names,
+  which is right for COBRA and wrong here. Measured on a real model: **87 columns
+  against 249** — the null would have had a third of the search space, and so an
+  optimistically small p-value. `rebuild_model_matrix` now returns both.
+- **`rank` is verdict-first**, so one new p-value can reorder every row.
+  `pipeline.rerank` re-applies the run's own key and refreshes the manifest
+  summary; `ResultsTable`'s `onRefresh` prop — declared and never passed — is now
+  wired to `reload`.
+- **The null can collapse.** Every permutation failing gives `p_value: None` and
+  the verdict stays `untested`; that result is still written, with its note,
+  because "ran and could not be scored" is a different fact from "not run".
+
+Both on-demand paths now take a per-run lock and re-read `results.json` under it:
+two overlapping writes would lose one result, and the validation path rewrites
+`rank` on every row. Verified: the on-demand p-value reproduced the eager one
+exactly (0.0323, null mean 0.0869) for the same model.
+
+**Screening starts from the data, and lists every model — saved or not**
+(`catalogue.py`, `GET /api/screening/origins`, `POST /api/screening/models`).
+It used to be a flat list of `Pick` cards over saved models only, with no way to
+ask "what has been modelled on this file".
+
+**An origin is the file's own hash** (`catalogue.origin_key` → `file.sha256_16`),
+never the project name and never the session id. The project name is free text and
+editable, and `sessions.py` says outright that two projects may share one; the
+session id is exact but too narrow — each upload of the same file mints a new one,
+and one file here spans **55 sessions under three different filenames**. Runs join
+to an origin through `spec.session_id`, and a run whose session is gone lands in an
+`unknown` bucket rather than being dropped.
+
+Within an origin, the run's `dataset.table_hash` is the badge of *comparability*:
+it hashes the modelling subset, so it collapses across re-uploads and differs when
+the outcome or the row filter differ. The table says so when more than one appears.
+**Outcome is part of the filter, not a column** — CV R² for an `ee` model and a
+`ddg` model are not comparable, and the table is ranked by CV R².
+
+The list is **exhaustive** — no top-N, because a ranking over a truncated list is a
+claim about a sample. Measured: 76 models for one file and database, 813 unfiltered,
+in 0.2 s. Three widenings made it possible, each a few lines of fields that were
+already on disk and simply dropped by a projection: `store.list_saved`
+(+`candidate_id`, `session_id`, `table_hash`, `performance.test`, `workflow.split`),
+`pipeline.list_runs` (+`session_id`, `table_hash`, `n_rows`, `n_ligands`),
+`sessions.list_sessions` (+`file_sha256_16`, `table_hash`).
+
+**Screening no longer needs the model saved first.** `store.predict` was split into
+`_predict_with(bundle, meta, ligands)` plus two wrappers; `store.bundle_from_run`
+refits the estimator from `rebuild_model_matrix`, which is four lines on top of what
+`store.save` already did. Verified identical to the saved path over 60 candidates,
+and that is the invariant — an exhaustive table that offered rows it could not act
+on, or acted on with a *different* model, would be worse than the short list it
+replaced. The Excel export and the PCA map still need a saved folder, and the
+interface says so rather than failing.
+
+**Sorting is new; there was no clickable `<th>` anywhere in the codebase.**
+`bySortKey` puts `null` **last in both directions** — most columns are legitimately
+absent (COBRA on some models, the permutation test on a few), and a comparator that
+lets direction reach the null branch fills the top of a descending sort with blanks.
+
+**A Bokeh hover with no `renderers` attaches to every glyph, and shows `???` on
+any whose source lacks the fields.** `prefilter_curve` drew the chosen-threshold
+marker from plain lists (`fig.scatter([chosen], [n_kept], ...)`), so Bokeh gave it
+a private source holding only `x`/`y` — and it is the glyph a reader is most likely
+to hover, being the threshold they just picked. `TOOLS` has no `hover`, so the two
+stacked boxes were one HoverTool emitting one tooltip per hit renderer. Fixed by
+naming the renderers and giving the marker a real `ColumnDataSource` with the same
+four columns. `parity` had the same latent defect on its 1:1 diagonal.
+
+**`projection` filtered NaN out of the candidates and not out of the measured
+block.** Safe while the descriptor list came from one model over its own
+databases; not once a projection unions several models' descriptors, because no
+molecule then carries every column. `np.linalg.svd` raises "SVD did not converge",
+which says nothing. Both blocks are filtered now, with
+`n_measured_omitted` and a note — on a real cross-database union, 4 of 17
+molecules are left off the map and it says which and why.
+
+**"test it" looked like it did nothing, and the cause was that the row moved.**
+`rank` is verdict-first, so a tested row that comes back `fail` is re-inserted at
+the bottom; the slot the user was watching then holds a different model whose cell
+still reads "test it", and the moved `<tr>` takes `document.activeElement` with it
+so the browser's scroll anchor is lost. Nothing calls `scrollTo` — the jump was an
+artefact of the keyed row move. `ValidateOnDemand` now reports where the row went,
+`ResultsTable` highlights it and scrolls it into view, and `reload` returns its
+promise so the spinner cannot clear while the table is still the old one. Also
+real, separately: `onRefresh` was **not passed** at the `ModelCard` site, so the
+detail page never refreshed after a test.
+
+**`samples_per_feature` was rows per descriptor, and it gates a verdict.**
+Labelled "ligands per descriptor" and checked against
+`min_samples_per_feature = 5.0`. Replicate rows carry **identical** descriptor
+vectors, so they add no degrees of freedom against overfitting — the figure was
+inflated by exactly the replication factor. On a 30-row / 17-molecule table with 4
+descriptors: **7.5 passes, the honest 4.25 fails.** It counts distinct molecules
+now, with `rows_per_feature` kept beside it. This is the only units error in the
+audit that changed a verdict rather than a caption, and it will move some existing
+models toward `fail`.
+
+**Molecules and rows, each under its own name.** The rule: a **molecule** is the
+counted entity — what is split, folded and held out. A **ligand** is what it is
+chemically — the library, the class, the identity. `features.coverage` and
+`build_matrix` are internally consistent *in rows* and every key is named
+`n_ligands*`, so the molecule counts were added alongside rather than renaming
+JSON that saved models read. Corrected in the interface: the Coverage header, the
+three gap options, the **≥ 8 gate** (8 rows of 4 molecules used to pass), the
+protocol preview (it counted rows, so it could promise 5-fold where the run does
+leave-one-molecule-out), the estimate screen, and the session list. Two latent
+traps closed while there: `n_ligands_if_dropping_columns` tested membership against
+a list **truncated to 200**, over-reporting survivors; and an unreadable input
+SMILES becomes a `None` key, which made `sorted()` on the incomplete set raise.
+
+**The stepwise selector no longer refuses replicates — it collapses them, weighted
+by n.** `press_r2` is leave-one-**row**-out from the hat matrix and leverage cannot
+be grouped. Replicate descriptor rows are **bit-identical** (verified on three real
+runs: 0 of 13 multi-row groups differed across all 512 columns), so collapsing to
+one row per molecule with the mean outcome and `w_i = n_i` makes the same closed
+form exactly leave-one-molecule-out. Verified to 1e-16 with **unequal** counts (13
+molecules × 2 rows, 4 × 1): the weighted collapsed fit reproduces the full-data OLS
+coefficients, and the closed-form Q² equals explicit leave-one-molecule-out
+refitting. `sparse_mlr` gained `w` through `_solve_with_leverage` / `press_r2` /
+`_press_from` / `score_subset` / `search`; `select_features` takes `groups`.
+
+Two honest caveats recorded with it. The Q² denominator is over the **molecule
+means**, so it excludes within-molecule scatter — that scatter is the measurement
+noise floor rather than model error, but it makes the number not comparable with a
+row-wise Q² on the same table. And the row-wise version is **not reliably
+optimistic**: measured over 40 synthetic problems it came out higher in 18 of 40.
+It is the wrong statistic, not an inflated one; the earlier note claiming inflation
+was wrong.
+
+**Selection has never seen hold-out data**, asked and answered:
+`select_features` has no parameter through which it could arrive, both call sites
+index by `tr` (`pool.iloc[tr]`, and `rows = _tr[a] ⊆ tr` inside the folds), and the
+stepwise branch passes no validation block, so `gap_penalty_applied` is `False`
+unconditionally — a fact that was true and is now written into the record.
+
+**A 100/0 hold-out is a real option.** `clean_test_size(0)` silently returned 0.2,
+so a request for no hold-out became an 80/20 one with no record; and a zero
+reaching `make_split` would still have held out one whole molecule, because every
+fraction branch computes `max(1, round(f * n))` — for `y_equidistant` the single
+most extreme molecule, for `scaffold`/`cluster` an entire arbitrary-size group.
+Zero now means zero for every strategy, with `no_hold_out` and a note. The
+downstream plumbing already handled an empty hold-out: `Xte`/`yte` become `None`
+and `validity.assess` reports the external check as `passed: None` rather than a
+failure.
+
+**The screening table's "duplicates" were not duplicates.** They differ by
+**hyperparameters**, which the table did not show: ridge α over {0.01 … 100} spans
+CV R² **0.076 → 0.430** with the same descriptors, the same split and the same
+folds; kNN's `n_neighbors`/`weights` spans 0.594 → 0.663. Averaging them would mix
+a barely-penalised model with a heavily-penalised one. So the columns were added —
+`hyperparameters_label`, the run's **code fingerprint** (a lasso model's CV R²
+stepped 0.840 → 0.836 → 0.783 → 0.779 across 39 runs while its hold-out numbers
+never moved, and the first step happened under the *same* git commit, so only the
+per-file hashes catch it), `labels` (the replicate fact, read from the manifest's
+`n_rows` vs `n_ligands`, never from mutable session state), and `fitted_on`.
+`collapse_repeats` is opt-in and **strict**: it groups only rows identical in model,
+hyperparameters, selection, preprocessing, descriptors, split, folds, table hash
+*and* code. On real data that merged 44 groups of 265 models, every one with zero
+spread — genuine re-runs and nothing else.
+
+**Screening refits on train + test before predicting**, which is standard practice
+and means the estimator that predicts is not the fit the scores describe. Handled
+rather than flagged: `equation`/`importances` are **recomputed** from the refit
+(copied from the run they would contradict the estimator in the same file —
+measured difference up to 0.068 on a real model), the train-only pair is kept as
+`equation_train_only`, `training_data.fitted_ligands` is what `in_training_set`
+reads so a held-out molecule is not reported as unseen, `train_ligands` keeps
+meaning the evaluation split, and `fitted_on` travels through `list_saved` into the
+screening row so a refitted model is never ranked against a train-only one. The
+caveat is stated on the screening result. `bundle_from_run` does the identical
+refit, so an unsaved model and a saved copy still predict identically — verified.
+
+**One verdict order, in `pipeline.VERDICT_ORDER`**, mirrored in `app.jsx`:
+pass ▸ untested ▸ borderline ▸ fail. "untested" is second on purpose — nobody
+having tested a model must not promote it above a tested pass, but it is not a
+measured failure. A plain string comparator sorted alphabetically, which put
+`borderline` first and `pass` third.
+
+**A union projection over several models' descriptors** —
+`POST /api/screening/projection`. `interactive.projection` needed no change; the
+work is reconciling several models, and three things are reported rather than
+swallowed: a model whose descriptors cannot be rebuilt, the measured molecules left
+off the map, and models fitted on different `table_hash` values. Beside it, the
+measured and predicted **distributions**, which immediately earned their place: on
+a real selection the models predicted down to **−18.8 kcal/mol** against a measured
+range of −1.49 to +0.16 — a ΔΔG‡ no chemistry supports, and a linear model has no
+ceiling to stop it.
+
+**The first pass is estimated on one row per molecule, not on every row.** Both
+filters are estimates over rows, and a molecule's replicate rows carry **identical**
+descriptors — so keeping them reweights every variance and every correlation toward
+whichever molecules happened to be repeated, and inflates the sample size the |r| is
+judged against, without adding one bit of information about the descriptors.
+Deduplicating is the correct estimate, not an approximation.
+`prefilter.one_row_per_molecule` feeds `apply(fit_rows=...)` and the matching new
+`curve(fit_rows=...)`, so the curve and the count beside it keep agreeing. Measured
+on the real 30-row / 17-molecule table at |r| > 0.95: **185 descriptors kept over
+rows against 189 over molecules** — four descriptors were being called
+near-duplicates by the duplicate rows alone.
+
+**The candidate cap on the ligand map ranked by the signed prediction.**
+`interactive.projection` kept "the 500 highest-predicted" of 1049, which on ee or
+ΔΔG‡ discards the strongly (S,S)-selective candidates first — exactly the ones a
+chemist wants to see. It now takes an `objective` from the same
+`ingest.OUTCOME_OBJECTIVE` table COBRA's "best few" uses, ranks by |prediction|
+under `magnitude`, and the note says "the 500 most selective" rather than
+"highest-predicted". Both projection endpoints pass it.
+
+**The split plot is interactive, because "which molecules" was the question it
+could not answer.** `interactive.split_composition` draws one point per row with
+the molecule, its structure and its measurement count on hover, the median of each
+side as a line, and a clickable legend; it reports rows *and* molecules per side
+(25 rows / 14 molecules against 5 / 3 on a real run). The hover names its
+renderers, so it does not attach to the median lines — the `???` lesson applied.
+
+**Correlation maps carry the number in the cell.** Colour answers "quite
+correlated"; only the figure answers "is this pair past the R² = 0.5 limit the
+stepwise search enforces", which is the decision the map exists to inform. Added to
+`plots.descriptor_correlation` (matplotlib text annotations, white on the dark ends
+of the diverging palette) and to the new `interactive.correlation_map`, which is
+offered beside the screening projection: a PCA answers how much of the spread two
+axes carry and says nothing about whether two descriptors are the same thing. On a
+real two-model selection it immediately found `NMR_shift_C2_avg` /
+`NMR_shift_C2_max` at R² 0.94.
+
+**A saved model has a default name.** The placeholder used to be an example nobody
+could act on, so models were called whatever was quickest to type.
+`defaultModelName` builds `dataset_outcome_MODEL_selection_Nd_hyperparameters_split`
+— e.g. `hydride_modeling_propert_ddG_RR_topk_7d_alp100_rand` — with abbreviations
+(`MVLR`, `RR`, `GP`, `RF`, `fBIC`, `topk`, `yeq`…) and an ASCII outcome token,
+because `outcomeShort` gives the typographically right `ΔΔG‡` and the folder slug
+would strip it to nothing. The hyperparameters are in there because that is the
+field that made near-duplicates look identical. Pre-filled and editable, with a
+reset.
+
+**The screening projection lists its descriptors and which model uses each.** "9
+descriptors" does not say what the axes mean. `descriptors_by_model` gives the
+per-model breakdown, shown as a table behind a `<details>`.
 
 **The COBRA battery** (`cobra.py`, `spec["cobra"]`, on by default for the
 validated models; Cao & Cavallo, *Cell Rep. Phys. Sci.* 2024, 5, 102348, MIT,
@@ -406,6 +922,117 @@ selection-of-the-maximum.
 R²_test = −0.27 against validation R² = 0.80. If the verdict machinery ever
 calls that a pass, the thresholds are wrong.
 
+**ΔΔG‡ is a derived column, and a `ddg` column in the uploaded file is ignored.**
+`ingest.build_clean_table` computes it from `ee` *after* replicate aggregation —
+ee is the measurement, so the mean of the replicate ee values is what gets
+converted; converting first and averaging ΔΔG‡ would average a non-linear
+function of the measurement. `DERIVED_OUTCOMES = ("ddg",)` and
+`MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES`; `OUTCOME_KINDS` is
+deliberately unchanged so column *detection* never hunts for a ddg column. The
+published sheets carry their own `ddg` at the truncated R — that column is kept as
+`ddg_in_file` and reported, never modelled and never silently overwritten. A row
+at exactly 100% ee keeps its ee and gets a blank ΔΔG‡ (invariant 5), and the
+pipeline's outcome-NaN filter then drops it from a ΔΔG‡ run only. The interface
+defaults the outcome to `ddg` whenever it exists **and** asks, on the Workflows
+step; the default without the question was cosmetic, because `ee` is always
+present so the old "re-point if absent" effect never fired.
+
+**Bidirectional stepwise MVLR is wired up, and its criterion is not optional.**
+`workflows.SELECTORS["stepwise_bidirectional"]` drives the existing
+`sparse_mlr.search`. Read their code before changing anything here
+(`SigmanGroup/python-modeling/mlr_utils.py`):
+
+- **`n_candidates = 30` is the beam width over candidate _models_**, not a
+  descriptor budget — it appears only as `n_candidates * step` when trimming
+  surviving subsets. Their descriptor list is never truncated: step 1 is
+  `todo = [(feature,) for feature in features]`.
+- **Their criterion is leave-one-out Q²** (`calculate_q2` with `LeaveOneOut()`).
+  So `criterion="press"` is *their* protocol computed in closed form from the hat
+  matrix, not a departure from it. It matters because training R² is monotone in
+  terms added: with it the search takes `max_terms` every time (measured: 8 of 8
+  problems) and both the backward step and the gap penalty become decoration,
+  where PRESS stopped early on 4 of 8. `press_r2` agrees with refitting
+  leave-one-out to 1e-9.
+- **The backward step is inert at the default 3 terms**, and this is honest rather
+  than broken: we enumerate *all pairs* exhaustively where they grow pairs from a
+  beam of singles, so every subset the backward step could propose has already
+  been scored. It becomes observable at 4 terms with a beam smaller than the
+  number of pairs — measured 4383 subsets against 3129 forward-only. `backward` is
+  switchable so the comparison can be made rather than argued about. A test
+  written at the default settings passes with the backward step deleted; there are
+  two tests here for exactly that reason.
+- **The pool bound is ours, not theirs.** They can afford no prescreen because the
+  search runs *once*; we refit selection inside every fold of every workflow, so
+  their effectively-exhaustive pair stage arrives multiplied by folds × workflows.
+  `prescreen_to` (120) is a **count**, not a threshold on |r|: a threshold bounds
+  nothing predictably, and on 13 rows the null 95th percentile of |r| is ≈ 0.55, so
+  a cut at 0.3 admits noise wholesale while a cut at 0.55 admits ~26 of 512 by
+  chance alone. Any univariate cut also discards suppressors that matter only in
+  combination. When it bites, the record carries the |r| at the cut *and* the null
+  |r| for that row count. **The real dial is the unsupervised first pass**, which
+  cannot manufacture a correlation.
+- Cost, measured: **0.43 s per call on 90 descriptors × 17 rows, against 0.005 s
+  for forward-BIC** — 86×, growing with the square of the descriptor count.
+
+**Selection is now a priced stage, because for one selector it is the dominant
+one.** `runtime.selection_calls` counts folds × repeats × workflows *plus*
+`n_permutations × n_validated`, because `validity.y_randomisation` redoes the
+selection on every shuffle. On a real 17-ligand run that was **267 calls, 250 of
+them for the permutation test**, and the estimate went from "2 seconds, longest
+stage descriptor swapping" to "30 seconds, longest stage descriptor selection".
+`main._selection_width` applies the first pass and the widest recipe once so the
+timing is on the width the selector actually sees — timing the stepwise search on
+all 512 columns when the recipe keeps 90 would overstate it thirtyfold.
+
+**`ols` is relabelled "Multivariate linear regression (MVLR)".** It always *was*
+multivariate linear regression — least squares on whatever the selection step
+chose — and chemists were looking for an MVLR entry that was already there. **The
+registry key stays `ols`** so saved models and cache entries keep resolving.
+
+**The COBRA battery runs on every kept model by default, and that is expensive.**
+It used to be gated on `i < n_validated`, silently covering 5 models of a possible
+several hundred. It now has `spec["n_cobra"]` (None = all, 0 = none eagerly) and
+`results["cobra_scope"]` records the count and the reason. `runtime.cobra_fits`
+prices it: **3,177 fits per model** at 200 cycles on 13 ligands (LOO + y-scrambling
+× folds + 2 × bootstrap + extrapolate + campaign), so all 480 kept models of a
+24-workflow run is **1.5 M fits** — minutes with linear models, days with a random
+forest at 620 ms a fit. `POST /api/runs/{run_id}/cobra` runs it per model
+afterwards, which is where it earns its cost: choosing between two or three
+finalists. Verified that the on-demand battery reproduces the eager one on all
+twelve metrics for the same model, which is the real invariant — it depends on
+`pipeline.rebuild_model_matrix`, now shared with `store.save` rather than
+duplicated, since a divergence there does not fail loudly, it silently
+characterises a *different* model from the one the leaderboard scored. The
+on-demand result is written back into `results.json` and appended to the run's own
+manifest as `cobra_battery_on_demand`; `finish()` is deliberately not called
+again, so the run's completion time is not re-stamped.
+
+**All twelve of COBRA's radar metrics were always computed; five were shown.**
+`cobra.battery()["pcs"]` has exactly twelve. Two different things make one `None`
+and they must not read the same: a test that **could not run** on this many
+ligands, and a metric that is **undefined** although its test ran. Measured on a
+real 13-ligand run, `campaign_precision` was `None` with the campaign having made
+40 decisions — the model simply never called a ligand good, which is a finding, not
+a missing test. Each test now reports `ran`, and `pcs_unavailable` gives a reason
+per missing metric. Note also that `pipeline` calls `battery(select=None)`, so
+COBRA's y-scrambling measures the **fixed model** while `validity.y_randomisation`
+above it redoes the whole search — `selection_redone_each_cycle` says which, and
+the interface now states it.
+
+**A radar over twelve incomparable scales has to normalise, and the rule has to be
+stated.** `plots.cobra_axis_values`: R²-like clipped to [0, 1]; errors and
+bootstrap spreads become 1 − value/(outcome range); the chance metrics become
+1 − value. So outward is better on every axis, which is the only property a radar
+is good for, and the raw values stay in the table beside it.
+
+**The interface is served with `no-store` *and* an mtime-stamped URL.** Neither
+alone was enough: babel-standalone fetches `app.jsx` through a cache entry the
+header on our own fetches does not govern, so an edited interface kept rendering
+the previous version against the current backend — a fixed bug looking unfixed and
+a new control looking missing. `main.index` rewrites `/static/app.jsx` to
+`?v=<mtime>`, which makes an edited file a different URL that no cache can get
+wrong. This is what makes `./run.sh` reliably show your changes.
+
 ## Invariants — do not regress these
 
 Each has a named test in `tests/test_layer.py`. Most exist because the failure
@@ -493,7 +1120,25 @@ data, and ROBERT has never been invoked.
 - **The gap-penalty weight of 0.5 in `sparse_mlr` is invented.** The SI describes
   the penalty but not its weight, and on synthetic data it demoted a correct
   model from rank 1 to rank 11. Each model reports `rank_without_gap_penalty` so
-  the disagreement is visible. Needs calibrating against Case Study I.
+  the disagreement is visible. Needs calibrating against Case Study I. **It does
+  not apply on the pipeline path at all**: inside a fold there is no validation
+  block, so `criterion="press"` is used and `gap_penalty_applied` is `false`.
+- **The COBRA battery's default is expensive by design and only the estimate
+  stands between the user and it.** `n_cobra` defaults to every kept model; with
+  `n_best` 20 over 24 workflows and a random forest that is days of compute. The
+  estimate names it as the dominant stage and says which dial to turn, but nothing
+  refuses the run. If this ever bites someone, the answer is a confirmation step,
+  not a quietly lowered default.
+- **The screening map is capped at 500 candidates.** Each point embeds its
+  structure as a PNG data URI, so a thousand of them is a document the browser has
+  to hold in memory. The cap keeps the highest-predicted and `omitted_note` says
+  how many were left out; the table and the Excel export have all of them.
+- **Bokeh canvases could not be confirmed painted in the automated browser.** The
+  preview pane in this environment creates the Bokeh document and root but never
+  paints a canvas — for the *unchanged* parity plot as well as the new screening
+  map — so the map was verified structurally instead (colour mapper, colour bar,
+  both glyph sets, embedded structures, hover fields, the cap and its note). If a
+  rendering bug exists in these plots, this verification would not have caught it.
 - **`sparse_mlr.py` has not been diffed against
   `SigmanGroup/BNNY/modeling/linear_modeling_oos_validations_cs1.ipynb`.** It
   implements the documented protocol independently. Do not vendor their code —
@@ -536,11 +1181,17 @@ data, and ROBERT has never been invoked.
 ## First actions in a new session
 
 Run these three; they take under a minute and are the cheapest way to find a
-broken environment. All three were run on 2026-08-26 with the results noted.
+broken environment. All three were run on 2026-08-27 with the results noted.
 
-1. `python tests/test_layer.py` — 58 tests, no pytest needed. Was 52; the six
-   added are the regressions for the two `stereo.py` bugs and the real-data ΔΔG‡
-   check.
+**Use `./.venv/bin/python`, not `python`.** The bare interpreter on this machine
+is a miniconda 3.13 with scikit-learn 1.9 and pandas 3, which is not the pinned
+environment and will not reproduce a coefficient comparison.
+
+1. `./.venv/bin/python tests/test_layer.py` — 120 tests, no pytest needed. Was
+   101; the 19 added cover derived ΔΔG‡, the bidirectional stepwise selector,
+   COBRA's coverage and its per-metric reasons, the priced estimate, project
+   naming, the design summary and the screening map. Every one of them was
+   confirmed to fail on reverting the fix it guards (VERIFY.md §2).
 2. `python examples/02_stereo_checks.py` — the RDKit stereo paths. It now
    asserts its own verdicts, so it fails rather than printing something wrong:
    bipyridine and phenanthroline `achiral`, biisoquinoline `undecidable`, the
