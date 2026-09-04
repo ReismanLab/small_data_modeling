@@ -35,3 +35,16 @@ pytest>=8.0
 # dependencies are protobuf and tqdm. Imported lazily, so the app starts and
 # every other feature works without it.
 ord-schema>=0.8.3
+
+# Reaction fingerprints. DRFP is MIT and deterministic - its package version
+# reproduces a fingerprint, so nothing has to be downloaded. It does pull
+# xgboost and click, which is heavier than it looks; depending on the published
+# package rather than reimplementing is still right, because the point is
+# fidelity to a published fingerprint.
+drfp>=0.3.7
+
+# rxnfp is NOT installed here. Its weights come from the HuggingFace Hub on
+# demand, but torch and transformers (~2.5 GB) cannot be fetched lazily, so it
+# is registered in `rxn_fingerprints.BACKENDS` and refuses with the install
+# command when absent - the same way ROBERT is optional:
+#     pip install torch transformers rxnfp

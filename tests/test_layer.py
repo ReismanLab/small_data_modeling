@@ -3484,6 +3484,146 @@ def test_one_hot_blocks_are_not_swap_siblings_and_the_hash_tracks_the_plan():
     assert any("exclusive" in spec for spec in E.ENCODERS.values())
 
 
+def test_a_reaction_fingerprint_cannot_share_a_matrix_and_records_its_source():
+    """A fingerprint describes the ROW. The ligand is inside the reaction SMILES,
+    so combining it with a per-column descriptor for the ligand counts the same
+    molecule twice - refused, not warned about.
+
+    And what makes it reproducible is recorded: DRFP is a deterministic hash, so
+    its package version is enough; rxnfp is a downloaded model, so the id AND the
+    revision are required - `main` moves, and a run naming only "rxnfp" cannot be
+    repeated.
+    """
+    from backend import encoders as E, features, rxn_fingerprints as RF
+
+    assert E.ENCODERS["reaction_fingerprint"]["exclusive"] is True
+    # a hash, not measured properties: bit 4 and bit 1500 are siblings in no
+    # physical sense, so refinement must not swap between them
+    assert E.ENCODERS["reaction_fingerprint"]["swappable"] is False
+
+    tbl = pd.DataFrame({
+        "ligand_smiles": [f"r{i}" for i in range(6)],
+        "rxn": ["CC(=O)O.CCO>>CC(=O)OCC"] * 3 + ["CC(=O)Cl.CCO>>CC(=O)OCC"] * 3,
+        "solvent": ["THF"] * 3 + ["toluene"] * 3,
+    })
+    plan_both = {"rxn": {"encoder": "reaction_fingerprint"},
+                 "solvent": {"encoder": "one_hot"}}
+    clash = E.exclusive_conflict(E.clean_plan(plan_both, list(tbl.columns)))
+    assert clash and "counts the same molecules twice" in clash, clash
+    try:
+        features.matrix_from_encoders(tbl, plan_both, identity_kind="name")
+        raise AssertionError("a fingerprint must not share a matrix")
+    except ValueError as e:
+        assert "own" in str(e) or "twice" in str(e), str(e)
+
+    # an unknown backend is refused rather than defaulted
+    for bad in ("rxnfp2", "morgan", "ecfp"):
+        try:
+            RF.clean_backend(bad)
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError as e:
+            assert "Choose one of" in str(e)
+
+    # The revision guard, tested WITHOUT torch. It was inline in the encoder and
+    # therefore unreachable on any machine without rxnfp - which is every
+    # machine this is developed on - so a mutation defaulting the revision to
+    # "main" survived.
+    assert RF.BACKENDS["rxnfp"]["params"]["revision"] is None, (
+        "the default revision must be unset, so an unpinned run is refused "
+        "rather than silently tracking a moving branch")
+    for bad in ({}, {"revision": None}, {"revision": ""}):
+        try:
+            RF.require_pinned_revision(bad)
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError as e:
+            assert "pinned to a revision" in str(e), str(e)
+            assert "DRFP" in str(e), "the refusal must name the alternative"
+    assert RF.require_pinned_revision({"revision": "abc123"}) == "abc123"
+
+    # rxnfp declares what it needs and refuses with the install command when
+    # absent - it is registered, not pretended
+    ok, why = RF.available("rxnfp")
+    if not ok:
+        assert "pip install" in why and "Nothing was substituted" in why, why
+    assert RF.BACKENDS["rxnfp"]["weights"] is True
+    assert RF.BACKENDS["drfp"]["weights"] is False
+    assert RF.BACKENDS["drfp"]["deterministic"] is True
+
+    # and DRFP, if installed, records the version that reproduces it
+    have, _ = RF.available("drfp")
+    if not have:
+        return
+    frame, rec = RF.encode(tbl["rxn"].tolist(), "drfp", {"min_support": 1})
+    assert frame.shape[0] == 6 and frame.shape[1] > 0
+    assert rec["version"] and rec["version"] != "unknown"
+    assert rec["reproducible_from"] == "the drfp package version"
+    assert rec["swappable"] is False
+    assert rec["n_bits_total"] == 2048
+    # bits never set are dropped, so the matrix is not mostly zeros
+    assert rec["n_bits_never_set"] > 0
+    assert frame.shape[1] == rec["n_columns"] < rec["n_bits_total"]
+    # a blank reaction gets an all-zero row rather than failing the run
+    frame2, rec2 = RF.encode(["CC(=O)O.CCO>>CC(=O)OCC", None, ""], "drfp",
+                             {"min_support": 1})
+    assert rec2["n_blank"] == 2 and len(frame2) == 3
+    assert (frame2.iloc[1] == 0).all()
+
+
+def test_a_rare_fingerprint_bit_is_dropped_for_the_same_reason_a_rare_level_is():
+    """2,048 bits against 750 reactions, and the first pass provably does not
+    remove a bit set once - a 1-in-30 indicator has a min-max-scaled variance of
+    0.032 against a 1e-4 threshold. So the fingerprint applies the same support
+    rule `encoders.one_hot` applies to levels.
+    """
+    from backend import rxn_fingerprints as RF
+
+    have, _ = RF.available("drfp")
+    if not have:
+        return
+    # one reaction unlike the rest, so some bits are set exactly once
+    smiles = ["CC(=O)O.CCO>>CC(=O)OCC"] * 8 + \
+             ["c1ccccc1Br.NCCc1ccccc1>>c1ccccc1NCCc1ccccc1"]
+    lo, rec_lo = RF.encode(smiles, "drfp", {"min_support": 1})
+    hi, rec_hi = RF.encode(smiles, "drfp", {"min_support": 3})
+    assert hi.shape[1] < lo.shape[1], (lo.shape, hi.shape)
+    assert rec_hi["n_bits_dropped_rare"] > 0
+    assert "identifies one reaction" in rec_hi["support_note"]
+    assert rec_lo["n_bits_dropped_rare"] == 0
+    # the width is stated, because 2,048 columns is the thing to notice
+    assert "descriptors per" in rec_hi["width_note"]
+
+
+def test_a_reaction_smiles_is_assembled_in_a_stable_order():
+    """ORD gives one column per role and no reaction SMILES at all, so a
+    fingerprint has to be given the columns to build one from. The order is the
+    order asked for, not a set: `a.b>>p` and `b.a>>p` are not the same string,
+    and for a hashed fingerprint they need not give the same vector.
+    """
+    from backend import rxn_fingerprints as RF
+
+    tbl = pd.DataFrame({"a": ["CCO", "CCO"], "b": ["CC(=O)O", None],
+                        "p": ["CC(=O)OCC", "CC(=O)OCC"]})
+    got = RF.build_reaction_smiles(tbl, ["a", "b"], "p")
+    assert got.iloc[0] == "CCO.CC(=O)O>>CC(=O)OCC", got.iloc[0]
+    # a missing component is skipped, not turned into an empty fragment that
+    # would make the SMILES unparseable
+    assert got.iloc[1] == "CCO>>CC(=O)OCC", got.iloc[1]
+    # reversing the columns gives a different string, which is why the order is
+    # the caller's and is recorded
+    rev = RF.build_reaction_smiles(tbl, ["b", "a"], "p")
+    assert rev.iloc[0] != got.iloc[0]
+    # and the refusals
+    for cols, msg in (([], "at least one"), (["nope"], "not in the table")):
+        try:
+            RF.build_reaction_smiles(tbl, cols, "p")
+            raise AssertionError(f"{cols!r} must be refused")
+        except ValueError as e:
+            assert msg in str(e), str(e)
+    # the candidate detector finds a reaction-SMILES column and not the others
+    wide = pd.DataFrame({"rxn": ["A>>B"] * 4, "solvent": ["THF"] * 4})
+    assert RF.reaction_smiles_columns(wide) == ["rxn"]
+
+
 def test_column_encoders_survive_both_mapping_whitelists_as_a_dict():
     """The trap that hit `group` twice, arriving by a new route.
 

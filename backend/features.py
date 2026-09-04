@@ -1480,6 +1480,44 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
                 "n_resolved_via_mirror": len(
                     rows.attrs.get("resolved_via_mirror", {})),
             }
+        elif kind == "reaction_fingerprint":
+            from . import rxn_fingerprints as rf
+
+            backend = rf.clean_backend(params.get("backend"))
+            reactants = list(params.get("reactant_columns") or [])
+            # Either the assigned column already holds reaction SMILES, or the
+            # reactant columns say how to build them. ORD gives one column per
+            # role and no reaction SMILES at all, so both routes are needed.
+            looks_like_rxn = (values.dropna().astype(str)
+                              .str.contains(">>", regex=False).mean() > 0.8
+                              if values.notna().any() else False)
+            if looks_like_rxn and not reactants:
+                smiles = values.astype("object").tolist()
+                built = {"from": "the column itself"}
+            elif reactants:
+                smiles = rf.build_reaction_smiles(
+                    table, reactants, params.get("product_column")).tolist()
+                built = {"from": reactants,
+                         "product_column": params.get("product_column")}
+            else:
+                raise ValueError(
+                    f"Column '{col}' is set to *Whole-reaction fingerprint*, but "
+                    f"it does not hold reaction SMILES (no '>>' in its values) "
+                    f"and no reactant columns were given to build them from. "
+                    f"Either point it at a reaction-SMILES column, or list the "
+                    f"columns that hold the reagent structures.")
+            frame, rec = rf.encode(smiles, backend, params)
+            if frame.shape[1] == 0:
+                raise ValueError(
+                    f"The {backend} fingerprint of '{col}' set no bits at all - "
+                    f"none of its {len(smiles)} values parsed as a reaction. "
+                    f"Check that they read like 'reactants>>product'.")
+            blocks.append(frame.set_axis(idx))
+            group = f"{backend}.rxn::bits"
+            groups[group] = list(frame.columns)
+            swappable[group] = enc.ENCODERS[kind]["swappable"]
+            per_column[col] = {"encoder": kind, "backend": backend,
+                               "built_from": built, **rec}
         else:                                               # pragma: no cover
             raise ValueError(f"Encoder '{kind}' has no implementation.")
 

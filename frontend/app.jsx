@@ -377,7 +377,229 @@ function ReadOptions({ session, setSession, setError }) {
   );
 }
 
-function StepData({ session, setSession, setError }) {
+/* Import a reaction dataset from the Open Reaction Database.
+
+   A reaction table needs different defaults from a ligand table, and the
+   backend sets them: the row is identified by `reaction_id` rather than by any
+   one molecule, and replicates are kept. Left to detection, the first
+   SMILES-parsing column becomes the key - `metal and ligand`, with 27 distinct
+   values over 750 reactions - and the default replicate policy would average
+   the yields of 27 catalysts across every aryl halide and amine. */
+function OrdImport({ setSession, setError }) {
+  const [open, setOpen] = useState(false);
+  const [id, setId] = useState("");
+  const [prog, setProg] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const go = async () => {
+    setBusy(true); setError(null); setProg(null);
+    try {
+      await post("/api/sessions/from-ord", { dataset_id: id.trim() });
+      const key = id.trim().replace(/^.*ord_dataset-/, "")
+        .replace(/\.parquet$/, "");
+      for (;;) {
+        await new Promise(r => setTimeout(r, 1500));
+        const st = await api(`/api/sessions/from-ord/${key}`);
+        setProg(st);
+        if (st.status === "done") {
+          setSession(await api(`/api/sessions/${st.session_id}`));
+          break;
+        }
+        if (st.status === "failed") { setError(st.error); break; }
+      }
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!open) return (
+    <div className="row" style={{ marginTop: 10 }}>
+      <button className="ghost" type="button" onClick={() => setOpen(true)}>
+        Import from the Open Reaction Database
+      </button>
+      <span className="muted">paste a dataset id and it is downloaded and
+        flattened into one row per reaction</span>
+    </div>
+  );
+
+  return (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid #e6e9ec" }}>
+      <label className="field">Open Reaction Database dataset</label>
+      <div className="row">
+        <input type="text" style={{ minWidth: 380 }} value={id}
+               placeholder="e.g. ord_dataset-00005539a1e04c809a9a78647bea649c"
+               onChange={e => setId(e.target.value)} />
+        <button className="primary" type="button" disabled={busy || !id.trim()}
+                onClick={go}>
+          {busy ? "Importing..." : "Import"}
+        </button>
+        <button className="link" type="button" onClick={() => setOpen(false)}>
+          cancel
+        </button>
+      </div>
+      <div className="muted" style={{ marginTop: 4 }}>
+        The id, the filename or the URL from{" "}
+        <a href="https://open-reaction-database.org" target="_blank"
+           rel="noreferrer">open-reaction-database.org</a> all work. Each input
+        role in the dataset &mdash; base, solvent, catalyst, each reactant &mdash;
+        becomes its own column, and you say what each one means on the next
+        screen. The data is CC-BY-SA-4.0.
+      </div>
+      {prog && <div className={`issue ${prog.status === "failed" ? "warning" : "info"}`}
+                    style={{ marginTop: 10 }}>
+        <b>{prog.message}</b>
+        {prog.report && <div className="fix">
+          {prog.report.n_reactions} reactions;{" "}
+          {(prog.report.role_keys || []).length} reaction roles:{" "}
+          {(prog.report.role_keys || []).map(k => <code key={k}
+            style={{ marginRight: 6 }}>{k}</code>)}
+          {prog.report.is_heterogeneous && <div style={{ marginTop: 4 }}>
+            This dataset holds more than one reaction type. `reaction_type` is
+            carried as a grouping column, so you can hold one out rather than
+            pooling them.</div>}
+          {(prog.report.roles_with_several_components || {}).role_keys &&
+            prog.report.roles_with_several_components.role_keys.length > 0 &&
+            <div style={{ marginTop: 4 }}>
+              {prog.report.roles_with_several_components.role_keys.join(", ")}
+              {" "}held several components in{" "}
+              {prog.report.roles_with_several_components.n_reactions_affected}
+              {" "}reaction(s); the largest by amount was kept.</div>}
+        </div>}
+      </div>}
+    </div>
+  );
+}
+
+
+/* One encoder per column, replacing a yes/no toggle.
+
+   The candidate list is deliberately wider than the old one: it offers the
+   non-numeric columns too, because those are exactly the ones a reaction table
+   needs to encode - a solvent, a base, a ligand. What it does NOT offer is any
+   column that could be the outcome; that guard is upstream in
+   `ingest.detect_columns` and is why `ddG` is not in this list. */
+function ColumnEncoders({ session, catalog, value, setValue, sets }) {
+  const d = session.detected || {};
+  const cands = d.candidates || {};
+  const withheld = cands.descriptor_columns_excluded_as_possible_outcomes || [];
+  const encoders = (catalog && catalog.encoders) || [];
+  const used = new Set([d.ligand, d.ee, d.yield, d.outcome, d.ligand_name]
+    .filter(Boolean));
+  const offer = (d.all_columns || []).filter(c => !used.has(c));
+  if (!offer.length || !encoders.length) return null;
+
+  const setOne = (col, patch) => setValue({
+    ...value,
+    [col]: { encoder: "numeric", params: {}, ...(value[col] || {}), ...patch },
+  });
+  const clear = (col) => {
+    const next = { ...value }; delete next[col]; setValue(next);
+  };
+  const chosen = Object.keys(value).filter(c => value[c].encoder !== "drop");
+
+  return (
+    <div className="card">
+      <h2>What each column means</h2>
+      <p className="hint">
+        Assign a descriptor to any column whose values repeat. A structure column
+        can be looked up in a descriptor database; a solvent or a base is a
+        category; a temperature is already a number. Leave a column unassigned to
+        keep it out of the model &mdash; it stays in the table either way.
+        {withheld.length > 0 && <> <b>Withheld:</b>{" "}
+          {withheld.map(c => <code key={c} style={{ marginRight: 6 }}>{c}</code>)}
+          &mdash; these could be your outcome, and column detection runs before
+          you pick one, so offering them would let an accepted default fit the
+          outcome on itself.</>}
+      </p>
+      <div className="scroll" style={{ maxHeight: 460 }}>
+        <table className="grid">
+          <thead><tr>
+            <th>column</th><th>values</th><th>descriptor</th><th>settings</th>
+          </tr></thead>
+          <tbody>
+            {offer.map(col => {
+              const cur = value[col];
+              const kind = cur ? cur.encoder : "";
+              const spec = encoders.find(e => e.key === kind);
+              const numericish = (cands.descriptor_columns || []).includes(col);
+              return (
+                <tr key={col}>
+                  <td><code>{col}</code></td>
+                  <td className="muted">
+                    {numericish ? "numbers"
+                      : (d.group || []).includes(col) ? "labels" : "text"}
+                  </td>
+                  <td>
+                    <select value={kind}
+                            onChange={e => e.target.value
+                              ? setOne(col, { encoder: e.target.value, params: {} })
+                              : clear(col)}>
+                      <option value="">not used</option>
+                      {encoders.filter(e => e.key !== "drop").map(e =>
+                        <option key={e.key} value={e.key}>{e.label}</option>)}
+                    </select>
+                  </td>
+                  <td>
+                    {kind === "library" && <select
+                      value={(cur.params || {}).feature_set || ""}
+                      onChange={e => setOne(col, {
+                        params: { ...(cur.params || {}),
+                                  feature_set: e.target.value || null } })}>
+                      <option value="">choose a database...</option>
+                      {(sets || []).map(k =>
+                        <option key={k} value={k}>{k}</option>)}
+                    </select>}
+                    {kind === "library" && !(sets || []).length &&
+                      <span className="muted"> No database is ticked &mdash; pick
+                        or download one on the Descriptors step first.</span>}
+                    {kind === "one_hot" && <span className="muted">
+                      pool levels seen fewer than{" "}
+                      <input type="number" min="1" max="20" style={{ width: 56 }}
+                             value={(cur.params || {}).min_level_count ?? 2}
+                             onChange={e => setOne(col, {
+                               params: { ...(cur.params || {}),
+                                         min_level_count: +e.target.value } })} />
+                      {" "}times</span>}
+                    {kind === "ordinal" && <input type="text"
+                      style={{ minWidth: 240 }}
+                      placeholder="the order, lowest first, comma separated"
+                      value={((cur.params || {}).order || []).join(", ")}
+                      onChange={e => setOne(col, {
+                        params: { ...(cur.params || {}),
+                                  order: e.target.value.split(",")
+                                    .map(x => x.trim()).filter(Boolean) } })} />}
+                    {kind === "reaction_fingerprint" && <span className="muted">
+                      hashes the whole reaction, so it has to be the only
+                      descriptor in the run</span>}
+                    {spec && spec.available === false && spec.why_not &&
+                      <span className="muted"> {spec.why_not}</span>}
+                  </td>
+                </tr>);
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="row" style={{ marginTop: 10 }}>
+        <button className="ghost" type="button"
+                onClick={() => setValue(Object.fromEntries(
+                  (cands.descriptor_columns || [])
+                    .map(c => [c, { encoder: "numeric", params: {} }])))}>
+          Use the {(cands.descriptor_columns || []).length} numeric column(s)
+        </button>
+        <button className="ghost" type="button" onClick={() => setValue({})}>
+          Clear
+        </button>
+        <span className="muted">{chosen.length} column(s) assigned</span>
+      </div>
+      {chosen.length > 0 && <p className="hint" style={{ marginTop: 8 }}>
+        With columns assigned here you do not need a descriptor database for the
+        whole table &mdash; the two are mutually exclusive, because these
+        assignments already say which database joins to which column.
+      </p>}
+    </div>
+  );
+}
+
+function StepData({ session, setSession, setSessionStay, setError, catalog,
+                    featureSets }) {
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [map, setMap] = useState(session ? { ...session.mapping } : null);
@@ -385,7 +607,9 @@ function StepData({ session, setSession, setError }) {
   // How ligands are identified, and which columns hold descriptors. Both start
   // from detection; both are the chemist's to change.
   const [idKind, setIdKind] = useState(null);
-  const [descCols, setDescCols] = useState([]);
+  // {column: {encoder, params}}. Replaces the plain list of numeric columns,
+  // which is still accepted by the backend and read as "all of these, numeric".
+  const [colEnc, setColEnc] = useState({});
   const [project, setProject] = useState("");
   const [renaming, setRenaming] = useState(false);
   const fileRef = useRef();
@@ -401,7 +625,12 @@ function StepData({ session, setSession, setError }) {
     // Deliberately NOT pre-ticked from the candidates: which numeric columns are
     // descriptors and which are further measurements is the chemist's call, and
     // on a BUNNY-style upload every one of them is a measurement.
-    setDescCols([...((session.mapping || {}).descriptor_columns || [])]);
+    // From the session's confirmed mapping, in either shape.
+    const saved = (session.mapping || {}).column_encoders;
+    if (saved && Object.keys(saved).length) setColEnc({ ...saved });
+    else setColEnc(Object.fromEntries(
+      ((session.mapping || {}).descriptor_columns || [])
+        .map(c => [c, { encoder: "numeric", params: {} }])));
   }, [session && session.session_id, hash]);
 
   const upload = async (file) => {
@@ -418,7 +647,7 @@ function StepData({ session, setSession, setError }) {
     setBusy(true); setError(null);
     try {
       setSession(await post(`/api/sessions/${session.session_id}/mapping`,
-        { ...map, descriptor_columns: descCols,
+        { ...map, column_encoders: colEnc, descriptor_columns: [],
           identity_kind: idKind, replicate_policy: policy }));
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
@@ -429,6 +658,10 @@ function StepData({ session, setSession, setError }) {
       <p className="hint">An Excel or CSV file with one row per experiment. It needs a
         column of ligand SMILES; yield and ee columns are found automatically if present.
         A table of ligands only is fine too - you can screen those with a saved model.</p>
+      {/* `setSessionStay`, not `setSession`: an ORD session arrives with its
+          mapping already set, so the auto-advance would skip the Data step and
+          the chemist would never see what each column means. */}
+      <OrdImport setSession={setSessionStay || setSession} setError={setError} />
       <div style={{ marginBottom: 14 }}>
         <label className="field">Name this project</label>
         <input type="text" style={{ minWidth: 340 }}
@@ -590,62 +823,13 @@ function StepData({ session, setSession, setError }) {
           chemist workflow - arguably commoner than owning a curated library -
           and it is the only way the published benchmark sets can be opened,
           since none of them carries a structure column. */}
-      {(session.detected.candidates.descriptor_columns || []).length > 0 &&
-        <div className="card">
-          <h2>Descriptors already in this file</h2>
-          <p className="hint">
-            {(session.detected.candidates.descriptor_columns || []).length} numeric
-            column{(session.detected.candidates.descriptor_columns || []).length === 1
-              ? " looks" : "s look"} like descriptors rather than measurements.
-            Tick the ones to model with, and then you do not need a descriptor
-            database at all &mdash; the two are mutually exclusive, because a
-            library column is looked up by ligand identity while a file column is
-            read off the row. Leave them all unticked to use a database instead.
-          </p>
-          {(session.detected.candidates
-              .descriptor_columns_excluded_as_possible_outcomes || []).length > 0 &&
-            <p className="hint"><b>Withheld, because they could be the outcome:</b>{" "}
-              {(session.detected.candidates
-                .descriptor_columns_excluded_as_possible_outcomes || [])
-                .map(c => <code key={c} style={{ marginRight: 6 }}>{c}</code>)}
-              &mdash; column detection runs before you pick a target, so offering
-              these would let an accepted default fit the outcome on itself. If
-              one of them really is a descriptor, add it below.
-            </p>}
-          <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-            {[...new Set([
-              ...(session.detected.candidates.descriptor_columns || []),
-              ...(session.detected.candidates
-                  .descriptor_columns_excluded_as_possible_outcomes || []),
-            ])].map(c => {
-              const on = descCols.includes(c);
-              const withheld = (session.detected.candidates
-                .descriptor_columns_excluded_as_possible_outcomes || []).includes(c);
-              return (
-                <button key={c} type="button"
-                        className={on ? "pick on" : "pick"}
-                        style={{ padding: "4px 10px" }}
-                        title={withheld ? "This could be your outcome column - "
-                                        + "tick it only if it is really a descriptor."
-                                        : ""}
-                        onClick={() => setDescCols(on
-                          ? descCols.filter(x => x !== c)
-                          : [...descCols, c])}>
-                  {c}{withheld && <span className="muted"> (outcome?)</span>}
-                </button>);
-            })}
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <button className="ghost" type="button"
-                    onClick={() => setDescCols(
-                      [...(session.detected.candidates.descriptor_columns || [])])}>
-              Tick all {(session.detected.candidates.descriptor_columns || []).length}
-            </button>
-            <button className="ghost" type="button"
-                    onClick={() => setDescCols([])}>Clear</button>
-            <span className="muted">{descCols.length} chosen</span>
-          </div>
-        </div>}
+      {/* One encoder per column. The binary "is this a descriptor" toggle this
+          replaces could only say yes or no, which is all a table of numbers
+          needs - but a reaction table has a ligand that looks up a database, a
+          solvent that is a category and a temperature that is a number, and
+          they cannot all be the same thing. */}
+      <ColumnEncoders session={session} catalog={catalog}
+                      value={colEnc} setValue={setColEnc} sets={featureSets} />
 
       <div className="card">
         <h2>Checks</h2>
@@ -4684,7 +4868,8 @@ identical step recurs. Clearing it costs time, never results.">
         <Err e={error} onClose={() => setError(null)} />
         {step === 0 && <StepData session={session}
           setSession={s => { setSession(s); if (s && s.clean) setStep(1); }}
-          setError={setError} />}
+          setSessionStay={setSession}
+          setError={setError} catalog={catalog} featureSets={featureSets} />}
         {step === 1 && <StepFeatures session={session} chosen={featureSets}
           setChosen={setFeatureSets} setError={setError}
           spec={spec} setSpec={setSpec}

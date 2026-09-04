@@ -116,6 +116,29 @@ ENCODERS: dict[str, dict] = {
         "needs": "an explicit order",
         "params": {"order": []},
     },
+    "reaction_fingerprint": {
+        "label": "Whole-reaction fingerprint",
+        "description": "Hash the entire reaction into a fixed vector - DRFP, or "
+                       "a pretrained transformer. Use it when the reaction has "
+                       "many components and no descriptor library covers them. "
+                       "It describes the ROW, so it cannot share a matrix with "
+                       "per-column descriptors: the ligand is inside the "
+                       "reaction SMILES and would be counted twice.",
+        "applies_to": "reaction_smiles",
+        "n_columns": "one per bit actually set",
+        # A hash, not a set of measured properties: bit 4 and bit 1500 are
+        # siblings in no physical sense, so refinement must not swap between
+        # them.
+        "swappable": False,
+        "exclusive": True,
+        "needs": "drfp (or torch + transformers for rxnfp)",
+        # `min_support` 3 mirrors `rxn_fingerprints.DEFAULT_MIN_SUPPORT`. Not
+        # imported from there: this module must not import the fingerprint
+        # backends, or every session load would pull in drfp.
+        "params": {"backend": "drfp", "reactant_columns": [],
+                   "product_column": None, "n_bits": 2048, "radius": 3,
+                   "min_support": 3},
+    },
     "drop": {
         "label": "Leave this column out",
         "description": "Recorded, so a column left out is a decision rather "

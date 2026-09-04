@@ -195,6 +195,34 @@ contribute and *any* test written there passes with it deleted.
 | in the `kennard_stone` branch, walk `X` directly instead of `_standardised_by_molecule` | `workflows.py` | `test_kennard_stone_spreads_the_training_set_and_interpolates_the_hold_out` |
 | in `_standardised_by_molecule`, `return np.nan_to_num(M), keys` before the divide | `workflows.py` | `test_kennard_stone_survives_a_degenerate_descriptor_matrix` |
 | drop `test_size_note` from the `kennard_stone` registry entry | `workflows.py` | `test_every_split_records_the_fraction_it_actually_achieved` |
+| claim `anilines` is installable | `remote_libraries.py` | `test_a_remote_library_catalogue_entry_carries_what_it_costs` |
+| set every MolSSI entry's `identity_kind` to `"smiles"` | `remote_libraries.py` | `test_a_remote_library_catalogue_entry_carries_what_it_costs` |
+| "correct" BUNNY's count from 1097 to the local 1068 | `remote_libraries.py` | `test_a_remote_library_catalogue_entry_carries_what_it_costs` |
+| trim the measured `megabytes` so none exceeds 100 | `remote_libraries.py` | `test_a_remote_library_catalogue_entry_carries_what_it_costs` |
+| in `install_from_url`, drop the `https://` check | `features.py` | `test_an_installed_library_records_the_url_and_the_hash_as_its_version` |
+| in `installed_metadata`, `"version": "1.0"` | `features.py` | `test_an_installed_library_records_the_url_and_the_hash_as_its_version` |
+| in `installed_metadata`, invent `computation.method` as `"DFT"` | `features.py` | `test_an_installed_library_records_the_url_and_the_hash_as_its_version` |
+| declare `/api/features/remote` after `/api/features/{key}` | `main.py` | `test_the_remote_library_routes_are_declared_before_the_key_route` |
+| in `dataset_url`, use `raw.githubusercontent.com` | `ord_import.py` | `test_an_ord_dataset_id_becomes_a_media_host_download_url` |
+| in `fetch`, drop the `total < 200` git-LFS-pointer guard | `ord_import.py` | `test_an_ord_dataset_id_becomes_a_media_host_download_url` |
+| in `clean_dataset_id`, accept anything (drop `ID_RE`) | `ord_import.py` | `test_an_ord_dataset_id_becomes_a_media_host_download_url` |
+| in `flatten`, emit a fixed schema instead of the input role keys | `ord_import.py` | `test_an_ord_reaction_flattens_to_one_column_per_role` |
+| in `flatten`, drop the multi-component `examples`/`rule` record | `ord_import.py` | `test_an_ord_reaction_flattens_to_one_column_per_role` |
+| in `clean_encoder`, `return DEFAULT_ENCODER` for an unknown name | `encoders.py` | `test_an_unknown_encoder_is_refused_not_defaulted` |
+| in `_levels`, `reference = sorted(kept)[0]` (alphabetical) | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |
+| in `fit_one_hot`, `"drop_reference": False` | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |
+| in `fit_one_hot`, `min_count = 1` | `encoders.py` | `test_a_singleton_level_is_pooled_because_the_first_pass_keeps_it` |
+| `ENCODERS["one_hot"]["swappable"] = True` | `encoders.py` | `test_one_hot_blocks_are_not_swap_siblings_and_the_hash_tracks_the_plan` |
+| in `matrix_from_encoders`, hard-code `swappable[...] = False` instead of reading the registry | `features.py` | `test_one_hot_blocks_are_not_swap_siblings_and_the_hash_tracks_the_plan` |
+| in `matrix_from_encoders`, omit `plan`/`state` from `matrix_hash` | `features.py` | `test_one_hot_blocks_are_not_swap_siblings_and_the_hash_tracks_the_plan` |
+| in `fit_ordinal`, fall back to `sorted(present)` when no order is given | `encoders.py` | `test_an_unknown_encoder_is_refused_not_defaulted` |
+| in `matrix_from_encoders`, coerce a text column instead of refusing `numeric` | `features.py` | `test_a_library_encoder_refuses_a_column_that_does_not_resolve` |
+| in `set_mapping`, put `column_encoders` in the `list(...)` loop | `sessions.py` | `test_column_encoders_survive_both_mapping_whitelists_as_a_dict` |
+| `ENCODERS["reaction_fingerprint"]["exclusive"] = False` | `encoders.py` | `test_a_reaction_fingerprint_cannot_share_a_matrix_and_records_its_source` |
+| in `BACKENDS["rxnfp"]`, default `revision` to `"main"` | `rxn_fingerprints.py` | `test_a_reaction_fingerprint_cannot_share_a_matrix_and_records_its_source` |
+| in `clean_backend`, default an unknown backend | `rxn_fingerprints.py` | `test_a_reaction_fingerprint_cannot_share_a_matrix_and_records_its_source` |
+| in `encode`, `min_support = 0` always | `rxn_fingerprints.py` | `test_a_rare_fingerprint_bit_is_dropped_for_the_same_reason_a_rare_level_is` |
+| in `build_reaction_smiles`, `".".join(sorted(left))` | `rxn_fingerprints.py` | `test_a_reaction_smiles_is_assembled_in_a_stable_order` |
 | in `clean_metric`, `return DEFAULT_METRIC` for an unknown name | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
 | flip `lower_is_better` on `rmse` to `False` | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
 | in `rerank`, ignore the recorded metric and use `DEFAULT_METRIC` | `pipeline.py` | `test_reranking_uses_the_metric_the_run_actually_ranked_by` |

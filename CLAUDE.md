@@ -381,6 +381,109 @@ real selection, is −100.0% ee and is marked, not hidden); the mean is averaged
 ΔΔG‡ *then* converted, since a mean of ee values would average a bounded ratio;
 and the spread stays in kcal/mol, because a difference has no single ee value.
 
+**Descriptor libraries can be downloaded** (`remote_libraries.py`,
+`features.install_from_url`). 17 MolSSI libraries, catalogued with verified URLs
+because none of this is documented — found by reading the site's own bundle:
+`libraries.json` for the index, `{slug}/content/stats.json` for counts,
+`{slug}/content/{slug}_library.xlsx` for the file. `refresh()` **reports** drift
+rather than applying it. Five assumptions were wrong and all five were caught by
+measuring:
+
+- **13 of 16 ship SMILES**, under five names in three places (`Sheet1.smiles`
+  lowercase, `Identifiers.SMILES`, `Identifiers.Canonical_SMILES`,
+  `all_properties.SMILES`, `DFT.SMILES`). Only the three BUNNY sets are
+  name-keyed. Identity is **detected per library**; assuming `name` for all of
+  them would have discarded enantiomer folding, the scaffold split and structure
+  drawing for thirteen.
+- **They are workbooks of up to 8 sheets**, and the first is often an identifier
+  block with no descriptors — `sulfonimidamides` installed with "0 descriptors"
+  before `read_descriptor_workbook` chose by name, else by most numeric columns.
+  The PCA sheets are excluded because they are *derived from* the descriptor
+  block; the conformer sheets because they are one row per conformer.
+- **`primary-amines` has `x1, x2, …` above its real header** — 172 columns, none
+  numeric. Fixed by reusing `ingest.detect_header_row`, not a second copy of it.
+- **`acids` is 113 MB** (all 16 total 264 MB), so installs are a background
+  thread with a polled progress endpoint. The "largest is ~5 MB" claim came from
+  measuring BUNNY alone.
+- **The publisher's counts disagree with their files**: kraken's page says 576,
+  its spreadsheet has 195. Both are carried; the table shows the file's, marked.
+
+`anilines` has no downloadable file (six candidate names 404) and Auto-QChem
+serves a loading shell and is GPL-3.0 — both listed **with the reason**, not
+omitted. MolSSI's BUNNY is *newer* than the local copy (1097 vs 1068), and the
+two are **not interchangeable**: 1024 of 1059 shared ligands agree to <0.1% of
+range on every invariant descriptor, but ~35 were revised and the 48 handed
+octant/quadrant descriptors differ by up to 86% of range for a few percent.
+
+**ORD reaction datasets import** (`ord_import.py`). Datasets are parquet holding
+serialized protobuf, so `ord-schema` (Apache-2.0, adds only protobuf and tqdm) is
+needed and imported lazily. Two undocumented facts: the shard is `id[:2]`, and
+the **`media.` host is required** — `raw.githubusercontent.com` serves the
+131-byte git-LFS *pointer*, which parses as garbage rather than failing, so a
+response under 200 bytes is refused naming the host rule.
+
+**Input roles are the columns**, and their keys are **free text chosen by the
+submitter** — `Base`, `amine`, `aryl halide`, `metal and ligand`, `Solvent` in
+the Buchwald–Hartwig set — so flattening is per-dataset. A role with several
+components keeps the largest by amount and names the rest (`metal and ligand` is
+a ligand *and* a Pd source in 748 of 750). Per-column completeness is reported
+(`Solvent` on 741 of 750), and `reaction_type` is carried as a grouping column
+because the dataset pools four different reactions.
+
+**A reaction row is not identified by a molecule.** Detection picks the first
+SMILES-parsing column — `metal and ligand`, 27 distinct values over 750
+reactions — so the default replicate policy would have averaged 27 catalysts
+across every aryl halide and amine, collapsing 750 reactions to 27 rows. An ORD
+session keys on `reaction_id` with replicates kept: 750 rows, 750 molecules.
+
+**Per-column encoders** (`encoders.py`, `features.matrix_from_encoders`). Five
+answers per column — `numeric`, `library`, `one_hot`, `ordinal`, `drop` — plus
+`reaction_fingerprint`. Same `(matrix, record)` contract as the other two
+builders, so nothing downstream changed. Built **per run**, not in
+`build_clean_table`: re-encoding is then a different spec on the same session,
+`matrix_hash` covers the plan, and `clean.csv` keeps the raw `solvent` column
+that leave-one-group-out needs. Column names carry the source column as well as
+the source (`ligand.bunny_nih2::HOMO_Boltz`, `onehot.solvent::toluene`), because
+two columns may join the same database.
+
+Three measured facts fixed the one-hot design:
+
+- **Full dummies plus an intercept are rank-deficient** and no correlation filter
+  substitutes for holding one out. Pairwise r between k dummies is −1/(k−1): the
+  filter rescues k = 2 (r = −1) and from k = 3 up keeps every one — −0.50 at
+  k = 3, **−0.09 at k = 12**, below every threshold in `PREPROCESSING`.
+- **The reference is the most frequent level.** `drop_first=True` drops
+  alphabetically, which made a 2-of-20 singleton the reference on a real table.
+- **A rare level needs its own rule**: the first pass provably keeps it, since
+  min-max scaling maps a 0/1 column onto itself and a 1-in-30 indicator has a
+  scaled variance of **0.032** against a 1e-4 threshold. `min_level_count` pools
+  them into one `__other`.
+
+A hold-out-only level needs no machinery: all five recipes begin with
+`drop_constant`, which removes its all-zero training column inside every fold.
+`ordinal` **refuses to infer an order** — sorting the levels would assert that
+toluene < THF < water.
+
+**A one-hot block is not swappable.** `refine.candidate_groups` and
+`swap_candidates` honour `descriptor_groups_swappable`, falling back to the
+`ungrouped` rule for older records. Mutation testing found that flag was
+**decorative** — `matrix_from_encoders` hard-coded `False` rather than reading
+`ENCODERS[...]["swappable"]`, so flipping the registry changed nothing. It reads
+the registry at all four sites now.
+
+**Whole-reaction fingerprints** (`rxn_fingerprints.py`). DRFP (MIT,
+deterministic, its package version reproduces it) and rxnfp (a downloaded BERT —
+the *weights* come from HuggingFace on demand but `torch`/`transformers` cannot,
+so it refuses with the install command). rxnfp's revision is **required**:
+`main` moves, and a run naming only the model cannot be repeated —
+`require_pinned_revision` is separate from the encoder precisely so it is
+testable without torch, because inline it was unreachable and a mutation
+defaulting to `"main"` survived. A fingerprint is `exclusive`: the ligand is
+inside the reaction SMILES, so combining it with a per-column descriptor counts
+the ligand twice. Bits set in fewer than `min_support` reactions are dropped, for
+the same reason rare levels are pooled. Measured on 750 reactions: 2048 bits →
+1390 kept, and the estimate states that width **before** the run.
+
 **Cross-validation is nested, and it has to be.** Feature selection and
 preprocessing are refitted inside every fold (`pipeline.fold_prepare` →
 `modeling.cv_predictions(prepare=...)`), and the folds are grouped by ligand
