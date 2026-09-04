@@ -42,11 +42,24 @@ from . import modeling
 
 
 def candidate_groups(descriptor_groups: dict[str, list[str]],
-                     available: list[str]) -> dict[str, list[str]]:
-    """descriptor -> the other members of its group that we can actually use."""
+                     available: list[str],
+                     swappable: dict[str, bool] | None = None
+                     ) -> dict[str, list[str]]:
+    """descriptor -> the other members of its group that we can actually use.
+
+    `swappable` marks the groups refinement may substitute *within*. A one-hot
+    block is not one: replacing the `solvent=THF` indicator with
+    `solvent=toluene` is a different variable, not another reading of the same
+    property, and at two levels the pair is r = -1 so the "swap" is a sign flip
+    that can only win on noise. Absent - every record written before this
+    existed - the `ungrouped` rule below applies unchanged.
+    """
     avail = set(available)
+    swappable = swappable or {}
     out: dict[str, list[str]] = {}
     for group, members in descriptor_groups.items():
+        if swappable.get(group) is False:
+            continue
         # "ungrouped" is a bucket, not a group: those descriptors were never
         # declared as measuring the same thing, so swapping between them would
         # be a blind search rather than a physical substitution.
@@ -78,10 +91,20 @@ def candidate_twins(twin_of: dict[str, str],
 def swap_candidates(source: str, features: list[str],
                     descriptor_groups: dict[str, list[str]] | None,
                     twin_of: dict[str, str] | None,
-                    available: list[str]) -> tuple[dict[str, list[str]], dict]:
+                    available: list[str],
+                    swappable: dict[str, bool] | None = None
+                    ) -> tuple[dict[str, list[str]], dict]:
     """The alternatives to try for each descriptor, and a record of the choice."""
     twins = candidate_twins(twin_of or {}, available)
-    groups = candidate_groups(descriptor_groups or {}, available)
+    groups = candidate_groups(descriptor_groups or {}, available, swappable)
+    # A descriptor in a non-swappable block has no alternatives at all, whichever
+    # source was asked for: a one-hot level's near-perfect anticorrelation with
+    # its siblings would otherwise make them "twins".
+    blocked = {m for g, members in (descriptor_groups or {}).items()
+               if (swappable or {}).get(g) is False for m in members}
+    if blocked:
+        twins = {k: [x for x in v if x not in blocked]
+                 for k, v in twins.items() if k not in blocked}
     if source == "descriptor_group":
         chosen = {f: list(groups.get(f, [])) for f in features}
     elif source == "both":
@@ -146,7 +169,8 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
                  min_gain: float | None = None, groups_cv=None, prepare=None,
                  swap_source: str = "correlated_twins",
                  twin_of: dict[str, str] | None = None,
-                 n_repeats: int = 1, metric: str = "rmse") -> dict:
+                 n_repeats: int = 1, metric: str = "rmse",
+                 swappable: dict[str, bool] | None = None) -> dict:
     """Greedily swap descriptors within their groups while CV R2 improves.
 
     `X_all` is the preprocessed matrix for every row, including descriptors that
@@ -187,9 +211,12 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
 
     # Recomputed each round: after a swap the model holds a different descriptor,
     # whose own twins are a different set.
+    blocked_features = {m for g, members in (descriptor_groups or {}).items()
+                        if (swappable or {}).get(g) is False for m in members}
+
     def alternatives(features: list[str]) -> tuple[dict[str, list[str]], dict]:
         return swap_candidates(swap_source, features, descriptor_groups,
-                               twin_of, list(X_all.columns))
+                               twin_of, list(X_all.columns), swappable)
 
     groups, source_record = alternatives(current)
 
@@ -251,6 +278,8 @@ def refine_model(result: dict, X_all: pd.DataFrame, ytr: np.ndarray,
     refinement = {
         "performed": True,
         **source_record,
+        "n_skipped_same_encoding_block": len(
+            [f for f in result["features"] if f in blocked_features]),
         "n_trials": len(trials),
         "n_swaps_accepted": len(history),
         "swaps": history,

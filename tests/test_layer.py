@@ -3193,6 +3193,361 @@ def test_a_new_p_value_reranks_every_model():
     assert by_id["c"]["rank"] < by_id["d"]["rank"]
 
 
+def test_an_ord_dataset_id_becomes_a_media_host_download_url():
+    """`raw.githubusercontent.com` serves the 131-byte git-LFS *pointer* for
+    these files, not the parquet - and a pointer parses as garbage rather than
+    failing cleanly. The `media.` host is required, and the shard is the first
+    two characters of the id (confirmed on four datasets in four shards).
+
+    Also pins the id cleaning: chemists paste a URL, a filename or
+    `ord_dataset-<id>` from a paper as often as the bare id.
+    """
+    from backend import ord_import as oi
+
+    real = "00005539a1e04c809a9a78647bea649c"
+    for form in (real, f"ord_dataset-{real}", f"ord_dataset-{real}.parquet",
+                 f"https://open-reaction-database.org/client/id/ord_dataset-{real}",
+                 f"  {real.upper()}  "):
+        assert oi.clean_dataset_id(form) == real, form
+    for bad in ("nope", "", None, "ord_dataset-xyz", real[:-1]):
+        try:
+            oi.clean_dataset_id(bad)
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError as e:
+            assert "32 hexadecimal" in str(e)
+
+    url = oi.dataset_url(real)
+    assert url.startswith("https://media.githubusercontent.com/media/"), url
+    assert "raw.githubusercontent.com" not in url
+    assert f"/data/{real[:2]}/ord_dataset-{real}.parquet" in url, url
+    # A git-LFS pointer served instead of the parquet is the failure that does
+    # NOT look like one: 131 bytes of text that pandas would try to parse.
+    # Tested by behaviour rather than by grepping the source - it must be
+    # refused, and the refusal must name the host rule.
+    import io
+    import urllib.request as _u
+
+    pointer = (b"version https://git-lfs.github.com/spec/v1\n"
+               b"oid sha256:" + b"a" * 64 + b"\nsize 274285\n")
+
+    class _Resp(io.BytesIO):
+        headers = {"Content-Length": str(len(pointer))}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    real_open = _u.urlopen
+    _u.urlopen = lambda *a, **k: _Resp(pointer)
+    dest = oi.ORD_DIR / f"ord_dataset-{real}.parquet"
+    existed = dest.exists()
+    try:
+        if existed:
+            return                       # do not disturb a real download
+        oi.fetch(real)
+        raise AssertionError("a git-LFS pointer must be refused, not parsed")
+    except ValueError as e:
+        assert "pointer" in str(e), str(e)
+        assert "media" in str(e), "the refusal must name the host that works"
+        assert not dest.exists(), "nothing should be left on disk"
+    finally:
+        _u.urlopen = real_open
+
+
+def test_an_ord_reaction_flattens_to_one_column_per_role():
+    """An ORD reaction holds its inputs in a map whose keys are **free text
+    chosen by the submitter** - `Base`, `amine`, `aryl halide`, `metal and
+    ligand` in the Buchwald-Hartwig set. Those keys are the columns, and they
+    differ between datasets, so a fixed schema would silently drop a variable.
+
+    A role holding several components is the case that matters: `metal and
+    ligand` is a ligand AND a Pd source in 748 of 750 reactions. The largest by
+    amount is kept and the others are named - never silently dropped.
+
+    Skips unless a decoded dataset is present, since `ord-schema` and the
+    gitignored download are both optional.
+    """
+    import glob
+    from backend import ord_import as oi
+    try:
+        oi._require_schema()
+    except ValueError:
+        return                                  # ord-schema not installed here
+    found = sorted(glob.glob(str(oi.ORD_DIR / "*.parquet"))) + \
+        sorted(glob.glob("/tmp/ord2.parquet"))
+    if not found:
+        return
+
+    df, rep = oi.flatten(found[0])
+    assert len(df) > 0 and "reaction_id" in df.columns
+    # the role keys come from the data, not from a list in the code
+    assert rep["role_keys"], rep
+    for key in rep["role_keys"]:
+        assert key in df.columns, key
+    # each role records what kind of thing it was (REACTANT/CATALYST/SOLVENT...)
+    assert set(rep["role_kinds"]) >= set(rep["role_keys"])
+    # a multi-component role keeps the largest and NAMES the rest
+    multi = rep["roles_with_several_components"]
+    if multi["role_keys"]:
+        assert "largest recorded amount" in multi["rule"]
+        assert multi["examples"] and multi["examples"][0]["also"], multi
+        assert multi["n_reactions_affected"] > 0
+    # completeness per column, so a role present on only some reactions is
+    # visible before the gap policy decides what to lose
+    assert rep["completeness"], rep
+    for c, v in rep["completeness"].items():
+        assert v["of"] == rep["n_reactions"], c
+    # and the outcome is suggested, never applied
+    assert oi.suggested_outcome(rep) in (None, *rep["measurement_columns"])
+    assert "CC-BY-SA" in rep["licence"]
+
+
+def test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank():
+    """Two measured facts, both of which fixed a design that looked fine.
+
+    **Full dummies plus an intercept are exactly rank-deficient**, and no
+    correlation filter substitutes for holding one out: the pairwise r between k
+    dummies is -1/(k-1), which is -0.50 at k = 3 and **-0.09 at k = 12** - below
+    every threshold in `PREPROCESSING`, and `standard` kept all three of three.
+
+    **The reference must be the most frequent level.**
+    `pd.get_dummies(drop_first=True)` drops alphabetically, which on a real table
+    made a 2-of-20 singleton the reference, measuring every other coefficient
+    against two observations. Found by writing this test wrong.
+    """
+    from backend import encoders as E, workflows
+
+    # the arithmetic that forces a reference level, asserted not described
+    for k in (2, 3, 6, 12):
+        n = 12 * k
+        lv = pd.Series([f"L{i % k}" for i in range(n)])
+        D = pd.get_dummies(lv).astype(float)
+        r = np.corrcoef(D.to_numpy(), rowvar=False)
+        off = r[~np.eye(k, dtype=bool)]
+        assert abs(off.min() - (-1.0 / (k - 1))) < 1e-9, k
+        # rank-deficient with the intercept
+        A = np.column_stack([np.ones(n), D.to_numpy()])
+        assert np.linalg.matrix_rank(A) < A.shape[1], k
+        # And the correlation filter only rescues k = 2, where the pair is
+        # r = -1. From k = 3 up it keeps every dummy - which is the whole
+        # reason a reference level has to be held out explicitly.
+        p = workflows.Preprocessor(workflows.PREPROCESSING["standard"]["steps"])
+        p.fit(D.set_axis([f"onehot.x::{c}" for c in D.columns], axis=1))
+        if k == 2:
+            assert len(p.keep) == 1, "at two levels r = -1 and one is dropped"
+        else:
+            assert len(p.keep) == k, (
+                f"at k = {k} the pairwise r is {-1 / (k - 1):.2f}, below every "
+                f"threshold, so all {k} survive: {p.keep}")
+
+    # the encoder holds one out, and it is the MOST FREQUENT one
+    v = pd.Series(["THF"] * 9 + ["toluene"] * 6 + ["DMA"] * 3 + ["MeCN"])
+    st = E.fit_one_hot(v, {"min_level_count": 2})
+    assert st["reference"] == "THF", st
+    assert sorted(st["levels"]) == ["DMA", "THF", "toluene"], st
+    assert st["pooled"] == ["MeCN"], st
+    frame, rec = E.apply_one_hot(v, st, "onehot.solvent")
+    assert "onehot.solvent::THF" not in frame.columns, "the reference is held out"
+    assert rec["reference_level"] == "THF"
+    assert "rank-deficient" in rec["reference_note"]
+    # full rank now, with the intercept
+    A = np.column_stack([np.ones(len(frame)), frame.to_numpy(float)])
+    assert np.linalg.matrix_rank(A) == A.shape[1], frame.columns.tolist()
+
+
+def test_a_singleton_level_is_pooled_because_the_first_pass_keeps_it():
+    """A level with one member is a descriptor that identifies one row and fits
+    it exactly. I assumed the first pass would prune it and **measured that it
+    does not**: min-max scaling maps a 0/1 column onto itself, so a 1-in-30
+    indicator has a scaled variance of 0.032 against
+    `prefilter.DEFAULT_MIN_VARIANCE = 1e-4`.
+    """
+    from backend import encoders as E, prefilter
+
+    n = 30
+    rare = pd.DataFrame({"oh_rare": [1.0] + [0.0] * (n - 1)})
+    v = prefilter._minmax(rare.astype(float)).var(ddof=0)["oh_rare"]
+    assert v > 100 * prefilter.DEFAULT_MIN_VARIANCE, (
+        f"a 1-in-{n} indicator has scaled variance {v:.4f}, far above the "
+        f"{prefilter.DEFAULT_MIN_VARIANCE} threshold - the first pass keeps it, "
+        f"which is why one_hot needs its own support rule")
+    kept, _rec = prefilter.apply(rare, max_correlation=0.99)
+    assert "oh_rare" in kept.columns, "confirmed: the first pass keeps it"
+
+    # so the encoder pools it
+    vals = pd.Series(["A"] * 14 + ["B"] * 14 + ["C"] + ["D"])
+    st = E.fit_one_hot(vals, {"min_level_count": 2})
+    assert sorted(st["pooled"]) == ["C", "D"], st
+    frame, rec = E.apply_one_hot(vals, st, "onehot.x")
+    assert "onehot.x::__other" in frame.columns
+    assert frame["onehot.x::__other"].sum() == 2.0
+    assert "identifies one row" in rec["pooled_note"]
+    # min_level_count = 1 keeps them, which is the mutation this guards
+    st1 = E.fit_one_hot(vals, {"min_level_count": 1})
+    assert st1["pooled"] == [], st1
+
+
+def test_a_library_encoder_refuses_a_column_that_does_not_resolve():
+    """A column that joins to nothing currently empties the matrix through
+    `drop_incomplete` and reads as "no usable ligands". The refusal has to name
+    the identity mode, because a SMILES column against a name-keyed database -
+    or the reverse - is the usual cause.
+    """
+    from backend import features
+
+    tbl = pd.DataFrame({
+        "ligand_smiles": [f"r{i}" for i in range(6)],
+        "reagent": ["not a structure"] * 6,
+        "temperature_c": [20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+    })
+    have = {fs.key for fs in features.list_sets() if fs.usable}
+    target = next((k for k in ("bunny_free_ligand", "NiH2_demo",
+                               "freeligand_demo") if k in have), None)
+    if target:
+        try:
+            features.matrix_from_encoders(
+                tbl, {"reagent": {"encoder": "library",
+                                  "params": {"feature_set": target}}},
+                identity_kind="name")
+            raise AssertionError("an unresolvable column must be refused")
+        except ValueError as e:
+            assert "resolve" in str(e), str(e)
+            assert "identif" in str(e).lower(), (
+                "the refusal must name the identity mode - it is the usual cause")
+
+    # a library encoder with no database chosen is refused by name
+    try:
+        features.matrix_from_encoders(
+            tbl, {"reagent": {"encoder": "library"}}, identity_kind="name")
+        raise AssertionError("a library encoder needs a database")
+    except ValueError as e:
+        assert "no database is chosen" in str(e), str(e)
+
+    # a text column assigned `numeric` is refused rather than coerced to NaN
+    try:
+        features.matrix_from_encoders(
+            tbl, {"reagent": {"encoder": "numeric"}}, identity_kind="name")
+        raise AssertionError("a text column must not be silently coerced")
+    except ValueError as e:
+        assert "not numbers" in str(e) and "One-hot" in str(e), str(e)
+
+
+def test_one_hot_blocks_are_not_swap_siblings_and_the_hash_tracks_the_plan():
+    """Two properties of the encoder matrix.
+
+    Replacing the `solvent=THF` indicator with `solvent=toluene` is a different
+    variable, not another reading of the same property - and at two levels the
+    pair is r = -1, so a twin search would offer it as a substitution that can
+    only win on noise. `descriptor_groups_swappable` says so, and `refine`
+    honours it.
+
+    And the plan is part of the matrix's identity: two runs differing only in how
+    `solvent` was encoded must not collide in the cache or read alike in the
+    manifest - the same argument that put `drop_cols` in the memo key.
+    """
+    from backend import features, refine
+
+    tbl = pd.DataFrame({
+        "ligand_smiles": [f"r{i}" for i in range(12)],
+        "solvent": ["THF"] * 6 + ["toluene"] * 4 + ["DMA"] * 2,
+        "temperature_c": np.linspace(20.0, 90.0, 12),
+    })
+    plan = {"solvent": {"encoder": "one_hot"},
+            "temperature_c": {"encoder": "numeric"}}
+    X, rec = features.matrix_from_encoders(tbl, plan, identity_kind="name")
+
+    sw = rec["descriptor_groups_swappable"]
+    assert sw["onehot.solvent::levels"] is False, sw
+    assert sw["file::all"] is True, sw
+    # refinement offers no alternatives inside a non-swappable block
+    groups = refine.candidate_groups(rec["descriptor_groups"],
+                                     rec["descriptor_columns"], sw)
+    onehot_cols = rec["descriptor_groups"]["onehot.solvent::levels"]
+    for c in onehot_cols:
+        assert not groups.get(c), (c, groups.get(c))
+    # and a twin map cannot smuggle them back in
+    twin = {onehot_cols[0]: onehot_cols[-1]} if len(onehot_cols) > 1 else {}
+    chosen, _r = refine.swap_candidates(
+        "both", list(onehot_cols), rec["descriptor_groups"], twin,
+        rec["descriptor_columns"], sw)
+    for c in onehot_cols:
+        assert not chosen.get(c), (c, chosen.get(c))
+
+    # the hash tracks the plan, not just the columns
+    other = {**plan, "solvent": {"encoder": "drop"}}
+    _X2, rec2 = features.matrix_from_encoders(tbl, other, identity_kind="name")
+    assert rec["matrix_hash"] != rec2["matrix_hash"]
+    # and the same plan twice gives the same hash
+    _X3, rec3 = features.matrix_from_encoders(tbl, plan, identity_kind="name")
+    assert rec["matrix_hash"] == rec3["matrix_hash"]
+    # a whole-reaction encoder would have to be alone; none is exclusive yet, so
+    # assert the mechanism exists rather than a specific encoder
+    from backend import encoders as E
+    assert any("exclusive" in spec for spec in E.ENCODERS.values())
+
+
+def test_column_encoders_survive_both_mapping_whitelists_as_a_dict():
+    """The trap that hit `group` twice, arriving by a new route.
+
+    `column_encoders` has to be in the upload whitelist AND the merge, or it is
+    silently dropped. And it is a **mapping**, so it cannot join the existing
+    `list(mapping[key])` loop - that would store a bare list of column names and
+    lose every encoder choice.
+    """
+    import inspect
+    from backend import sessions
+
+    src = inspect.getsource(sessions.set_mapping)
+    code = "\n".join(l for l in src.splitlines()
+                     if not l.strip().startswith("#"))
+    # its own dict branch, not the list loop
+    assert 'merged["column_encoders"] = dict(' in code, code[:400]
+    listed = code[code.index('for key in ("reference"'):]
+    assert '"column_encoders"' not in listed.split(")")[0], (
+        "column_encoders must NOT be in the list loop - list() would keep only "
+        "the column names")
+    # and in the upload whitelist
+    up = inspect.getsource(sessions._read_and_detect)
+    assert '"column_encoders"' in up, up[:400]
+
+
+def test_an_unknown_encoder_is_refused_not_defaulted():
+    """An encoder silently replaced by `numeric` would leave the manifest naming
+    an encoding the run did not use - and on a text column it produces a
+    descriptor of NaN which then drops every row through `drop_incomplete`,
+    reading as "no usable ligands" rather than as a wrong encoder.
+    """
+    from backend import encoders as E
+
+    assert E.clean_encoder(None) == "numeric"
+    assert E.clean_encoder("") == "numeric"
+    for bad in ("onehot", "ohe", "dummy", "categorical"):
+        try:
+            E.clean_encoder(bad, "solvent")
+            raise AssertionError(f"{bad!r} must be refused")
+        except ValueError as e:
+            assert "solvent" in str(e) and "Choose one of" in str(e)
+
+    # the legacy plain list still works, as "all of these, numeric"
+    assert E.clean_plan(["a", "b"]) == {
+        "a": {"encoder": "numeric", "params": {}},
+        "b": {"encoder": "numeric", "params": {}}}
+    # a bare string is accepted as the encoder name
+    assert E.clean_plan({"s": "one_hot"})["s"]["encoder"] == "one_hot"
+    # a column that is not in the table is refused by name
+    try:
+        E.clean_plan({"ghost": "numeric"}, ["real"])
+        raise AssertionError("an unknown column must be refused")
+    except ValueError as e:
+        assert "ghost" in str(e)
+
+    # every registry entry declares the two flags the rest of the code reads
+    for key, spec in E.ENCODERS.items():
+        assert "swappable" in spec and "exclusive" in spec, key
+        assert spec["label"] and spec["description"], key
+    # one-hot is NOT swappable, and numeric is
+    assert E.ENCODERS["one_hot"]["swappable"] is False
+    assert E.ENCODERS["numeric"]["swappable"] is True
+
+
 def test_a_remote_library_catalogue_entry_carries_what_it_costs():
     """Descriptor libraries can be downloaded instead of found on disk, and the
     catalogue has to be honest about three things that are easy to get wrong.

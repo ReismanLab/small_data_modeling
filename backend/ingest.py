@@ -676,6 +676,19 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
     for col in mapping.get("descriptor_columns", []):
         if col in df.columns and col not in out.columns:
             out[col] = pd.to_numeric(df[col], errors="coerce")
+    # Columns with a per-column encoder. Only the `numeric` ones are coerced:
+    # running `to_numeric` over a `solvent` column would turn it into NaN, and
+    # the one-hot encoder that is meant to read it would then see nothing. The
+    # rest are copied untouched, like reference/notes/group, so `clean.csv`
+    # keeps the raw value - which is also what leave-one-group-out needs.
+    for col, spec in (mapping.get("column_encoders") or {}).items():
+        if col not in df.columns or col in out.columns:
+            continue
+        kind = (spec or {}).get("encoder") if isinstance(spec, dict) else spec
+        if kind in (None, "", "numeric"):
+            out[col] = pd.to_numeric(df[col], errors="coerce")
+        elif kind != "drop":
+            out[col] = df[col]
 
     out["source_row"] = [i + 2 for i in range(len(df))]
     dropped = out["ligand_smiles"].isna()

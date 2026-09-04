@@ -69,6 +69,12 @@ DEFAULT_SPEC = {
     # while a file column is read off the row, so one matrix holding both would
     # carry two provenance chains with no way to tell which is which.
     "descriptor_columns": [],
+    # Per-column encoders: {column: {"encoder": ..., "params": {...}}}. The
+    # generalisation of `descriptor_columns`, which is still accepted and read
+    # as "all of these, numeric". A reaction row needs this, because its
+    # columns mean different things - a ligand looks up a database, a solvent is
+    # a category, a temperature is a number.
+    "column_encoders": {},
     # The upload's own hash, which is what provenance rests on when there is no
     # database version to fingerprint.
     "file_sha256_16": None,
@@ -250,7 +256,26 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # ---- 1. descriptor matrix -------------------------------------------- #
     prog("features", 0, 1, "Assembling descriptors")
     ligands = table["ligand_smiles"].tolist()
+    from . import encoders as enc
+
+    plan = enc.clean_plan(spec.get("column_encoders") or {}, list(table.columns))
     in_file = [c for c in (spec.get("descriptor_columns") or [])]
+    if plan and in_file:
+        # `descriptor_columns` IS a plan of all-numeric columns, so having both
+        # means two plans. Merged rather than refused: the list is the legacy
+        # shape, and an explicit encoder for the same column should win.
+        merged = enc.clean_plan(in_file, list(table.columns))
+        merged.update(plan)
+        plan, in_file = merged, []
+    if plan and spec["feature_sets"]:
+        raise ValueError(
+            f"This run asks for descriptors both per column ({len(plan)} "
+            f"column(s)) and from {len(spec['feature_sets'])} whole-table "
+            f"descriptor database(s). Pick one: the per-column assignments "
+            f"already say which database joins to which column, so a table-wide "
+            f"list would add a block of descriptors no column asked for. Clear "
+            f"the databases on the Descriptors step, or clear the per-column "
+            f"assignments on the Data step.")
     if in_file and spec["feature_sets"]:
         raise ValueError(
             f"This run asks for descriptors from BOTH the uploaded file "
@@ -259,7 +284,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
             f"ligand identity while a file column is read off the row, so mixing "
             f"them silently mixes two provenance chains in one matrix. Clear the "
             f"descriptor columns on the Data step, or untick the databases.")
-    if not in_file and not spec["feature_sets"]:
+    if not plan and not in_file and not spec["feature_sets"]:
         raise ValueError(
             "No descriptors. Either tick a descriptor database on the "
             "Descriptors step, or - if your descriptors are already columns of "
@@ -267,10 +292,20 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
 
     with man.step("build_feature_matrix", feature_sets=spec["feature_sets"],
                   descriptor_columns=in_file,
+                  column_encoders={c: v["encoder"] for c, v in plan.items()},
                   drop_incomplete=spec["drop_incomplete"],
                   drop_incomplete_columns=spec["drop_incomplete_columns"]) as st:
         st.inputs = {"table_hash": frame_hash(table), "n_ligands": len(ligands)}
-        if in_file:
+        if plan:
+            # Not cached, for the reason below: a correct key would have to
+            # carry every value from the table.
+            X_raw, feat_record = features.matrix_from_encoders(
+                table, plan, spec["drop_incomplete"],
+                spec["drop_incomplete_columns"],
+                file_sha256_16=spec.get("file_sha256_16"),
+                identity_kind=spec["identity_kind"])
+            st.cached, key = False, None
+        elif in_file:
             # Descriptors already in the spreadsheet. Not cached through
             # `cache.memo`: the key would have to carry every descriptor VALUE
             # to be correct - they come from the table, not from a versioned
@@ -758,7 +793,9 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                     swap_source=str(spec.get("swap_source")
                                     or "correlated_twins"),
                     twin_of=twins_by_wf[cand["workflow_id"]],
-                    metric=metric)
+                    metric=metric,
+                    swappable=(feat_record.get("descriptor_groups_swappable")
+                               or None))
                 if out.get("refinement", {}).get("n_swaps_accepted"):
                     out["cv_r2_is_optimised"] = True
                     out["cv_r2_nested_before_refinement"] = cand.get("cv_r2")

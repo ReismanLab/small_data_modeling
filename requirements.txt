@@ -29,3 +29,9 @@ pytest>=8.0
 # AQME is NOT required: BUNNY descriptors are precomputed, so the CSV workflow
 # needs ROBERT alone. See REFERENCES.md.
 # robert>=1.2
+
+# Open Reaction Database. Apache-2.0. Its datasets are parquet holding
+# serialized protobuf, so decoding needs this; the only new transitive
+# dependencies are protobuf and tqdm. Imported lazily, so the app starts and
+# every other feature works without it.
+ord-schema>=0.8.3

@@ -1312,6 +1312,259 @@ def matrix_from_table(table: pd.DataFrame, descriptor_columns: list[str],
     return X, record
 
 
+def matrix_from_encoders(table: pd.DataFrame, plan: dict,
+                         drop_incomplete: bool = True,
+                         drop_incomplete_columns: bool = False,
+                         keep_columns: list[str] | None = None,
+                         file_sha256_16: str | None = None,
+                         identity_kind: str = "smiles",
+                         pinned: dict | None = None
+                         ) -> tuple[pd.DataFrame, dict]:
+    """A descriptor matrix from a per-column encoder plan.
+
+    The third matrix builder, beside `build_matrix` (a curated library keyed by
+    ligand identity) and `matrix_from_table` (numeric columns read off the row).
+    It returns the same `(matrix, record)` contract as both, so the first pass,
+    the per-fold preprocessing, refinement, y-randomisation, COBRA and
+    `store.save` need no changes.
+
+    **Why here and not in `build_clean_table`.** Encoding in ingest would bake
+    one choice into `clean.csv`, so comparing one-hot against a library lookup
+    would mean re-uploading; `matrix_hash` could not cover the choice, so the
+    cache could serve the wrong matrix; and `clean.csv` would lose the raw
+    `solvent` column that leave-one-group-out needs. Here the plan is an
+    argument, so the hash covers it and a saved model pins it through `pinned`.
+
+    Column names carry the source column as well as the source, because two
+    columns may join the same database: `ligand.bunny_nih2::HOMO_Boltz`,
+    `onehot.solvent::toluene`, `file::temperature_c`.
+    """
+    from . import encoders as enc
+
+    plan = enc.clean_plan(plan, list(table.columns))
+    clash = enc.exclusive_conflict(plan)
+    if clash:
+        raise ValueError(clash)
+    live = enc.active(plan)
+    if not live:
+        raise ValueError(
+            "Every column is set to *Leave this column out*, so there are no "
+            "descriptors. Assign an encoder to at least one column on the Data "
+            "step, or tick a descriptor database instead.")
+
+    idx = pd.RangeIndex(len(table))
+    # Blocks, concatenated once at the end. Assigning 307 columns one at a time
+    # re-fragments the frame on every insert - pandas warns about it, and on a
+    # 12,849-row library it is slow enough to notice.
+    blocks: list[pd.DataFrame] = []
+    groups: dict[str, list[str]] = {}
+    swappable: dict[str, bool] = {}
+    per_column: dict[str, dict] = {}
+    state_out: dict[str, dict] = {}
+    library_fingerprints: list[dict] = []
+    pinned = pinned or {}
+
+    for col, spec in live.items():
+        kind, params = spec["encoder"], spec["params"]
+        values = table[col]
+
+        if kind == "numeric":
+            prefix = IN_FILE_PREFIX
+            name = f"{prefix}::{col}"
+            num = pd.to_numeric(values, errors="coerce")
+            bad = int(num.isna().sum() - values.isna().sum())
+            if bad > 0 and bad >= 0.5 * len(values):
+                examples = [str(v) for v in values[num.isna() & values.notna()]
+                            .head(3)]
+                raise ValueError(
+                    f"Column '{col}' is set to *Numeric*, but {bad} of "
+                    f"{len(values)} values are not numbers (first: "
+                    f"{', '.join(repr(e) for e in examples)}). Choose *One-hot* "
+                    f"for it if it is a category, or correct those cells. "
+                    f"Coercing them would give a descriptor that is blank for "
+                    f"most rows and then drop every one of them.")
+            blocks.append(pd.DataFrame({name: num.to_numpy(float)}, index=idx))
+            # One group, as `matrix_from_table` declares: a spreadsheet column
+            # does not say which property family it belongs to.
+            groups.setdefault(f"{prefix}::all", []).append(name)
+            swappable[f"{prefix}::all"] = enc.ENCODERS[kind]["swappable"]
+            per_column[col] = {"encoder": kind, "n_columns": 1,
+                               "columns": [name], "n_not_a_number": bad}
+
+        elif kind == "one_hot":
+            prefix = f"onehot.{col}"
+            state = pinned.get(col) or enc.fit_one_hot(values, params)
+            frame, rec = enc.apply_one_hot(values, state, prefix)
+            if frame.shape[1] == 0:
+                raise ValueError(
+                    f"One-hot on '{col}' produces no columns: it has one "
+                    f"distinct value, which every preprocessing recipe drops as "
+                    f"constant. Leave the column out instead.")
+            if state["n_levels"] >= len(table):
+                raise ValueError(
+                    f"One-hot on '{col}' would make one column per row: "
+                    f"{state['n_levels']} levels over {len(table)} rows. That is "
+                    f"an identity matrix - it fits any outcome exactly and "
+                    f"predicts nothing. Pick a column whose values repeat, or "
+                    f"look this one up in a descriptor database.")
+            if state["n_levels"] > enc.MAX_LEVELS:
+                raise ValueError(
+                    f"One-hot on '{col}' has {state['n_levels']} levels, above "
+                    f"the {enc.MAX_LEVELS} this app allows. Raise "
+                    f"`min_level_count` to pool the rare ones, or use a "
+                    f"descriptor database for this column.")
+            blocks.append(frame.astype(float).set_axis(idx))
+            # NOT swappable: the levels are mutually exclusive, not
+            # interchangeable readings of one property.
+            groups[f"{prefix}::levels"] = list(frame.columns)
+            swappable[f"{prefix}::levels"] = enc.ENCODERS[kind]["swappable"]
+            state_out[col] = state
+            per_column[col] = {"encoder": kind, "columns": list(frame.columns),
+                               **rec}
+
+        elif kind == "ordinal":
+            prefix = f"ordinal.{col}"
+            state = pinned.get(col) or enc.fit_ordinal(values, params, col)
+            frame, rec = enc.apply_ordinal(values, state, prefix)
+            blocks.append(frame.astype(float).set_axis(idx))
+            groups[f"{prefix}::rank"] = list(frame.columns)
+            swappable[f"{prefix}::rank"] = enc.ENCODERS[kind]["swappable"]
+            state_out[col] = state
+            per_column[col] = {"encoder": kind, "columns": list(frame.columns),
+                               **rec}
+
+        elif kind == "library":
+            set_key = params.get("feature_set")
+            if not set_key:
+                raise ValueError(
+                    f"Column '{col}' is set to *look it up in a descriptor "
+                    f"database* but no database is chosen for it. Pick one, or "
+                    f"choose a different encoder.")
+            fs = get_set(set_key)
+            keys = [identity.key(v, fs.identity_kind) for v in values]
+            n_ok = sum(1 for k in keys if k and fs.has(k))
+            if n_ok == 0 or n_ok < 0.2 * len(keys):
+                shown = [str(v) for v in values.dropna().head(3)]
+                raise ValueError(
+                    f"Looking '{col}' up in {set_key} joins by ligand identity, "
+                    f"and only {n_ok} of {len(keys)} values resolve (first few: "
+                    f"{', '.join(repr(x) for x in shown)}). That database "
+                    f"identifies ligands by "
+                    f"{identity.KINDS[fs.identity_kind]['label'].lower()} while "
+                    f"this table uses "
+                    f"{identity.KINDS[identity.clean_kind(identity_kind)]['label'].lower()}. "
+                    f"Use a database that carries these ligands, correct the "
+                    f"column, or model it as a category with One-hot.")
+            rows = fs.rows_for(keys, fold_enantiomers=bool(
+                params.get("fold_enantiomers", True)))
+            prefix = f"{col}.{set_key}"
+            block = rows.rename(columns={c: f"{prefix}::{c}" for c in rows.columns})
+            blocks.append(block.set_axis(idx))
+            here = set(block.columns)
+            # The library's OWN groups, so swapping %Vbur at 3.5 A for 4.0 A on
+            # this column stays a real physical substitution.
+            for g, members in fs.groups().items():
+                names = [f"{prefix}::{m}" for m in members
+                         if f"{prefix}::{m}" in here]
+                if names:
+                    groups[f"{prefix}::{g}"] = names
+                    swappable[f"{prefix}::{g}"] = (
+                        enc.ENCODERS[kind]["swappable"] and g != "ungrouped")
+            library_fingerprints.append({"column": col, **fs.fingerprint()})
+            per_column[col] = {
+                "encoder": kind, "feature_set": set_key,
+                "n_columns": int(rows.shape[1]),
+                "n_resolved": int(n_ok), "n_rows": int(len(keys)),
+                "n_unresolved": int(len(keys) - n_ok),
+                "identity_kind": fs.identity_kind,
+                "n_resolved_via_mirror": len(
+                    rows.attrs.get("resolved_via_mirror", {})),
+            }
+        else:                                               # pragma: no cover
+            raise ValueError(f"Encoder '{kind}' has no implementation.")
+
+    X = pd.concat(
+        [pd.DataFrame({"ligand_smiles": table["ligand_smiles"].to_numpy()},
+                      index=idx)] + blocks, axis=1)
+    desc = [c for c in X.columns if c != "ligand_smiles"]
+    if not desc:
+        raise ValueError("The encoder plan produced no descriptor columns.")
+
+    # The same three-way gap policy as the other builders, in the same order:
+    # columns first, so the rows that step rescues are then complete and kept.
+    dropped_columns: list[str] = []
+    if keep_columns is not None:
+        want = [c for c in keep_columns if c in desc]
+        dropped_columns = [c for c in desc if c not in set(want)]
+        X = X[["ligand_smiles"] + want]
+        desc = want
+    elif drop_incomplete_columns:
+        gap = [c for c in desc if X[c].isna().any()]
+        dropped_columns = gap
+        X = X.drop(columns=gap)
+        desc = [c for c in desc if c not in set(gap)]
+
+    incomplete = (X[desc].isna().any(axis=1) if desc
+                  else pd.Series(False, index=X.index))
+    record = {
+        "source": "column_encoders",
+        "feature_sets": library_fingerprints,
+        "source_file_sha256_16": file_sha256_16,
+        "column_encoders": {c: {"encoder": s["encoder"], "params": s["params"]}
+                            for c, s in plan.items()},
+        "per_column": per_column,
+        # Pinned so a saved model reuses the levels it was fitted with rather
+        # than re-deriving them from a new table.
+        "encoder_state": state_out,
+        "chem": chem.fingerprint(),
+        "identity_kind": identity.clean_kind(identity_kind),
+        "unreadable_query_ligands": [],
+        "library_issues": [],
+        "descriptor_groups": {g: v for g, v in groups.items() if v},
+        # Which groups refinement may swap within. A one-hot block is not one:
+        # its levels are mutually exclusive. Read by `refine.swap_candidates`.
+        "descriptor_groups_swappable": swappable,
+        "resolved_via_mirror": {},
+        "n_resolved_via_mirror": sum(
+            v.get("n_resolved_via_mirror", 0) for v in per_column.values()),
+        "handed_descriptors_blanked": [],
+        "n_ligands_in": int(len(table)),
+        "n_incomplete": int(incomplete.sum()),
+        "dropped_ligands": (X.loc[incomplete, "ligand_smiles"].tolist()
+                            if drop_incomplete else []),
+        "drop_incomplete": drop_incomplete,
+        "drop_incomplete_columns": bool(drop_incomplete_columns),
+        "dropped_columns": dropped_columns,
+        "n_dropped_columns": len(dropped_columns),
+        "columns_pinned_to_saved_model": keep_columns is not None,
+        "gap_policy": ("the columns the saved model was fitted on"
+                       if keep_columns is not None else
+                       "descriptors with a gap were dropped"
+                       if drop_incomplete_columns else
+                       "ligands with a gap were dropped" if drop_incomplete else
+                       "everything kept; gaps filled per fold with the training "
+                       "median"),
+        "built_utc": utc_now(),
+    }
+    if drop_incomplete and incomplete.any():
+        X = X[~incomplete]
+    record["kept_rows"] = X.index.tolist()
+    record["n_ligands_out"] = int(len(X))
+    record["descriptor_columns"] = [c for c in X.columns if c != "ligand_smiles"]
+    record["matrix_hash"] = content_hash({
+        "cols": record["descriptor_columns"],
+        "ligands": X["ligand_smiles"].tolist(),
+        "source_file": file_sha256_16,
+        # The plan and the fitted level sets are part of the identity of this
+        # matrix: two runs differing only in how `solvent` was encoded must not
+        # collide in the cache or read alike in the manifest.
+        "plan": record["column_encoders"],
+        "state": state_out,
+        "sets": [f.get("feature_set") for f in library_fingerprints],
+    })
+    return X, record
+
+
 def build_matrix(ligands: list[str], set_keys: list[str],
                  drop_incomplete: bool = True,
                  drop_incomplete_columns: bool = False,

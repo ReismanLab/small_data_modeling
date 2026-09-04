@@ -17,7 +17,7 @@ from . import (cache, chem, depict, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime,
                sessions, store, thermo, validity, workflows,
-               identity, remote_libraries)
+               identity, remote_libraries, ord_import)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable, utc_now
 
@@ -176,6 +176,122 @@ async def upload(file: UploadFile = File(...), sheet: str | None = Form(None),
     finally:
         tmp_path.unlink(missing_ok=True)
     return ok(state)
+
+
+# Live ORD imports, by dataset id. Same reason as the library installs: some of
+# these datasets are large, and decoding a protobuf per reaction takes a while.
+_ORD_IMPORTS: dict[str, dict] = {}
+
+
+def _ord_worker(did: str, project_name: str | None, max_reactions: int | None) -> None:
+    st = _ORD_IMPORTS[did]
+
+    def prog(done: int, total: int | None) -> None:
+        st["bytes_done"] = int(done)
+        st["bytes_total"] = int(total) if total else None
+        st["message"] = f"Downloading {done / 1e6:.1f} MB"
+
+    try:
+        st["message"] = "Fetching the dataset"
+        got = ord_import.fetch(did, progress=prog)
+        st.update(message="Decoding the reactions", **{"fetch": got})
+        df, report = ord_import.flatten(got["path"], max_reactions=max_reactions)
+        if df.empty:
+            raise ValueError(
+                f"Dataset {did} decoded to no usable reactions. Its "
+                f"{report['n_unparseable']} record(s) could not be parsed.")
+
+        # Written to a CSV and pushed through the SAME `sessions.create` the
+        # upload route uses. One session-creation path means the header-row
+        # detection, the column mapping, the provenance chain and the file hash
+        # all behave identically whether a table arrived from a spreadsheet or
+        # from ORD.
+        st["message"] = f"Preparing {len(df)} reactions"
+        ord_import.ORD_DIR.mkdir(parents=True, exist_ok=True)
+        csv_path = ord_import.ORD_DIR / f"ord_dataset-{did}.csv"
+        df.to_csv(csv_path, index=False)
+        state = sessions.create(csv_path, f"ord_dataset-{did}.csv", None, None,
+                                project_name or f"ORD {did[:8]}")
+
+        # Set the mapping deliberately, because detection's defaults are wrong
+        # for a reaction table in two ways that would quietly destroy it.
+        #
+        # 1. It picks the first SMILES-parsing column as the ligand - here
+        #    `metal and ligand` - and that column has 27 distinct values over 750
+        #    reactions. The default replicate policy would then average the
+        #    yields of the 27 catalysts across every aryl halide and amine, and
+        #    750 reactions would become 27 rows.
+        # 2. A reaction row is not identified by any one molecule. It is
+        #    identified by the REACTION, so `reaction_id` is the key and the
+        #    replicate policy is "none": every reaction is its own row and
+        #    nothing is pooled.
+        #
+        # The role columns are then free to become descriptors rather than being
+        # swept into the grouping candidates, which is what the per-column
+        # encoders need.
+        outcome = ord_import.suggested_outcome(report)
+        mapping = {
+            "ligand": "reaction_id",
+            "ee": None, "yield": None, "outcome": None,
+            "group": [c for c in ("reaction_type",) if c in df.columns],
+        }
+        if outcome == "measured_yield":
+            mapping["yield"] = outcome
+        elif outcome:
+            mapping["outcome"] = outcome
+        state = sessions.set_mapping(state["session_id"], mapping,
+                                     replicate_policy="none",
+                                     identity_kind="name")
+        sessions.note(state["session_id"], "ord_import",
+                      {"dataset_id": did, "url": got["url"],
+                       "sha256_16": got["sha256_16"], "report": report,
+                       "mapping_note": (
+                           "reaction_id is the identity and replicates are kept: "
+                           "a reaction row is not identified by any one molecule, "
+                           "and keying on a reagent column would average "
+                           "unrelated reactions together.")})
+        st.update(status="done", session_id=state["session_id"],
+                  report=report, suggested_outcome=ord_import.suggested_outcome(report),
+                  message=f"Imported {report['n_reactions']} reactions, "
+                          f"{len(report['role_keys'])} reaction roles")
+    except Exception as exc:                                # noqa: BLE001
+        st.update(status="failed", error=str(exc),
+                  message=f"Could not import: {exc}")
+
+
+@app.post("/api/sessions/from-ord")
+def import_ord(body: dict):
+    """Start importing an Open Reaction Database dataset as a new session."""
+    did = ord_import.clean_dataset_id(body.get("dataset_id"))
+    live = _ORD_IMPORTS.get(did)
+    if live and live.get("status") == "running":
+        raise ValueError(f"Dataset {did[:8]} is already importing "
+                         f"({live.get('message', '')}). Wait for it to finish.")
+    _ORD_IMPORTS[did] = {"status": "running", "dataset_id": did,
+                         "bytes_done": 0, "bytes_total": None,
+                         "message": "Queued", "started_utc": utc_now()}
+    threading.Thread(
+        target=_ord_worker,
+        args=(did, body.get("project_name"), body.get("max_reactions")),
+        daemon=True).start()
+    return ok({"started": True, **_ORD_IMPORTS[did]})
+
+
+@app.get("/api/sessions/from-ord/{dataset_id}")
+def import_ord_status(dataset_id: str):
+    """How the ORD import is going, or how it went."""
+    st = _ORD_IMPORTS.get(ord_import.clean_dataset_id(dataset_id))
+    return ok(dict(st) if st else {"status": "idle"})
+
+
+@app.get("/api/ord/url/{dataset_id}")
+def ord_url(dataset_id: str):
+    """Where a dataset id resolves to. Useful when a download has to be done by
+    hand, and it is the one piece of the rule worth being able to check."""
+    did = ord_import.clean_dataset_id(dataset_id)
+    return ok({"dataset_id": did, "url": ord_import.dataset_url(did),
+               "note": "git-LFS: the media. host is required; "
+                       "raw.githubusercontent.com serves a 131-byte pointer."})
 
 
 @app.post("/api/sessions/{session_id}/reread")
@@ -670,7 +786,11 @@ def request_calc(body: dict):
 # --------------------------------------------------------------------------- #
 @app.get("/api/workflows")
 def workflow_catalog():
+    from . import encoders as enc
     return ok({**workflows.catalog(),
+               # The per-column encoder registry, so the Data step can offer
+               # them without restating their labels.
+               "encoders": enc.catalog(),
                # Served rather than written into `app.jsx`, so the screening
                # view's ee <-> ddG display switch cannot drift from the constants
                # the modelling actually used. The paper truncated R to 0.001987;
@@ -705,6 +825,9 @@ def _session_identity(session_id: str, spec: dict) -> dict:
     if not spec.get("descriptor_columns"):
         spec["descriptor_columns"] = list(
             (st.get("mapping") or {}).get("descriptor_columns") or [])
+    if not spec.get("column_encoders"):
+        spec["column_encoders"] = dict(
+            (st.get("mapping") or {}).get("column_encoders") or {})
     # The session stores it under "file", not "file_info" - reading the wrong key
     # left `source_file_sha256_16` as None on a real run, and that hash is the
     # ONLY provenance an in-file run has: with no database to fingerprint, it is
@@ -723,9 +846,21 @@ def _prepare(session_id: str, spec: dict):
     over a library matrix for a run that will use file columns would be an
     estimate of a different run.
     """
+    from . import encoders as enc
+
     table = sessions.clean_table(session_id)
+    plan = enc.clean_plan(spec.get("column_encoders") or {}, list(table.columns))
     in_file = list(spec.get("descriptor_columns") or [])
-    if in_file:
+    if plan:
+        merged = enc.clean_plan(in_file, list(table.columns))
+        merged.update(plan)
+        X, record = features.matrix_from_encoders(
+            table, merged,
+            spec.get("drop_incomplete", True),
+            spec.get("drop_incomplete_columns", False),
+            file_sha256_16=spec.get("file_sha256_16"),
+            identity_kind=spec.get("identity_kind", "smiles"))
+    elif in_file:
         X, record = features.matrix_from_table(
             table, in_file,
             spec.get("drop_incomplete", True),

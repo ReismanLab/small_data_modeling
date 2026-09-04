@@ -52,7 +52,9 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
                # measurements is the chemist's call, and pre-ticking them would
                # quietly decide it - on a BUNNY-style upload every one of these
                # is a measurement, not a descriptor.
-               "descriptor_columns": []}
+               "descriptor_columns": [],
+               # A DICT, not a list - see the merge below for why that matters.
+               "column_encoders": {}}
     issues, summary = ingest.validate(
         df, mapping, detected.get("identity_kind", identity.DEFAULT_KIND))
     df.to_csv(d / "raw.csv", index=False)
@@ -256,6 +258,14 @@ def set_mapping(session_id: str, mapping: dict,
     # "group" is here so a detected rxn/batch column survives a user-confirmed
     # mapping. It was omitted, so confirming the mapping silently discarded the
     # only columns leave-one-group-out could have used.
+    # `column_encoders` is a MAPPING, so it cannot go in the list loop below:
+    # `list(mapping[key])` would store it as a bare list of column names and
+    # lose every encoder choice - the same silent drop that hit `group` twice,
+    # arriving by a new route.
+    if "column_encoders" in mapping and mapping["column_encoders"] is not None:
+        merged["column_encoders"] = dict(mapping["column_encoders"])
+    merged.setdefault("column_encoders", {})
+
     for key in ("reference", "notes", "keep_numeric", "group",
                 # `descriptor_columns` must be in BOTH this merge and the upload
                 # whitelist, or it is silently dropped - exactly what happened to
@@ -312,7 +322,15 @@ def set_mapping(session_id: str, mapping: dict,
                 if c not in {"ligand_smiles", "ligand_input", "source_row",
                              "n_replicates", "ddg", "ddg_in_file",
                              *ingest.MODELLABLE_OUTCOMES}
-                and c not in set(merged.get("descriptor_columns") or [])],
+                and c not in set(merged.get("descriptor_columns") or [])
+                # Only the NUMERIC-encoded columns are excluded. A one-hot
+                # `solvent` is still a legitimate leave-one-group-out column -
+                # though doing both at once is refused, because the indicator
+                # for the held-out group is constant on the training rows and
+                # dropped, leaving the reported model one descriptor short of
+                # the one that was scored.
+                and (merged.get("column_encoders") or {}).get(c, {})
+                    .get("encoder") not in ("numeric",)],
         }
         state["mode"] = "train" if state["clean"]["available_outcomes"] \
             else "virtual_screening"
