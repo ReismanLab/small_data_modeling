@@ -57,7 +57,7 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
                "column_encoders": {}}
     issues, summary = ingest.validate(
         df, mapping, detected.get("identity_kind", identity.DEFAULT_KIND))
-    df.to_csv(d / "raw.csv", index=False)
+    df.to_csv(d / "raw.csv", index=False, encoding="utf-8")
     return {
         "file_info": info,
         "table_hash": frame_hash(df),
@@ -167,22 +167,22 @@ def _preview(df: pd.DataFrame, n: int = 12) -> dict:
 
 
 def _write(d: Path, state: dict) -> None:
-    (d / "session.json").write_text(json.dumps(to_jsonable(state), indent=2))
+    (d / "session.json").write_text(json.dumps(to_jsonable(state), indent=2), encoding="utf-8")
 
 
 def get(session_id: str) -> dict:
-    return json.loads((_dir(session_id) / "session.json").read_text())
+    return json.loads((_dir(session_id) / "session.json").read_text(encoding="utf-8"))
 
 
 def raw_table(session_id: str) -> pd.DataFrame:
-    return pd.read_csv(_dir(session_id) / "raw.csv")
+    return pd.read_csv(_dir(session_id) / "raw.csv", encoding="utf-8")
 
 
 def clean_table(session_id: str) -> pd.DataFrame:
     p = _dir(session_id) / "clean.csv"
     if not p.exists():
         raise FileNotFoundError("Confirm the column mapping first")
-    return pd.read_csv(p)
+    return pd.read_csv(p, encoding="utf-8")
 
 
 # Bookkeeping columns the pipeline adds or consumes; never a grouping variable.
@@ -295,7 +295,7 @@ def set_mapping(session_id: str, mapping: dict,
     if not blocking:
         clean, report = ingest.build_clean_table(df, merged, replicate_policy,
                                                 identity_kind=id_kind)
-        clean.to_csv(d / "clean.csv", index=False)
+        clean.to_csv(d / "clean.csv", index=False, encoding="utf-8")
         state["clean"] = {
             **report,
             "columns": list(clean.columns),
@@ -372,7 +372,7 @@ def list_sessions() -> list[dict]:
         if not p.exists():
             continue
         try:
-            s = json.loads(p.read_text())
+            s = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
         out.append({

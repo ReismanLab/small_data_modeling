@@ -141,7 +141,7 @@ def main() -> None:
           "selected: " + ", ".join(f.split("::")[-1] for f in best["features"]))
 
     line("provenance")
-    man = json.loads((pipeline.RUNS_DIR / res["run_id"] / "manifest.json").read_text())
+    man = json.loads((pipeline.RUNS_DIR / res["run_id"] / "manifest.json").read_text(encoding="utf-8"))
     steps = [s["step"] for s in man["steps"]]
     for needed in ("build_feature_matrix", "split", "preprocess", "select_features",
                    "rank_candidates", "refine_descriptors", "y_randomisation"):

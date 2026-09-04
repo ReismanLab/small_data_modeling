@@ -460,7 +460,7 @@ def test_handoff_writes_sanitised_csvs(tmp_path=None):
                             ["L1", "L2", "L3", "L4"], fold, dest)
     assert rec["fixed_args"]["auto_fill"] is False
     assert rec["fixed_args"]["test_set"] == 0
-    train = pd.read_csv(rec["train_csv"])
+    train = pd.read_csv(rec["train_csv"], encoding="utf-8")
     assert all(c.isascii() and "," not in c for c in train.columns)
     assert robert_io.TARGET_COLUMN in train.columns
     argv = robert_io.command(rec, dest, models=["MVL", "RF"])
@@ -602,7 +602,7 @@ def _fixture_set(key="_testfixture"):
         "descriptor_groups": {"electronic": ["NBO_charge"],
                               "geometric": ["bite_angle"]},
     }))
-    _messy_descriptor_frame().to_csv(d / "descriptors.csv", index=False)
+    _messy_descriptor_frame().to_csv(d / "descriptors.csv", index=False, encoding="utf-8")
     os.environ[chem.TEXT_MATCHING_ENV] = "1"
     chem.canonical_smiles.cache_clear()
     try:
@@ -2690,14 +2690,14 @@ def test_the_selector_never_receives_hold_out_rows():
     assert sig == {"method", "params", "Xtr", "ytr", "max_descriptors", "groups"}, sig
 
     src = (Path(__file__).resolve().parent.parent
-           / "backend" / "pipeline.py").read_text()
+           / "backend" / "pipeline.py").read_text(encoding="utf-8")
     # the once-per-workflow call and the per-fold call, both training-indexed
     assert "pool.iloc[tr], y[tr]" in src
     assert "select_features(_m, _p, Zt, y[rows]" in src
     assert "rows = _tr[a]" in src, "the fold's rows must be a subset of tr"
 
     wsrc = (Path(__file__).resolve().parent.parent
-            / "backend" / "workflows.py").read_text()
+            / "backend" / "workflows.py").read_text(encoding="utf-8")
     i = wsrc.index("res = sparse_mlr.search(")
     call = wsrc[i:i + 400]
     assert "X_validation" not in call and "y_validation" not in call, (
@@ -2988,7 +2988,7 @@ def test_the_column_discard_is_part_of_the_cache_key():
     the silent-failure shape this project keeps finding."""
     from backend import pipeline
     src = (Path(__file__).resolve().parent.parent
-           / "backend" / "pipeline.py").read_text()
+           / "backend" / "pipeline.py").read_text(encoding="utf-8")
     i = src.index('cache.memo(')
     params = src[i:i + 600]
     assert '"drop_cols"' in params, (
@@ -3141,7 +3141,7 @@ def test_the_permutation_test_searches_the_pool_the_run_searched():
     room to find a good fit, and so an optimistically small p-value."""
     from backend import pipeline
     src = (Path(__file__).resolve().parent.parent
-           / "backend" / "pipeline.py").read_text()
+           / "backend" / "pipeline.py").read_text(encoding="utf-8")
     i = src.index("def validate_on_demand(")
     body = src[i:i + 4000]
     assert 'built["Xp_aug"]' in body, (
@@ -3649,6 +3649,63 @@ def test_column_encoders_survive_both_mapping_whitelists_as_a_dict():
     assert '"column_encoders"' in up, up[:400]
 
 
+def test_text_and_csv_io_names_utf8_so_windows_can_read_a_greek_descriptor():
+    """On Python 3.11 an unencoded `open`/`to_csv`/`read_text` uses
+    `locale.getpreferredencoding()` - UTF-8 on Linux and macOS, and **cp1252 on
+    Windows**. cp1252 cannot represent a Greek letter, and real descriptor names
+    contain them: `mu_max` is in MolSSI's amines library and `Nsigma_yy` is in
+    the Chem. Sci. C benchmark, so a Windows install would raise
+    UnicodeEncodeError while writing its own descriptor matrix.
+
+    BUNNY's own non-ASCII characters happen to be IN cp1252 - the angstrom, the
+    superscript two, the en-dash - which is why this was never hit before the
+    MolSSI libraries and the benchmark sets arrived.
+
+    Asserted as a property of the source, because the failure only appears on a
+    platform this is not developed on.
+    """
+    import re as _re
+    root = Path(__file__).resolve().parent.parent
+    files = sorted(root.glob("backend/*.py")) + sorted(root.glob("*.py")) \
+        + sorted(root.glob("tests/*.py")) + sorted(root.glob("data/benchmarks/*.py"))
+    offenders = []
+    for f in files:
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("#")[0]
+            if "encoding=" in code:
+                continue
+            # Skip this detector's own lines: they contain the very literals
+            # they look for, so the check would report itself.
+            if "offenders.append" in code or "_re.findall" in code:
+                continue
+            # `.read_text()` with no argument at all, and single-line csv calls
+            if _re.search(r"\.read_text\(\s*\)", code):
+                offenders.append(f"{f.name}:{n} read_text()")
+            for call in _re.findall(r"(?:\.to_csv|pd\.read_csv)\([^()\n]*\)", code):
+                offenders.append(f"{f.name}:{n} {call[:40]}")
+    assert not offenders, (
+        "these read or write text without naming an encoding, so they use "
+        "cp1252 on Windows and cannot round-trip a Greek descriptor name:\n  "
+        + "\n  ".join(offenders[:12]))
+
+    # and the round trip really works for the characters that matter
+    import tempfile
+    cols = ["\u03bc_max", "N\u03c3yy", "SASA_surface_area(\u00c5\u00b2)_max",
+            "%Vbur_Ni_octant_\u2013,+,\u2013_min"]
+    d = Path(tempfile.mkdtemp())
+    pd.DataFrame([[1.0] * len(cols)], columns=cols).to_csv(
+        d / "x.csv", index=False, encoding="utf-8")
+    back = pd.read_csv(d / "x.csv", encoding="utf-8")
+    assert list(back.columns) == cols, list(back.columns)
+    # cp1252 provably cannot: this is the failure being guarded, not a guess
+    for c in cols[:2]:
+        try:
+            c.encode("cp1252")
+            raise AssertionError(f"{c!r} was expected to be outside cp1252")
+        except UnicodeEncodeError:
+            pass
+
+
 def test_an_unknown_encoder_is_refused_not_defaulted():
     """An encoder silently replaced by `numeric` would leave the manifest naming
     an encoding the run did not use - and on a text column it produces a
@@ -3821,7 +3878,7 @@ def test_an_installed_library_records_the_url_and_the_hash_as_its_version():
     src = Path(features.FEATURES_DIR).parent / "_test_remote_src.csv"
     pd.DataFrame({"Compound_Name": ["lig1", "lig2", "lig3"],
                   "HOMO": [-5.1, -5.4, -5.2],
-                  "LUMO": [-1.1, -1.3, -1.2]}).to_csv(src, index=False)
+                  "LUMO": [-1.1, -1.3, -1.2]}).to_csv(src, index=False, encoding="utf-8")
     key = "_test_installed_lib"
     dest = Path(features.FEATURES_DIR) / key
     try:
@@ -3841,11 +3898,11 @@ def test_an_installed_library_records_the_url_and_the_hash_as_its_version():
         import shutil as _sh
         _sh.copy(src, dest / "descriptors.csv")
         digest = "abc123def4567890"
-        probe = pd.read_csv(src)
+        probe = pd.read_csv(src, encoding="utf-8")
         meta = features.installed_metadata(
             key, "https://example.org/lib.csv", digest, 4321, probe,
             "Compound_Name", "name", label="Example", source_name="Example Pub")
-        (dest / "metadata.json").write_text(_j.dumps(meta))
+        (dest / "metadata.json").write_text(_j.dumps(meta), encoding="utf-8")
 
         # the publisher's own fields are not invented: a plausible-looking made-up
         # provenance chain is worse than one with a stated gap
@@ -3998,7 +4055,7 @@ def test_the_published_doyle_model_is_reproduced():
         return                                  # archive not downloaded here
     from backend import ingest, identity
 
-    df = pd.read_csv(raw)
+    df = pd.read_csv(raw, encoding="utf-8")
     df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
 
     # detection has to find all three parts on its own, or the reproduction is
@@ -4418,7 +4475,7 @@ def test_the_model_catalogue_is_exhaustive_and_says_when_outcomes_are_mixed():
     sorts."""
     from backend import catalogue
     src = (Path(__file__).resolve().parent.parent
-           / "backend" / "catalogue.py").read_text()
+           / "backend" / "catalogue.py").read_text(encoding="utf-8")
     i = src.index("def models_for(")
     body = src[i:]
     assert "[:20]" not in body and "[:50]" not in body, "nothing may be truncated"
@@ -4578,7 +4635,7 @@ def test_a_null_sorts_last_in_both_directions():
     puts `null` first in one direction fills the top of the table with blanks and
     hides the ranking the sort was asked for. Mirrors `bySortKey` in app.jsx."""
     src = (Path(__file__).resolve().parent.parent
-           / "frontend" / "app.jsx").read_text()
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
     i = src.index("function bySortKey(")
     body = src[i:i + 700]
     assert "if (xn) return 1;" in body, "nulls must sort last regardless of dir"
@@ -4807,11 +4864,11 @@ def test_the_verdict_order_is_the_same_in_the_table_and_the_ranking():
     assert pipeline.VERDICT_ORDER == {"pass": 0, "untested": 1,
                                       "borderline": 2, "fail": 3}
     src = (Path(__file__).resolve().parent.parent
-           / "frontend" / "app.jsx").read_text()
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
     assert "const VERDICT_ORDER = { pass: 0, untested: 1, borderline: 2, fail: 3 }" in src
     # and `rerank` uses the constant rather than a second copy
     psrc = (Path(__file__).resolve().parent.parent
-            / "backend" / "pipeline.py").read_text()
+            / "backend" / "pipeline.py").read_text(encoding="utf-8")
     assert psrc.count('{"pass": 0, "untested": 1, "borderline": 2, "fail": 3}') == 1
 
 
@@ -4939,7 +4996,7 @@ def test_the_split_plot_names_the_molecules_and_hovers_only_on_points():
         if not p.exists():
             continue
         try:
-            r = _json.loads(p.read_text())
+            r = _json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
         g = r.get("grouping") or {}

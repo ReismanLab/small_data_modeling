@@ -232,8 +232,10 @@ def read_table(path: str | Path, sheet: str | int | None = None,
         if not given:
             header, reason = detect_header_row(
                 pd.read_csv(path, sep=sep, engine="python", header=None,
-                            nrows=probe_rows, dtype=object))
-        df = pd.read_csv(path, sep=sep, engine="python", header=int(header))
+                            nrows=probe_rows, dtype=object,
+                            encoding="utf-8"))
+        df = pd.read_csv(path, sep=sep, engine="python", header=int(header),
+                         encoding="utf-8")
         info["reader"] = "pandas.read_csv"
         info["separator"] = sep or "sniffed"
 

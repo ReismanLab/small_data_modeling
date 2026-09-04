@@ -44,7 +44,7 @@ from backend import ingest, identity                      # noqa: E402
 
 
 def _read(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, encoding="utf-8")
     # The BOM is the one thing that must be removed rather than tolerated: it is
     # welded to the first header cell of six of these files, and a key carrying
     # one matches nothing on either side of the join.
@@ -114,7 +114,7 @@ def main() -> int:
             continue
         info = describe(df)
         dest = OUT / f"{key}.csv"
-        df.to_csv(dest, index=False)
+        df.to_csv(dest, index=False, encoding="utf-8")
         rows.append({"key": key, "file": dest.name,
                      "source": str(path.relative_to(HERE)), **info})
         usable = bool(info["ligand_column"] and info["target_column"]
@@ -126,7 +126,7 @@ def main() -> int:
               f"target={str(info['target_column'])[:18]:18} "
               f"d={len(info['descriptor_columns'])}")
 
-    (OUT / "index.json").write_text(json.dumps(rows, indent=2))
+    (OUT / "index.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
 
     lines = [
         "# Benchmark tables, ready to upload",
@@ -188,7 +188,7 @@ def main() -> int:
         "`test_the_published_doyle_model_is_reproduced` in `tests/test_layer.py`",
         "guards the adjusted-R² figure, and skips when `raw/` is absent.",
     ]
-    (OUT / "INDEX.md").write_text("\n".join(lines) + "\n")
+    (OUT / "INDEX.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     n_ok = sum(1 for _k, _i, u in index if u)
     print(f"\n{n_ok}/{len(index)} datasets ready to upload -> {OUT}")
     print(f"see {OUT / 'INDEX.md'}")

@@ -73,9 +73,9 @@ def main() -> None:
         print(f"no examples found in {SOURCE}")
         return
     for src in sources:
-        cells = split_cells(src.read_text())
+        cells = split_cells(src.read_text(encoding="utf-8"))
         out = TARGET / (src.stem + ".ipynb")
-        out.write_text(json.dumps(to_notebook(cells), indent=1))
+        out.write_text(json.dumps(to_notebook(cells), indent=1), encoding="utf-8")
         n_code = sum(1 for k, _ in cells if k == "code")
         print(f"  {out.relative_to(ROOT)}  ({len(cells)} cells, {n_code} code)")
     print(f"\nOpen with:  jupyter lab {TARGET.relative_to(ROOT)}")

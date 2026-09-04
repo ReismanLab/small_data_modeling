@@ -223,6 +223,8 @@ contribute and *any* test written there passes with it deleted.
 | in `clean_backend`, default an unknown backend | `rxn_fingerprints.py` | `test_a_reaction_fingerprint_cannot_share_a_matrix_and_records_its_source` |
 | in `encode`, `min_support = 0` always | `rxn_fingerprints.py` | `test_a_rare_fingerprint_bit_is_dropped_for_the_same_reason_a_rare_level_is` |
 | in `build_reaction_smiles`, `".".join(sorted(left))` | `rxn_fingerprints.py` | `test_a_reaction_smiles_is_assembled_in_a_stable_order` |
+| drop `encoding="utf-8"` from any `to_csv` or `read_text` | any | `test_text_and_csv_io_names_utf8_so_windows_can_read_a_greek_descriptor` |
+| in `run.py`, return `bin/python` unconditionally | `run.py` | (manual: run it on Windows) |
 | in `clean_metric`, `return DEFAULT_METRIC` for an unknown name | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
 | flip `lower_is_better` on `rmse` to `False` | `workflows.py` | `test_rmse_and_r2_rank_identically_within_one_training_set` |
 | in `rerank`, ignore the recorded metric and use `DEFAULT_METRIC` | `pipeline.py` | `test_reranking_uses_the_metric_the_run_actually_ranked_by` |

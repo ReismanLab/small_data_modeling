@@ -241,7 +241,7 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
         return results
     except Exception as exc:
         man.finish("failed", error=f"{type(exc).__name__}: {exc}")
-        (run_dir / "error.txt").write_text(traceback.format_exc())
+        (run_dir / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
         write_progress(run_dir, "failed", 1, 1, str(exc), status="failed")
         raise
 
@@ -388,8 +388,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         raise ValueError(f"Only {len(y)} ligands have both descriptors and a "
                          f"{outcome} value - not enough to model.")
 
-    sub.to_csv(run_dir / "artifacts" / "modelling_table.csv", index=False)
-    X_raw.to_csv(run_dir / "artifacts" / "descriptor_matrix.csv", index=False)
+    sub.to_csv(run_dir / "artifacts" / "modelling_table.csv", index=False, encoding="utf-8")
+    X_raw.to_csv(run_dir / "artifacts" / "descriptor_matrix.csv", index=False, encoding="utf-8")
     man.set("dataset", {
         # `n_ligands` was `len(y)` - the ROW count, which is not the ligand count
         # whenever replicates are kept. On a real run it read 30 for 17 ligands,
@@ -994,7 +994,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         "models": finals,
         "cache": cache.stats(),
     }
-    (run_dir / "results.json").write_text(json.dumps(to_jsonable(results), indent=2))
+    (run_dir / "results.json").write_text(json.dumps(to_jsonable(results), indent=2), encoding="utf-8")
     man.set("summary", {
         "n_candidates": len(candidates), "n_kept": len(finals),
         "best_cv_r2": finals[0].get("cv_r2") if finals else None,
@@ -1034,8 +1034,8 @@ def rebuild_model_matrix(run_id: str, candidate_id: str) -> dict:
     wf = next(w for w in results["workflows"]
               if w["workflow_id"] == model["workflow_id"])
 
-    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv")
-    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv", encoding="utf-8")
+    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
     y = table[results["outcome"]].to_numpy(float)
     Xd_full = X.drop(columns=["ligand_smiles"])
     tr = np.array(wf["split"]["train_index"], int)
@@ -1263,7 +1263,7 @@ def load_results(run_id: str) -> dict:
     p = RUNS_DIR / run_id / "results.json"
     if not p.exists():
         raise FileNotFoundError(f"No results for run {run_id}")
-    return json.loads(p.read_text())
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _labels_for(keys, registry: dict) -> list[str]:
@@ -1320,10 +1320,10 @@ def list_runs() -> list[dict]:
         if not man_p.exists():
             continue
         try:
-            man = json.loads(man_p.read_text())
+            man = json.loads(man_p.read_text(encoding="utf-8"))
         except Exception:
             continue
-        prog = json.loads(prog_p.read_text()) if prog_p.exists() else {}
+        prog = json.loads(prog_p.read_text(encoding="utf-8")) if prog_p.exists() else {}
         summary = man.get("summary", {})
         spec = man.get("spec") or {}
         out.append({

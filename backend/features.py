@@ -70,7 +70,7 @@ def _read(path: Path) -> pd.DataFrame:
         return pd.read_parquet(path)
     if path.suffix == ".xlsx":
         return pd.read_excel(path)
-    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",")
+    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",", encoding="utf-8")
 
 
 def _norm(s: str) -> str:
@@ -114,7 +114,7 @@ class FeatureSet:
         src = self.dir / "source.json"
         if src.exists():
             try:
-                self.source = json.loads(src.read_text())
+                self.source = json.loads(src.read_text(encoding="utf-8"))
                 if not self.source.get("path"):
                     raise ValueError("it has no 'path'")
                 self.root = Path(self.source["path"]).expanduser()
@@ -142,7 +142,7 @@ class FeatureSet:
                 f"downloaded rather than online-only.")
         elif self.meta_path.exists():
             try:
-                self.meta = json.loads(self.meta_path.read_text())
+                self.meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
             except Exception as exc:
                 self.meta_error = f"metadata.json is not valid JSON: {exc}"
         else:
@@ -709,7 +709,7 @@ def install_from_url(key: str, url: str, *, label: str | None = None,
     # kept beside it so nothing is lost.
     if book.get("descriptor_sheet") and len(book.get("sheets") or []) > 1:
         dest = d / "descriptors.csv"
-        probe.to_csv(dest, index=False)
+        probe.to_csv(dest, index=False, encoding="utf-8")
         shutil.move(str(tmp), d / f"source_workbook{suffix}")
     else:
         dest = d / f"descriptors{suffix}"
@@ -1775,7 +1775,7 @@ def request_calculation(ligands: list[str], set_key: str, requested_by: str = ""
         "status": "pending",
     }
     path = REQUESTS_DIR / f"{req_id}.json"
-    path.write_text(json.dumps(to_jsonable(spec), indent=2))
+    path.write_text(json.dumps(to_jsonable(spec), indent=2), encoding="utf-8")
     return {"request_id": req_id, "path": str(path), "n_ligands": len(ligands)}
 
 
@@ -1783,7 +1783,7 @@ def list_requests() -> list[dict]:
     out = []
     for p in sorted(REQUESTS_DIR.glob("calc-*.json"), reverse=True):
         try:
-            d = json.loads(p.read_text())
+            d = json.loads(p.read_text(encoding="utf-8"))
             out.append({k: d.get(k) for k in
                         ("request_id", "created_utc", "target_feature_set",
                          "n_ligands", "status", "note")} | {"path": str(p)})

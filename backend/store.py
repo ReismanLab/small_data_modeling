@@ -169,7 +169,7 @@ def save(run_id: str, candidate_id: str, name: str, note: str = "") -> dict:
             "model must be rebuilt.",
         ],
     }
-    (d / "metadata.json").write_text(json.dumps(to_jsonable(meta), indent=2))
+    (d / "metadata.json").write_text(json.dumps(to_jsonable(meta), indent=2), encoding="utf-8")
     return {"folder": d.name, "path": str(d), "metadata": meta}
 
 
@@ -191,7 +191,7 @@ def list_saved() -> list[dict]:
         if not p.exists():
             continue
         try:
-            m = json.loads(p.read_text())
+            m = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
         # Widened: every one of these was already in metadata.json and was simply
@@ -221,7 +221,7 @@ def list_saved() -> list[dict]:
 
 
 def get_saved(folder: str) -> dict:
-    return json.loads((_folder(folder) / "metadata.json").read_text())
+    return json.loads((_folder(folder) / "metadata.json").read_text(encoding="utf-8"))
 
 
 def bundle_from_run(run_id: str, candidate_id: str) -> tuple[dict, dict]:

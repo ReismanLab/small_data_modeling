@@ -166,13 +166,13 @@ class Manifest:
     def load(cls, directory: Path) -> "Manifest":
         obj = cls.__new__(cls)
         obj.path = Path(directory) / "manifest.json"
-        obj.data = json.loads(obj.path.read_text())
+        obj.data = json.loads(obj.path.read_text(encoding="utf-8"))
         return obj
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_canonical(self.data), indent=2))
+        tmp.write_text(json.dumps(_canonical(self.data), indent=2), encoding="utf-8")
         tmp.replace(self.path)
 
     # -- steps -------------------------------------------------------------- #

@@ -70,7 +70,7 @@ def _ligands_for(run_dir: Path, model: dict) -> tuple[list[str], list[str]]:
     the labels are left blank rather than guessed - a tooltip naming the wrong
     ligand is worse than one naming none.
     """
-    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
     col = "ligand_smiles" if "ligand_smiles" in table.columns else table.columns[0]
     wf = model.get("workflow_id", "wf1")
     out = []
@@ -100,7 +100,7 @@ def _source(y, pred, ligands, kind: str, outcome: str) -> ColumnDataSource:
 def parity(run_dir: Path, candidate_id: str | None = None) -> dict:
     """Interactive predicted-vs-measured. Returns {script, div, ...}."""
     run_dir = Path(run_dir)
-    results = json.loads((run_dir / "results.json").read_text())
+    results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     m = _model(results, candidate_id)
     p = m["predictions"]
     outcome = results.get("outcome", "outcome")
@@ -184,8 +184,8 @@ def split_composition(run_dir: Path, workflow_id: str | None = None) -> dict:
     that would misrepresent what the model was fitted on.
     """
     run_dir = Path(run_dir)
-    results = json.loads((run_dir / "results.json").read_text())
-    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+    results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
     outcome = results.get("outcome", "outcome")
     y = table[outcome].to_numpy(float)
     ligands = table["ligand_smiles"].astype(str).tolist()

@@ -65,7 +65,7 @@ def parquet_available() -> bool:
 def _read_table(path: Path) -> pd.DataFrame:
     """Batches are read by their own extension, so the two can coexist."""
     return pd.read_parquet(path) if path.suffix == ".parquet" \
-        else pd.read_csv(path)
+        else pd.read_csv(path, encoding="utf-8")
 
 
 def _write_table(df: pd.DataFrame, path: Path, fmt: str | None = None) -> None:
@@ -77,7 +77,7 @@ def _write_table(df: pd.DataFrame, path: Path, fmt: str | None = None) -> None:
     if (fmt or path.suffix) == ".parquet":
         df.to_parquet(path, index=False)
     else:
-        df.to_csv(path, index=False)
+        df.to_csv(path, index=False, encoding="utf-8")
 
 
 def batch_suffix() -> str:
@@ -97,7 +97,7 @@ def is_store(root: Path) -> bool:
 def read_index(root: Path) -> dict:
     p = Path(root) / INDEX_NAME
     try:
-        idx = json.loads(p.read_text())
+        idx = json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise FileNotFoundError(f"{p} is missing - this is not an append-only store")
     except Exception as exc:
@@ -205,7 +205,7 @@ def load(root: Path, ligand_column: str | None = None,
             hit = _read_table(cached)
             side = cached.with_suffix(".report.json")
             if side.exists():
-                hit.attrs["load_report"] = json.loads(side.read_text())
+                hit.attrs["load_report"] = json.loads(side.read_text(encoding="utf-8"))
             return hit
         except Exception:
             cached.unlink(missing_ok=True)
@@ -407,7 +407,7 @@ def _atomic_write(path: Path, text: str) -> None:
     under the real name, or the sync client will upload the half.
     """
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
 

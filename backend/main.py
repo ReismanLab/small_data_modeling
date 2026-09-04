@@ -118,7 +118,7 @@ def index():
     *different* URL, which no cache can get wrong - and that is the difference
     between `./run.sh` reliably showing your changes and appearing to ignore them.
     """
-    html = (FRONTEND_DIR / "index.html").read_text()
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
     for asset in ("app.jsx", "app.css"):
         path = FRONTEND_DIR / asset
         if path.exists():
@@ -209,7 +209,7 @@ def _ord_worker(did: str, project_name: str | None, max_reactions: int | None) -
         st["message"] = f"Preparing {len(df)} reactions"
         ord_import.ORD_DIR.mkdir(parents=True, exist_ok=True)
         csv_path = ord_import.ORD_DIR / f"ord_dataset-{did}.csv"
-        df.to_csv(csv_path, index=False)
+        df.to_csv(csv_path, index=False, encoding="utf-8")
         state = sessions.create(csv_path, f"ord_dataset-{did}.csv", None, None,
                                 project_name or f"ORD {did[:8]}")
 
@@ -1019,7 +1019,7 @@ def progress(run_id: str):
     # key as a failed request, which a failed *run* is not
     if "error" in live:
         live["run_error"] = live.pop("error")
-    return ok({**json.loads(p.read_text()), **live})
+    return ok({**json.loads(p.read_text(encoding="utf-8")), **live})
 
 
 @app.get("/api/runs/{run_id}")
@@ -1032,7 +1032,7 @@ def get_manifest(run_id: str):
     p = RUNS_DIR / _safe_id("run id", run_id) / "manifest.json"
     if not p.exists():
         raise HTTPException(404, f"No run {run_id}")
-    return ok(json.loads(p.read_text()))
+    return ok(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/runs/{run_id}/plots")
@@ -1556,7 +1556,7 @@ def _measured_outcomes(meta: dict, ligands: list[str]):
             / "modelling_table.csv")
     if not path.exists():
         return None
-    table = pd.read_csv(path)
+    table = pd.read_csv(path, encoding="utf-8")
     if "ligand_smiles" not in table.columns or meta["outcome"] not in table.columns:
         return None
     by_ligand = (table.groupby("ligand_smiles")[meta["outcome"]].mean().to_dict())

@@ -111,11 +111,11 @@ def prepare(X: pd.DataFrame, y, ligand_ids, fold: dict, destination: Path,
     tr = np.array(fold["train_index"], int)
     te = np.array(fold["test_index"], int)
     train_path = destination / "robert_train.csv"
-    frame.iloc[tr].to_csv(train_path, index=False)
+    frame.iloc[tr].to_csv(train_path, index=False, encoding="utf-8")
     test_path = None
     if len(te):
         test_path = destination / "robert_test.csv"
-        frame.iloc[te].to_csv(test_path, index=False)
+        frame.iloc[te].to_csv(test_path, index=False, encoding="utf-8")
 
     record = {
         "train_csv": str(train_path),
@@ -172,7 +172,7 @@ def run(record: dict, destination: Path, models=None, extra=None,
     proc = subprocess.run(argv, capture_output=True, text=True,
                           timeout=timeout, cwd=str(destination))
     log = Path(destination) / "robert_stdout.txt"
-    log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
+    log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr, encoding="utf-8")
     return {
         "ran": proc.returncode == 0,
         "returncode": proc.returncode,
@@ -216,7 +216,7 @@ def collect(destination: Path, name_map: dict | None = None) -> dict:
     curation = {}
     for rel in found["curated_csvs"]:
         try:
-            cols = list(pd.read_csv(destination / rel, nrows=0).columns)
+            cols = list(pd.read_csv(destination / rel, nrows=0, encoding="utf-8").columns)
         except Exception:
             continue
         model = rel.split("CURATE_")[-1].replace(".csv", "") \

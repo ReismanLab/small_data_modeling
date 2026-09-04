@@ -112,7 +112,7 @@ def main() -> None:
         # leave 6 ligands out of the second database, to exercise coverage warnings
         if key == "freeligand_demo":
             df = df.iloc[:-6].reset_index(drop=True)
-        df.to_csv(d / "descriptors.csv", index=False)
+        df.to_csv(d / "descriptors.csv", index=False, encoding="utf-8")
         (d / "metadata.json").write_text(json.dumps(
             metadata(key, label, "Synthetic data for interface testing."), indent=2))
         frames[key] = df
@@ -142,7 +142,7 @@ def main() -> None:
     table = pd.concat([table, table.iloc[[0]]], ignore_index=True)  # a replicate
 
     p = DEMO / "demo_ligand_results.csv"
-    table.to_csv(p, index=False)
+    table.to_csv(p, index=False, encoding="utf-8")
     table.to_excel(DEMO / "demo_ligand_results.xlsx", index=False)
     print(f"wrote {p}  ({len(table)} rows, with deliberate mistakes)")
     print("\nStart the app, then drop data/demo/demo_ligand_results.csv on it.")

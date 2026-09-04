@@ -141,14 +141,14 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
         raise ValueError(f"Unknown plot '{kind}'")
 
     run_dir = RUNS_DIR / run_id
-    results = json.loads((run_dir / "results.json").read_text())
+    results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     tag = "-".join(filter(None, [kind, candidate_id, workflow_id]))
     out = run_dir / "plots" / f"{tag}.png"
     if out.exists() and not refresh:
         return out
 
     if kind == "outcome_distribution":
-        table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+        table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
         y = table[results["outcome"]].dropna().to_numpy(float)
         fig, ax = _fig()
         ax.hist(y, bins=min(20, max(5, len(y) // 3)), color="#4a6fa5",
@@ -162,7 +162,7 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
         ax.legend()
 
     elif kind == "split_composition":
-        table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv")
+        table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
         y = table[results["outcome"]].to_numpy(float)
         wf = next((w for w in results["workflows"]
                    if workflow_id in (None, w["workflow_id"])), results["workflows"][0])
@@ -197,7 +197,7 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
 
     elif kind == "descriptor_correlation":
         m = _model(results, candidate_id)
-        X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv")
+        X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv", encoding="utf-8")
         cols = [c for c in m["features"] if c in X.columns]
         C = np.corrcoef(X[cols].to_numpy(float), rowvar=False) if len(cols) > 1 \
             else np.array([[1.0]])

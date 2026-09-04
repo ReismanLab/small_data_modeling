@@ -1244,6 +1244,35 @@ a new control looking missing. `main.index` rewrites `/static/app.jsx` to
 `?v=<mtime>`, which makes an edited file a different URL that no cache can get
 wrong. This is what makes `./run.sh` reliably show your changes.
 
+## Platform
+
+Developed on macOS; **Linux is equivalent, Windows needs the two things below.**
+
+**Text I/O names UTF-8 explicitly, everywhere.** On Python 3.11 an unencoded
+`open`/`to_csv`/`read_text` uses `locale.getpreferredencoding()` — UTF-8 on Linux
+and macOS, **cp1252 on Windows**. cp1252 cannot represent a Greek letter, and
+real descriptor names contain them: `μ_max` is in MolSSI's amines library and
+`Nσyy` in the Chem. Sci. C benchmark, so a Windows install raised
+`UnicodeEncodeError` writing its own descriptor matrix. BUNNY's own non-ASCII
+characters — `Å`, `²`, the en-dash — all happen to be *in* cp1252, which is why
+this was invisible until the MolSSI libraries and the benchmark sets arrived.
+`test_text_and_csv_io_names_utf8_so_windows_can_read_a_greek_descriptor` scans
+the source and fails on a new unencoded call. JSON is safe either way:
+`json.dumps` escapes non-ASCII by default and nothing here passes
+`ensure_ascii=False`.
+
+**`run.py` is the portable entry point.** `run.sh` is bash and hard-codes
+`.venv/bin/python`, which is `.venv\Scripts\python.exe` on Windows. `run.py`
+branches on `os.name`, is standard-library only, and takes `--install` and
+`--port`.
+
+Everything else was checked and is fine: paths go through `pathlib`, the atomic
+writes use `Path.replace` (which is `os.replace` and overwrites on Windows), and
+the one `subprocess` call passes a list with no shell. The optional
+dependencies all have Windows wheels (`ord-schema` → protobuf; `drfp` → xgboost).
+Note `descriptors.py status --verify` and the docs still say
+`./.venv/bin/python`; on Windows that is `.venv\Scripts\python`.
+
 ## Invariants — do not regress these
 
 Each has a named test in `tests/test_layer.py`. Most exist because the failure
