@@ -25,8 +25,13 @@ is missing so a database can never quietly lose its provenance.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import shutil
+import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Iterable
 
@@ -569,6 +574,388 @@ def catalog() -> list[dict]:
 # --------------------------------------------------------------------------- #
 # connecting an external store
 # --------------------------------------------------------------------------- #
+# A ceiling on a downloaded descriptor file. `aryl_bromide` is 12,849 molecules
+# and the largest MolSSI file measured is ~5 MB, so 200 MB is far above anything
+# real and exists to stop a redirect to something else filling the disk.
+MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+
+
+def install_from_url(key: str, url: str, *, label: str | None = None,
+                     description: str = "", ligand_column: str = "Compound_Name",
+                     identity_kind: str = "name", citation: str = "",
+                     licence: str = "", source_name: str = "",
+                     note: str = "", progress=None) -> dict:
+    """Download a descriptor library and install it as a local database.
+
+    The counterpart to `connect`, which points at a folder that already exists.
+    Here the folder is created from a URL, and the file's own **sha256 is the
+    provenance**: a remote library has no version we control, so re-installing
+    after the publisher edits their file must produce a visibly different
+    database rather than the same key with different numbers.
+
+    `metadata.json` is generated, not copied, because the publisher does not ship
+    one in this repo's shape. It is checked with `check_metadata` exactly as a
+    hand-written one is, so a gap is reported rather than discovered when the set
+    fails to load.
+
+    `identity_kind` defaults to `"name"` because that is what the MolSSI files
+    are: measured against this repo's own copy of the same data, their
+    spreadsheet carries `Compound_Name` and no SMILES column at all. Passing
+    `"smiles"` for such a file would report every ligand as unreadable.
+    """
+    name = str(key).strip()
+    if not SAFE_KEY.fullmatch(name) or ".." in name or len(name) > 128 or name == ".":
+        raise ValueError(f"'{name[:60]}' is not a usable name - letters, digits, "
+                         f"dot, dash and underscore only")
+
+    u = str(url).strip()
+    # https only. Not pedantry: this writes a file into the app's own data
+    # directory from a name the caller supplied, and a downgrade to http would
+    # let anything on the path decide what the descriptors are.
+    if not u.lower().startswith("https://"):
+        raise ValueError(f"Descriptor libraries are downloaded over https only, "
+                         f"and this URL is '{u[:60]}'. If the file is already on "
+                         f"this machine, use Connect instead and give its folder.")
+
+    d = FEATURES_DIR / name
+    local = (d / "metadata.json").exists() or any(
+        (d / n).exists() for n in DATA_FILENAMES)
+    if local and not (d / "source.json").exists():
+        raise ValueError(
+            f"'{name}' already exists here as a local database. Pick a different "
+            f"name, or move data/features/{name} aside first - otherwise the "
+            f"local copy would be shadowed and easy to forget about.")
+
+    suffix = "".join(Path(u.split("?")[0]).suffixes[-1:]) or ".xlsx"
+    if suffix not in (".xlsx", ".csv", ".tsv", ".parquet"):
+        raise ValueError(
+            f"'{suffix}' is not a descriptor table this app can read. It reads "
+            f".xlsx, .csv, .tsv and .parquet.")
+
+    tmp = Path(tempfile.mkdtemp(prefix="descriptor-dl-")) / f"download{suffix}"
+    sha = hashlib.sha256()
+    total = 0
+    req = urllib.request.Request(u, headers={"User-Agent": "nn-workflow/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as out:
+            declared = r.headers.get("Content-Length")
+            if declared and int(declared) > MAX_DOWNLOAD_BYTES:
+                raise ValueError(
+                    f"{u} declares {int(declared) / 1e6:.0f} MB, above the "
+                    f"{MAX_DOWNLOAD_BYTES / 1e6:.0f} MB ceiling. If that is "
+                    f"genuinely the library, download it yourself and use "
+                    f"Connect.")
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"{u} sent more than the "
+                        f"{MAX_DOWNLOAD_BYTES / 1e6:.0f} MB ceiling and was "
+                        f"stopped. Download it yourself and use Connect.")
+                sha.update(chunk)
+                out.write(chunk)
+                if progress:
+                    progress(total, int(declared) if declared else None)
+    except urllib.error.HTTPError as e:
+        raise ValueError(
+            f"{u} returned HTTP {e.code}. The publisher may have renamed or "
+            f"withdrawn the file; open the library page and check.") from e
+    except urllib.error.URLError as e:
+        raise ValueError(f"Could not reach {u}: {e.reason}. Check the network, "
+                         f"or download the file and use Connect.") from e
+
+    if total == 0:
+        raise ValueError(f"{u} returned an empty file. Nothing was installed.")
+
+    digest = sha.hexdigest()[:16]
+    # Read it before installing: a file that pandas cannot open must not become a
+    # database that fails later with the cause a step away. A publisher's
+    # workbook may put its values on a later sheet - see
+    # `read_descriptor_workbook`.
+    try:
+        probe, book = read_descriptor_workbook(tmp, ligand_column)
+    except Exception as e:
+        raise ValueError(f"Downloaded {total / 1e6:.1f} MB from {u}, but it could "
+                         f"not be read as a table ({type(e).__name__}: {e}). "
+                         f"Nothing was installed.") from e
+
+    # DETECTED, not assumed. Some of these libraries ship structures on an
+    # identifier sheet and some do not, and a library with SMILES is worth much
+    # more than one without - it keeps enantiomer folding, the scaffold split and
+    # the structure drawings. Assuming "name" for all of them threw that away.
+    smiles_col = book.get("smiles_column")
+    if smiles_col and identity_kind == "name":
+        ligand_column, identity_kind = smiles_col, "smiles"
+        book["identity_upgraded"] = (
+            f"This library ships structures on its {book['identifier_sheet']!r} "
+            f"sheet, so it is keyed on SMILES rather than on the name - which "
+            f"keeps enantiomer folding, the scaffold split and the structure "
+            f"drawings.")
+
+    if ligand_column not in probe.columns:
+        raise ValueError(
+            f"The downloaded file has no '{ligand_column}' column, so there is "
+            f"nothing to identify a ligand by. Its first columns are "
+            f"{', '.join(map(str, probe.columns[:6]))}. Install it with Connect "
+            f"and set `ligand_column` in metadata.json by hand.")
+
+    d.mkdir(parents=True, exist_ok=True)
+    # Written as CSV rather than moved as-is when the workbook needed resolving:
+    # `FeatureSet` reads one table, and re-deriving "which sheet, joined how"
+    # on every load would repeat a judgement made once here. The original is
+    # kept beside it so nothing is lost.
+    if book.get("descriptor_sheet") and len(book.get("sheets") or []) > 1:
+        dest = d / "descriptors.csv"
+        probe.to_csv(dest, index=False)
+        shutil.move(str(tmp), d / f"source_workbook{suffix}")
+    else:
+        dest = d / f"descriptors{suffix}"
+        shutil.move(str(tmp), dest)
+    shutil.rmtree(tmp.parent, ignore_errors=True)
+
+    n_desc = sum(1 for c in probe.columns
+                 if c != ligand_column
+                 and pd.api.types.is_numeric_dtype(probe[c]))
+    meta = installed_metadata(
+        name, u, digest, total, probe, ligand_column, identity_kind,
+        label=label, description=description, citation=citation,
+        licence=licence, source_name=source_name, note=note, workbook=book)
+    (d / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fs = FeatureSet(d)
+    return {
+        "key": name,
+        "url": u,
+        "bytes": int(total),
+        "sha256_16": digest,
+        "n_ligands": int(len(probe)),
+        "n_descriptors": n_desc,
+        "identity_kind": identity_kind,
+        "ligand_column": ligand_column,
+        # Named, not implied: everything a name key cannot do.
+        "identity": identity.describe(identity_kind),
+        "workbook": book,
+        "metadata_problems": check_metadata(meta),
+        "summary": fs.summary(),
+    }
+
+
+# Sheet names a publisher uses for the block of descriptor values, and for the
+# block that carries structures. Ordered by preference. Discovered by surveying
+# the MolSSI workbooks: `nn-ligands-hydride` is a single unnamed `Sheet1`, while
+# `sulfonimidamides` has six sheets - `Identifiers` (Compound_Name + SMILES),
+# `Descriptors` (Compound_Name + 300 values), then PCA and conformer blocks.
+# Reading only the first sheet gave "0 descriptors" for the second kind, which is
+# how this was found.
+DESCRIPTOR_SHEETS = ("Descriptors", "descriptors", "Descriptor", "Data")
+IDENTIFIER_SHEETS = ("Identifiers", "identifiers", "Identifier", "Structures")
+
+# Column names that hold a structure, surveyed across all sixteen downloadable
+# libraries. Five spellings in three places, which is why this is a list and not
+# an assumption: `Sheet1.smiles` (aryl_bromide, lowercase, in the descriptor
+# sheet itself), `Identifiers.SMILES`, `Identifiers.Canonical_SMILES`
+# (primary/secondary amines), `all_properties.SMILES` (sulfonyl fluorides),
+# `DFT.SMILES` (sulfonates, quinones). Only the three BUNNY libraries have none.
+SMILES_COLUMN_NAMES = ("smiles", "canonical_smiles", "smiles_canonical",
+                       "structure")
+
+
+def _smiles_column(frame: pd.DataFrame) -> str | None:
+    """The structure column of a frame, whatever the publisher called it."""
+    for c in frame.columns:
+        if str(c).strip().lower() in SMILES_COLUMN_NAMES:
+            return c
+    return None
+
+
+def _parse_sheet(book, sheet: str, report: dict) -> pd.DataFrame:
+    """One sheet, with the header row found rather than assumed.
+
+    `primary-amines` puts `Unnamed: 0, Unnamed: 1, x1, x2, ...` above its real
+    names, so a plain read gave 172 columns of which **none** were numeric - the
+    first data row was the header. This is the same defect
+    `ingest.detect_header_row` already solves for uploaded sheets, so it is
+    reused rather than re-solved: it was written against 22 real case-study
+    sheets and has a test for each outcome.
+    """
+    from . import ingest
+
+    probe = book.parse(sheet, header=None, nrows=ingest.HEADER_SEARCH_ROWS + 5)
+    row, why = ingest.detect_header_row(probe)
+    df = book.parse(sheet, header=row)
+    df.columns = [str(c).strip() for c in df.columns]
+    if row:
+        report["header_row"] = int(row)
+        report["header_row_reason"] = why
+    return df
+
+
+def read_descriptor_workbook(path: Path, ligand_column: str) -> tuple[pd.DataFrame, dict]:
+    """The descriptor table out of a publisher's workbook, plus what was found.
+
+    A single-sheet file is read as it stands. A multi-sheet workbook is not: its
+    first sheet may be an identifier block with no descriptors at all, and the
+    values sit on a later one. So the descriptor sheet is chosen by name where a
+    known name is present and otherwise by *which sheet has the most numeric
+    columns* - a fact about the data rather than a guess about the publisher's
+    naming.
+
+    Where a separate identifier sheet carries structures, they are joined in on
+    `ligand_column`, because a library with SMILES is worth far more than one
+    without: it keeps enantiomer folding, the scaffold split and the structure
+    drawings that a name key gives up.
+
+    The PCA and conformer sheets are deliberately left out. `Descriptors_PCA` and
+    `PCA_Coordinates` are *derived* from the descriptor block, so including them
+    would feed a model its own principal components alongside their inputs, and
+    `All_Conformer_Properties` is one row per conformer rather than per molecule.
+    """
+    report: dict = {"sheets": [], "descriptor_sheet": None,
+                    "identifier_sheet": None, "smiles_column": None,
+                    "sheets_ignored": [], "why": ""}
+    if path.suffix != ".xlsx":
+        df = _read(path)
+        df.columns = [str(c).strip() for c in df.columns]
+        report["why"] = f"{path.suffix} file, read as one table"
+        return df, report
+
+    book = pd.ExcelFile(path)
+    report["sheets"] = list(book.sheet_names)
+    if len(book.sheet_names) == 1:
+        df = _parse_sheet(book, book.sheet_names[0], report)
+        report["descriptor_sheet"] = book.sheet_names[0]
+        report["why"] = "one sheet, read as it stands"
+        here = _smiles_column(df)
+        if here:
+            report["smiles_column"] = here
+            report["identifier_sheet"] = book.sheet_names[0]
+            report["n_with_smiles"] = int(df[here].notna().sum())
+    else:
+        named = [sh for sh in book.sheet_names if sh in DESCRIPTOR_SHEETS]
+        if named:
+            pick, why = named[0], f"the sheet named {named[0]!r}"
+        else:
+            counts = {}
+            for sh in book.sheet_names:
+                head = book.parse(sh, nrows=5)
+                counts[sh] = sum(1 for c in head.columns
+                                 if pd.api.types.is_numeric_dtype(head[c]))
+            pick = max(counts, key=lambda k: counts[k])
+            why = (f"{pick!r}, the sheet with the most numeric columns "
+                   f"({counts[pick]})")
+        df = _parse_sheet(book, pick, report)
+        report["descriptor_sheet"] = pick
+        report["why"] = f"{len(book.sheet_names)} sheets; took {why}"
+        report["sheets_ignored"] = [sh for sh in book.sheet_names if sh != pick]
+
+        # In the descriptor sheet itself first - `aryl_bromide`, `kraken` and
+        # `cyanoarenes` all carry their structures there, and looking only at
+        # sibling sheets missed them.
+        here = _smiles_column(df)
+        if here:
+            report["smiles_column"] = here
+            report["identifier_sheet"] = pick
+            report["n_with_smiles"] = int(df[here].notna().sum())
+
+        # Otherwise from a sibling sheet, joined on the shared key.
+        for sh in ([] if here else list(IDENTIFIER_SHEETS) + list(book.sheet_names)):
+            if sh == pick or sh not in book.sheet_names:
+                continue
+            other = _parse_sheet(book, sh, {})
+            smi = _smiles_column(other)
+            if smi and ligand_column in other.columns and ligand_column in df.columns:
+                keep = other[[ligand_column, smi]].dropna().drop_duplicates(
+                    subset=[ligand_column])
+                before = len(df)
+                df = df.merge(keep, on=ligand_column, how="left")
+                report["identifier_sheet"] = sh
+                report["smiles_column"] = smi
+                report["n_with_smiles"] = int(df[smi].notna().sum())
+                report["n_rows"] = before
+                report["sheets_ignored"] = [x for x in report["sheets_ignored"]
+                                            if x != sh]
+                break
+    return df, report
+
+
+def installed_metadata(name: str, url: str, digest: str, n_bytes: int,
+                       probe: pd.DataFrame, ligand_column: str,
+                       identity_kind: str, *, label: str | None = None,
+                       description: str = "", citation: str = "",
+                       licence: str = "", source_name: str = "",
+                       note: str = "", workbook: dict | None = None) -> dict:
+    """The `metadata.json` for a downloaded library.
+
+    Extracted from `install_from_url` so it can be tested without standing up a
+    web server. It was not, at first, and a mutation removing the file hash from
+    the version string survived the test that was supposed to guard it.
+
+    Two fields are deliberately *not* invented. `computation.method` and
+    `level_of_theory` say that the publisher does not state them in
+    machine-readable form and point at the library page, rather than guessing
+    "DFT" - a provenance chain that reads plausibly and is made up is worse than
+    one with a stated gap.
+    """
+    return {
+        "name": name,
+        "label": label or name,
+        "description": description,
+        # The file's hash IS the version. There is nothing else to pin: the
+        # publisher exposes no version number, so an edited file has to read as a
+        # different database.
+        "version": f"downloaded-{digest}",
+        "ligand_column": ligand_column,
+        "identity_kind": identity_kind,
+        "exclude_columns": [],
+        "computation": {
+            "method": "not stated by the publisher in machine-readable form",
+            "software": "not stated by the publisher in machine-readable form",
+            "level_of_theory": "see the library page named in provenance.source",
+        },
+        "provenance": {
+            "computed_by": source_name or "see provenance.source",
+            "computed_on": "not stated by the publisher; downloaded "
+                           + utc_now()[:10],
+            "source": url,
+            "source_sha256_16": digest,
+            "source_bytes": int(n_bytes),
+            "downloaded_utc": utc_now(),
+            "notes": (note or "") + (
+                " Descriptor values are read, not recomputed, by this pipeline. "
+                "The computation fields above are deliberately not invented - "
+                "read the library page for how these numbers were produced."),
+        },
+        "citation": citation,
+        "licence": licence,
+        # One group, for the same reason `matrix_from_table` declares one: the
+        # publisher's spreadsheet does not say which property family a column
+        # belongs to, and inventing families from the names would be a guess
+        # presented as metadata.
+        "descriptor_groups": {
+            "all": [],
+            "_matching": "Ungrouped on purpose. This file arrived as a flat "
+                         "spreadsheet with no declared property families, so "
+                         "every descriptor is offered as one group. The "
+                         "axis-based swap groups (condensation, radius, site) "
+                         "are still derived from the real column names by "
+                         "backend/names.py.",
+        },
+        "delivered_file": {
+            "n_ligands": int(len(probe)),
+            "n_columns": int(probe.shape[1]),
+            "ligand_column": ligand_column,
+            # Which sheet the values came from and which were left out. A
+            # workbook with six sheets is a judgement, and the judgement belongs
+            # in the provenance rather than in the reader's head.
+            "workbook": workbook or {},
+            "checked_on": utc_now()[:10],
+        },
+    }
+
+
 def connect(key: str, path: str, note: str = "") -> dict:
     """Point a database key at a folder elsewhere on this machine.
 

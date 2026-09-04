@@ -3193,6 +3193,186 @@ def test_a_new_p_value_reranks_every_model():
     assert by_id["c"]["rank"] < by_id["d"]["rank"]
 
 
+def test_a_remote_library_catalogue_entry_carries_what_it_costs():
+    """Descriptor libraries can be downloaded instead of found on disk, and the
+    catalogue has to be honest about three things that are easy to get wrong.
+
+    The download URLs were found by reading the publisher's own JavaScript, not
+    from documentation, so they are recorded rather than re-derived at runtime -
+    and an entry that cannot be downloaded must say why rather than be omitted,
+    because a chemist looking for `anilines` or Auto-QChem should learn what
+    happened to it.
+    """
+    from backend import remote_libraries as rl, identity
+
+    cat = rl.catalogue()
+    assert len(cat) >= 17, len(cat)
+    keys = [e["key"] for e in cat]
+    assert len(set(keys)) == len(keys), "keys must be unique"
+
+    for e in cat:
+        assert e["page_url"].startswith("https://"), e["key"]
+        # Every entry says whether it can be installed, and an unavailable one
+        # gives a reason. A silent None would read as "not tried yet".
+        if e["available"]:
+            assert e["download_url"] and e["download_url"].startswith("https://")
+            assert e["why_not"] is None
+        else:
+            assert e["download_url"] is None
+            assert e["why_not"], f"{e['key']} must say why it is unavailable"
+
+    # the two known-unavailable ones, by name, so a future edit cannot quietly
+    # promise them
+    by_key = {e["key"]: e for e in cat}
+    assert by_key["molssi_anilines"]["available"] is False
+    assert "404" in by_key["molssi_anilines"]["why_not"]
+    assert by_key["autoqchem"]["available"] is False
+    assert "GPL" in by_key["autoqchem"]["why_not"], (
+        "the licence is the reason its code cannot be vendored, and should say so")
+
+    # Identity is DETECTED per library, not assumed. Measured by reading all
+    # sixteen workbooks: thirteen ship structures - under five different column
+    # names in three different places - and only the three BUNNY libraries do
+    # not. Assuming "name" for all of them (the first version of this file)
+    # would have thrown away enantiomer folding, the scaffold split and the
+    # structure drawings for thirteen libraries that support them.
+    molssi = [e for e in cat if e["source"] == "molssi" and e["available"]]
+    smiles_keyed = [e for e in molssi if e["identity_kind"] == "smiles"]
+    name_keyed = [e for e in molssi if e["identity_kind"] == "name"]
+    assert len(smiles_keyed) >= 13, [e["slug"] for e in smiles_keyed]
+    assert {e["slug"] for e in name_keyed} == {
+        "nn-ligands-hydride", "nn-ligands-fluoride", "nn-ligands-ligand-only"}, (
+        "only the three BUNNY libraries ship without a structure column")
+    for e in molssi:
+        assert e["identity_kind"] in ("smiles", "name"), e["slug"]
+        # a smiles-keyed entry must name the column its file actually uses -
+        # `smiles`, `SMILES` and `Canonical_SMILES` all occur
+        if e["identity_kind"] == "smiles":
+            assert "smiles" in e["ligand_column"].lower(), e["ligand_column"]
+        else:
+            assert e["ligand_column"] == "Compound_Name", e["slug"]
+        # and the size is recorded, because these run to 113 MB and an install
+        # is a background job for that reason
+        assert e["megabytes"] and e["megabytes"] > 0, e["slug"]
+    assert max(e["megabytes"] for e in molssi) > 100, (
+        "if the largest is under 100 MB someone has trimmed the measured sizes; "
+        "acids is 113 MB and that is why installs are asynchronous")
+    assert not identity.supports("name", "fold_enantiomers")
+
+    # The publisher's claimed descriptor count and the file's real one disagree,
+    # so both are carried. kraken's page says 576 and its spreadsheet has 195;
+    # showing only one of the two would misstate what an install delivers.
+    disagree = [e["slug"] for e in molssi
+                if e["in_file_descriptors"] and e["n_descriptors"]
+                and e["in_file_descriptors"] != e["n_descriptors"]]
+    assert disagree, ("the two counts are recorded separately because they "
+                      "differ; if none differ, one of them is being copied "
+                      "from the other")
+
+    # refusals name the entry and the fix
+    try:
+        rl.get("no_such_library")
+        raise AssertionError("an unknown key must be refused")
+    except KeyError as e:
+        assert "Available:" in str(e)
+    for key in ("molssi_anilines", "autoqchem"):
+        try:
+            rl.installable(key)
+            raise AssertionError(f"{key} must refuse to install")
+        except ValueError as e:
+            assert str(e).strip(), key
+
+    # BUNNY is in here, and its recorded count is the publisher's NEWER one -
+    # 1097 against the 1068 of the local copy. If this ever reads 1068 someone
+    # has "corrected" it to match the local file, which is the wrong direction.
+    assert by_key["molssi_nn_ligands_hydride"]["n_molecules"] == 1097
+
+
+def test_the_remote_library_routes_are_declared_before_the_key_route():
+    """FastAPI matches routes in declaration order, so a literal path has to be
+    declared before a parameterised one that would also match it.
+
+    With `/api/features/{key}` first, `GET /api/features/remote` resolved as
+    key="remote" and returned "Unknown feature database 'remote'" - a 404 for a
+    route that exists, found only by calling it. Asserted on the app's own route
+    table rather than by a live request, so it holds without a server.
+    """
+    from backend import main as backend_main
+
+    paths = [getattr(r, "path", "") for r in backend_main.app.routes]
+    key_route = paths.index("/api/features/{key}")
+    for literal in ("/api/features/remote",
+                    "/api/features/remote/{key}/install",
+                    "/api/features/remote/drift"):
+        assert literal in paths, literal
+        assert paths.index(literal) < key_route, (
+            f"{literal} is declared after /api/features/{{key}}, which will "
+            f"swallow it as key='remote'")
+    # the same hazard for the two that already existed
+    assert paths.index("/api/features/descriptor-names") < key_route
+
+
+def test_an_installed_library_records_the_url_and_the_hash_as_its_version():
+    """A downloaded library has no version we control, so the file's own sha256
+    IS the version. Without it, a publisher editing their spreadsheet gives the
+    same database key different numbers with nothing to show it changed.
+
+    Runs against a locally written file rather than the network, so it tests the
+    installer's contract rather than the publisher's uptime.
+    """
+    import json as _j
+    from backend import features, identity
+
+    src = Path(features.FEATURES_DIR).parent / "_test_remote_src.csv"
+    pd.DataFrame({"Compound_Name": ["lig1", "lig2", "lig3"],
+                  "HOMO": [-5.1, -5.4, -5.2],
+                  "LUMO": [-1.1, -1.3, -1.2]}).to_csv(src, index=False)
+    key = "_test_installed_lib"
+    dest = Path(features.FEATURES_DIR) / key
+    try:
+        # file:// is refused - https only. Not pedantry: this writes into the
+        # app's own data directory from a caller-supplied name.
+        try:
+            features.install_from_url(key, f"file://{src}")
+            raise AssertionError("a non-https URL must be refused")
+        except ValueError as e:
+            assert "https" in str(e)
+
+        # The REAL metadata builder, not a hand-written copy of it. Written by
+        # hand first, and a mutation dropping the file hash from the version
+        # string then survived this test - which is why
+        # `features.installed_metadata` was extracted.
+        dest.mkdir(parents=True, exist_ok=True)
+        import shutil as _sh
+        _sh.copy(src, dest / "descriptors.csv")
+        digest = "abc123def4567890"
+        probe = pd.read_csv(src)
+        meta = features.installed_metadata(
+            key, "https://example.org/lib.csv", digest, 4321, probe,
+            "Compound_Name", "name", label="Example", source_name="Example Pub")
+        (dest / "metadata.json").write_text(_j.dumps(meta))
+
+        # the publisher's own fields are not invented: a plausible-looking made-up
+        # provenance chain is worse than one with a stated gap
+        assert "not stated" in meta["computation"]["method"]
+        assert "not stated" in meta["computation"]["software"]
+        assert meta["provenance"]["source_bytes"] == 4321
+        fs = features.FeatureSet(dest)
+        assert features.check_metadata(meta) == [], features.check_metadata(meta)
+        assert fs.identity_kind == "name"
+        assert digest in fs.meta["version"], (
+            "the file hash must be the version - there is nothing else to pin")
+        assert fs.meta["provenance"]["source"].startswith("https://")
+        assert len(fs.descriptor_columns) == 2, fs.descriptor_columns
+        # and the join key is computed by `identity.key`, as on the table side
+        assert set(fs.df["_key"]) == {identity.key(v, "name")
+                                      for v in ("lig1", "lig2", "lig3")}
+    finally:
+        src.unlink(missing_ok=True)
+        import shutil as _sh2
+        _sh2.rmtree(dest, ignore_errors=True)
+
+
 def test_a_possible_outcome_is_never_offered_as_a_descriptor():
     """The worst failure this file could produce, and it was live.
 

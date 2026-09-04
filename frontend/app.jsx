@@ -986,6 +986,172 @@ function PrefilterPanel({ session, featureSets, drop, dropCols, spec, setSpec,
   );
 }
 
+/* Descriptor libraries that can be downloaded rather than found on disk.
+
+   Shown as a list with a one-line description and a link to the publisher's own
+   page, because that page is the better account of how the numbers were made.
+   An entry that cannot be downloaded is listed WITH the reason rather than
+   omitted - a chemist looking for anilines or Auto-QChem should learn what
+   happened to it, not conclude the app never heard of it. */
+function RemoteLibraries({ setError, onInstalled }) {
+  const [open, setOpen] = useState(false);
+  const [cat, setCat] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [done, setDone] = useState(null);
+  const [prog, setProg] = useState(null);
+
+  useEffect(() => {
+    if (!open || cat) return;
+    api("/api/features/remote").then(setCat).catch(e => setError(e.message));
+  }, [open, cat]);
+
+  /* Started, then polled. `acids` is 113 MB and a 113 MB xlsx also takes
+     openpyxl a while, so the request returns at once and the progress comes
+     from the status endpoint. */
+  const install = async (lib) => {
+    setBusy(lib.key); setError(null); setDone(null); setProg(null);
+    try {
+      await post(`/api/features/remote/${lib.key}/install`, {});
+      for (;;) {
+        await new Promise(r => setTimeout(r, 1200));
+        const st = await api(`/api/features/remote/${lib.key}/install`);
+        setProg(st);
+        if (st.status === "done") {
+          setDone(st.result);
+          setCat(await api("/api/features/remote"));
+          onInstalled && onInstalled();
+          break;
+        }
+        if (st.status === "failed") { setError(st.error); break; }
+      }
+    } catch (e) { setError(e.message); } finally { setBusy(null); setProg(null); }
+  };
+
+  if (!open) return (
+    <div className="row" style={{ marginTop: 10 }}>
+      <button className="ghost" type="button" onClick={() => setOpen(true)}>
+        Download a published library
+      </button>
+      <span className="muted">17 public libraries - phosphines, amines, aryl
+        bromides, carboxylic acids and more</span>
+    </div>
+  );
+
+  return (
+    <div className="card" style={{ marginTop: 10 }}>
+      <h3>Published descriptor libraries you can download</h3>
+      <p className="hint">
+        From the <a href="https://descriptor-libraries.molssi.org/"
+                    target="_blank" rel="noreferrer">MolSSI Descriptor Libraries
+        project</a>. Installing one fetches the publisher's own spreadsheet into
+        this app and records the URL and its sha256 as the version &mdash; there
+        is no version number to pin, so an edited file has to read as a different
+        database. Open a library's page for the authors' account of how its
+        numbers were produced.
+      </p>
+      {cat && cat.libraries.some(l => l.available && l.identity_kind === "name") &&
+        <div className="issue info">
+          <b>Three of these carry no structure column.</b>
+          <div className="fix">
+            The BUNNY libraries ship a name column and no SMILES, so they are
+            matched on the identifier as exact text and these are unavailable for
+            them:{" "}
+            {(cat.identity_cost || []).map(u =>
+              u.capability.replace(/_/g, " ")).join(", ")}. The other thirteen do
+            ship structures and keep all of it &mdash; the <i>key</i> column below
+            says which.
+          </div>
+        </div>}
+      {prog && prog.status === "running" && <div className="issue info">
+        <b>{prog.message}</b>
+        {prog.bytes_total ? <div className="fix">
+          {(100 * prog.bytes_done / prog.bytes_total).toFixed(0)}% of
+          {" "}{(prog.bytes_total / 1e6).toFixed(0)} MB
+        </div> : null}
+      </div>}
+      {done && <div className="issue info">
+        <b>Installed {done.key}</b>
+        <div className="fix">
+          {done.n_ligands} molecules, {done.n_descriptors} descriptors,
+          {" "}{(done.bytes / 1e6).toFixed(1)} MB, sha256 {done.sha256_16},
+          {" "}keyed on <code>{done.ligand_column}</code> ({done.identity_kind}).
+          {(done.workbook || {}).descriptor_sheet &&
+            (done.workbook.sheets || []).length > 1 &&
+            <> Values from the <code>{done.workbook.descriptor_sheet}</code> sheet
+              of {done.workbook.sheets.length};{" "}
+              {(done.workbook.sheets_ignored || []).length} other sheet(s) left
+              out (PCA and per-conformer blocks are derived from these values or
+              are one row per conformer).</>}
+          {(done.workbook || {}).identity_upgraded &&
+            <> {done.workbook.identity_upgraded}</>}
+          {done.metadata_problems && done.metadata_problems.length > 0 &&
+            <> Metadata gaps: {done.metadata_problems.join(", ")}.</>}
+          {" "}Tick it in the list above to use it.
+        </div>
+      </div>}
+      {!cat ? <p className="muted">Loading the catalogue...</p> :
+        <div className="scroll" style={{ maxHeight: 420 }}>
+          <table className="grid">
+            <thead><tr>
+              <th>library</th><th>what it covers</th>
+              <th>molecules</th>
+              <th title="What the file holds. The publisher's page sometimes
+states a different number - kraken's says 576 where its spreadsheet has 195 -
+so this is the count an install actually delivers.">descriptors</th>
+              <th title="The column ligands are matched on. A SMILES key keeps
+enantiomer folding, the scaffold split and the structure drawings; a name key
+does not.">key</th>
+              <th>size</th><th></th>
+            </tr></thead>
+            <tbody>
+              {cat.libraries.map(lib => (
+                <tr key={lib.key}>
+                  <td><a href={lib.page_url} target="_blank" rel="noreferrer">
+                    {lib.label}</a></td>
+                  <td className="muted">{lib.description}
+                    {!lib.available && <div className="muted"
+                      style={{ fontStyle: "italic", whiteSpace: "normal",
+                               maxWidth: 380 }}>{lib.why_not}</div>}</td>
+                  <td>{lib.n_molecules ? lib.n_molecules.toLocaleString() : "-"}</td>
+                  <td title={lib.n_descriptors && lib.in_file_descriptors &&
+                             lib.n_descriptors !== lib.in_file_descriptors
+                    ? `the library page says ${lib.n_descriptors}` : ""}>
+                    {lib.in_file_descriptors || lib.n_descriptors || "-"}
+                    {lib.n_descriptors && lib.in_file_descriptors &&
+                      lib.n_descriptors !== lib.in_file_descriptors &&
+                      <span className="muted"> *</span>}</td>
+                  <td className="muted">{lib.available
+                    ? (lib.identity_kind === "smiles"
+                        ? lib.ligand_column
+                        : <span title="matched as exact text">{lib.ligand_column}</span>)
+                    : "-"}</td>
+                  <td>{lib.megabytes ? `${lib.megabytes} MB` : "-"}</td>
+                  <td>
+                    {lib.installed_as
+                      ? <span className="tag" title={`version ${
+                          (lib.installed || {}).version || ""}`}>
+                          installed as {lib.installed_as}</span>
+                      : !lib.available
+                        ? <span className="muted">not downloadable</span>
+                        : <button className="ghost" type="button"
+                                  disabled={!!busy}
+                                  onClick={() => install(lib)}>
+                            {busy === lib.key ? "Downloading..." : "Install"}
+                          </button>}
+                  </td>
+                </tr>))}
+            </tbody>
+          </table>
+        </div>}
+      <div className="row" style={{ marginTop: 10 }}>
+        <button className="ghost" type="button" onClick={() => setOpen(false)}>
+          Close
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function StepFeatures({ session, chosen, setChosen, setError, goNext,
                         spec, setSpec }) {
   const [sets, setSets] = useState([]);
@@ -1120,6 +1286,8 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
           <ConnectStore setError={setError}
             onDone={() => { setCov(null); loadSets(); }} />
         </div>
+        <RemoteLibraries setError={setError}
+          onInstalled={() => { setCov(null); loadSets(); }} />
         {/* This whole step is optional when the descriptors are columns of the
             uploaded file. Without saying so, a chemist who ticked their own
             columns on the Data step is stuck here being asked to pick a

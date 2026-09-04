@@ -17,9 +17,9 @@ from . import (cache, chem, depict, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime,
                sessions, store, thermo, validity, workflows,
-               identity)
+               identity, remote_libraries)
 from .paths import FRONTEND_DIR, RUNS_DIR
-from .provenance import to_jsonable
+from .provenance import to_jsonable, utc_now
 
 app = FastAPI(title="Ligand correlation workbench")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -312,6 +312,123 @@ def descriptor_names(feature_sets: str = "", q: str = "", limit: int = 4000):
                "groups_by_set": groups})
 
 
+# --------------------------------------------------------------------------- #
+# 2b. descriptor libraries that can be downloaded
+# --------------------------------------------------------------------------- #
+@app.get("/api/features/remote")
+def remote_features():
+    """The catalogue of libraries that can be fetched, and what is installed.
+
+    `installed_as` is resolved here rather than in the interface, so one place
+    decides whether a catalogue entry is already on disk.
+    """
+    # Matched on the SOURCE URL recorded in the installed metadata, not on the
+    # key. A chemist may install under any name they like, and matching by key
+    # then reports a library as not installed while it sits right there - which
+    # is how you end up with two copies of the same 12,849 molecules.
+    installed: dict[str, dict] = {}
+    for fs in features.list_sets():
+        src = ((fs.meta.get("provenance") or {}).get("source") or "").strip()
+        if src:
+            installed.setdefault(src, {
+                "key": fs.key,
+                "version": fs.meta.get("version"),
+                "sha256_16": (fs.meta.get("provenance") or {})
+                             .get("source_sha256_16"),
+            })
+    out = []
+    for e in remote_libraries.catalogue():
+        hit = installed.get(e["download_url"] or "")
+        e["installed_as"] = hit["key"] if hit else None
+        e["installed"] = hit
+        out.append(e)
+    return ok({"libraries": out,
+               # What a name-keyed library cannot do, from the one capability
+               # list, so the interface never restates it.
+               "identity_cost": identity.describe("name")["unavailable"]})
+
+
+# Live library installs, by catalogue key. In a background thread rather than in
+# the request, because these files run to **113 MB** (`acids`) and a 113 MB xlsx
+# also takes openpyxl a while to parse - the first version of this endpoint was
+# synchronous on the strength of the BUNNY libraries being ~5 MB, which was the
+# only size measured at the time.
+_INSTALLS: dict[str, dict] = {}
+
+
+def _install_worker(key: str, as_key: str, e: dict, note: str) -> None:
+    st = _INSTALLS[key]
+
+    def prog(done: int, total: int | None) -> None:
+        st["bytes_done"] = int(done)
+        st["bytes_total"] = int(total) if total else None
+        st["message"] = (f"Downloading {done / 1e6:.1f} MB"
+                         + (f" of {total / 1e6:.0f} MB" if total else ""))
+
+    try:
+        st["message"] = "Starting the download"
+        r = features.install_from_url(
+            as_key, e["download_url"],
+            label=e["label"], description=e["description"],
+            ligand_column=e["ligand_column"], identity_kind=e["identity_kind"],
+            citation=e["citation"], licence=e["licence"],
+            source_name=e.get("source", ""), note=note, progress=prog)
+        st.update(status="done", result=r,
+                  message=f"Installed {r['n_ligands']} molecules and "
+                          f"{r['n_descriptors']} descriptors")
+    except Exception as exc:                                # noqa: BLE001
+        # The message is the product here: every refusal in `install_from_url`
+        # names its cause and its fix, and swallowing it would leave a spinner.
+        st.update(status="failed", error=str(exc),
+                  message=f"Could not install: {exc}")
+
+
+@app.post("/api/features/remote/{key}/install")
+def install_remote_feature(key: str, body: dict | None = None):
+    """Start downloading one catalogued library. Returns immediately.
+
+    Poll `/api/features/remote/{key}/install` (GET) for progress. A second POST
+    while one is running is refused rather than starting a competing download
+    into the same folder.
+    """
+    e = remote_libraries.installable(key)
+    live = _INSTALLS.get(key)
+    if live and live.get("status") == "running":
+        raise ValueError(f"{e['label']} is already downloading "
+                         f"({live.get('message', '')}). Wait for it to finish.")
+    as_key = (body or {}).get("as_key") or e["key"]
+    _INSTALLS[key] = {"status": "running", "key": as_key, "label": e["label"],
+                      "megabytes": e.get("megabytes"), "bytes_done": 0,
+                      "bytes_total": None, "message": "Queued",
+                      "started_utc": utc_now()}
+    threading.Thread(target=_install_worker,
+                     args=(key, as_key, e, (body or {}).get("note", "")),
+                     daemon=True).start()
+    return ok({"started": True, "key": as_key, **_INSTALLS[key]})
+
+
+@app.get("/api/features/remote/{key}/install")
+def install_remote_feature_status(key: str):
+    """How the download is going, or how it went."""
+    st = _INSTALLS.get(key)
+    if not st:
+        return ok({"status": "idle"})
+    return ok(dict(st))
+
+
+@app.get("/api/features/remote/drift")
+def remote_feature_drift():
+    """Has the publisher changed anything since the catalogue was written?
+
+    Reports, never applies - see `remote_libraries.refresh`.
+    """
+    return ok(remote_libraries.refresh())
+
+
+# NOTE ON ORDER: these must come BEFORE `/api/features/{key}`. FastAPI
+# matches in declaration order, so with the parameterised route first,
+# `/api/features/remote` resolves as key="remote" and returns
+# "Unknown feature database 'remote'" - which is what happened.
 @app.get("/api/features/{key}")
 def feature_detail(key: str):
     fs = features.get_set(key)

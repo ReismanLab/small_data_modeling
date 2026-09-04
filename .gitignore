@@ -12,6 +12,12 @@ data/_archive-*/
 data/calculation_requests/
 data/demo/
 data/features/*_demo/
+# Libraries downloaded from a publisher. Third-party data that the app can
+# re-fetch on demand, and `aryl_bromide` alone is 12,849 molecules - it belongs
+# on the machine that installed it, not in the repository. The generated
+# metadata.json carries the source URL and sha256, so an install is reproducible
+# without committing the file.
+data/features/molssi_*/
 
 # keep the folder structure and the contract
 !data/features/README.md
