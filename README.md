@@ -20,17 +20,60 @@ defend — each one carrying a complete record of how it was made.
 
 ## Running it
 
+You need Python 3.11 or newer and nothing else. The first run builds a virtual
+environment in `.venv/` and installs everything into it.
+
+**Any platform — macOS, Linux, Windows:**
+
 ```bash
-./run.sh                     # first run builds .venv and installs everything
+python run.py
 ```
 
-Then open <http://127.0.0.1:8000>.
+**macOS and Linux** can also use the shell script, which does the same thing:
+
+```bash
+./run.sh
+```
+
+Then open <http://127.0.0.1:8000>. Stop it with Ctrl-C.
+
+To reinstall dependencies after pulling changes, or to serve somewhere else:
+
+```bash
+python run.py --install
+python run.py --port 8011
+```
+
+> On Windows, use `python run.py`. `run.sh` is a bash script and it hard-codes
+> `.venv/bin/python`, which on Windows is `.venv\Scripts\python.exe` — `run.py`
+> branches on the platform, so it is the one entry point that works everywhere.
+> If `python` is not on your PATH, try `py run.py`.
+
+### Running the other scripts
+
+The commands below are written with the virtual environment's interpreter
+spelled out, because the bare `python` on a machine with conda or several
+Pythons installed is usually **not** the one `run.py` created — and this project
+pins `scikit-learn` and `pandas` deliberately, so the wrong interpreter will not
+reproduce a published coefficient.
+
+| | macOS / Linux | Windows |
+|---|---|---|
+| the interpreter | `./.venv/bin/python` | `.venv\Scripts\python` |
+| the test suite | `./.venv/bin/python tests/test_layer.py` | `.venv\Scripts\python tests\test_layer.py` |
+| the self-test | `./.venv/bin/python selftest.py` | `.venv\Scripts\python selftest.py` |
+| descriptor status | `./.venv/bin/python descriptors.py status --verify` | `.venv\Scripts\python descriptors.py status --verify` |
+
+Everywhere else in this repository's documentation you will see
+`./.venv/bin/python`; on Windows substitute `.venv\Scripts\python`. Forward
+slashes work in the Python arguments themselves, so only the interpreter path
+differs.
 
 No descriptor databases yet? Generate synthetic ones and a messy demo table:
 
 ```bash
-python make_demo_data.py     # writes data/features/*_demo and data/demo/
-python selftest.py           # walks the whole pipeline without the browser
+./.venv/bin/python make_demo_data.py   # writes data/features/*_demo and data/demo/
+./.venv/bin/python selftest.py         # walks the whole pipeline without the browser
 ```
 
 `selftest.py` is the fastest way to confirm an install is healthy. It checks
@@ -40,6 +83,14 @@ repeated run comes back from cache with identical numbers.
 
 ## What happens, in order
 
+Seven tabs: **Data**, **Descriptors**, **Workflows**, **Run**, **Results**,
+**Screening**, **Library**. The first five are the stages of a run; the last two
+are places you come back to.
+
+0. **Name the project.** Given at upload and carried into every run made from
+   that file, so the library lists what a run was *for* rather than an id like
+   `run-20260827-150641`. Renameable at any time; the id remains the key
+   underneath, so two projects may safely share a name.
 1. **Your table.** Excel or CSV. Column roles are detected by content, not just
    by name — the ligand column is the one whose values actually parse as
    structures. Anything wrong becomes a numbered warning with the spreadsheet
@@ -56,6 +107,15 @@ repeated run comes back from cache with identical numbers.
 3. **Workflows.** Choose splitting strategies, preprocessing recipes and
    descriptor-selection methods. Every combination you tick becomes a separate
    workflow, and all of them are compared. Defaults are pre-ticked.
+
+   If your table has an ee column, ΔΔG‡ is derived from it and becomes the
+   default outcome — with the question put explicitly, because it is a change to
+   what you are modelling. ΔΔG‡ is the free-energy difference the descriptors act
+   on and is roughly linear in them; ee is a bounded ratio that compresses
+   exactly the interesting end. Selection methods include the Sigman-style
+   **bidirectional stepwise MVLR** search, which reports the top ten comparable
+   models rather than one: a descriptor appearing in most of them is a finding,
+   one appearing in a single model is a coincidence.
 4. **Search.** Each workflow is fitted with every chosen model family across its
    hyperparameter grid. Selection is made on cross-validation inside the
    training set; the hold-out set is scored once and never used to choose.
@@ -69,15 +129,56 @@ repeated run comes back from cache with identical numbers.
    checked against thresholds you can see and change. Models are labelled
    *pass*, *untested*, *borderline* or *fail*, and a model that nobody tested
    against chance is never ranked above one that was tested and passed.
-7. **Looking back.** Any stage of any past run can be replotted: the data as
-   given, how it was split, which descriptors scored well, every candidate
-   model, parity and residuals, the permutation null, the descriptor swaps.
+6b. **The COBRA battery.** Twelve metrics that ask a different question from
+   everything above: leave-one-ligand-out Q², COBRA's scaled form of
+   y-scrambling, bootstrap stability of the predictions *and* of the
+   coefficients, the error when the **best** few ligands are held out, and a
+   simulated optimisation campaign scored by precision and recall. The last two
+   are the ones a catalyst optimisation actually asks and a random hold-out
+   cannot. It runs on every kept model by default and can be started per model
+   from the results table afterwards, which is usually the better trade — the
+   estimate screen prices it either way.
+7. **Results.** A table, one row per kept model: the model, its selection and
+   preprocessing, the descriptors chosen, cross-validated R², both hold-out
+   statistics, CV RMSE, p vs chance, the verdict, and the COBRA metrics.
+   **detail ↗** opens one model on its own page in a new tab — the equation, the
+   checks, the plots, the descriptor swaps and the full battery — so the table
+   stays open beside it. Any stage of any past run can also be replotted: the
+   data as given, how it was split, which descriptors scored well, every
+   candidate model, parity and residuals, the permutation null, the descriptor
+   swaps, the COBRA radar.
 8. **Keeping a model.** Saving writes the fitted estimator, the fitted
    preprocessing, and a metadata file naming the run, the dataset hash, the
    database file hashes, the code version and the environment. A saved model
    can then score the virtual space — every ligand in your databases that is
    not in your table — flagging any prediction that extrapolates beyond the
    training range, and warning you if a database has changed since.
+9. **Screening.** Its own tab, and it starts from the data rather than from a
+   list of saved models. Choose the file the models were fitted on — identified
+   by its own contents, so the same spreadsheet uploaded twice under two project
+   names is one origin — then the descriptor databases and the outcome. You get
+   an exhaustive, sortable table of *every* model ever kept on that data, saved
+   or not, with the columns from the results board plus the train/test split each
+   one was judged on; click a heading to sort, click again to reverse. Tick the
+   ones you want and screen the whole library with them: a prediction column per
+   model, plus the mean, how many models produced a value, and the spread between
+   them — a large spread on a high mean is a ligand worth measuring precisely
+   because the models cannot agree about it. A model that was never saved is
+   refitted from its run and gives the identical prediction. Models predicting
+   different outcomes are refused rather than merged, and the outcome filter
+   catches that before you have ticked anything. Every column sorts, including
+   each model's own prediction column, the mean and the spread; the table shows
+   the hyperparameters, the replicate policy and the code fingerprint of each run,
+   because two rows that look identical in the other columns can score very
+   differently on one of those. Alongside it, one 2D map over every descriptor the
+   chosen models use between them, with the measured and predicted distributions
+   beside it — which is how you notice a linear model predicting a selectivity no
+   chemistry supports. Alongside it, an interactive 2D map of the ligand space
+   coloured by the predicted outcome, with the ligands you have already measured
+   drawn as outlined squares at their measured value on the same scale — so a
+   bright point far from every square is both the most interesting candidate and
+   the one the model is extrapolating hardest to. One map per model, because the
+   axes are a projection of that model's own descriptors.
 
 ## A database that keeps growing
 

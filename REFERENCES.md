@@ -49,6 +49,25 @@ https://github.com/SigmanGroup/python-modeling — bidirectional stepwise MLR,
 feature curation and threshold analysis, by Austin LeSueur, Ellyn Peters, Cian
 Kingston, Tobias Gensch and others.
 
+`backend/sparse_mlr.py` reimplements the protocol of
+`mlr_utils.bidirectional_stepwise_regression` independently; **no code was
+copied**, and it must not be — that repository carries no licence file. Three
+things about their implementation are worth recording, because each is easy to
+guess wrong:
+
+- `n_candidates` (default 30) is the **beam width over candidate models**
+  (`n_candidates * step` subsets survive each step), not a descriptor budget.
+  Their descriptor list is never truncated: step 1 is
+  `todo = [(feature,) for feature in features]`.
+- Subsets are scored by **leave-one-out Q²** (`calculate_q2`, `LeaveOneOut()`).
+  Our `criterion="press"` is that statistic in closed form, not a substitute for
+  it.
+- The intra-model collinearity limit (`collinearity_cutoff`, 0.5) is a constraint
+  *within* a candidate model, not a filter over the descriptor table.
+
+Any pool bound in our version is ours, not theirs: they search once, while this
+project refits selection inside every cross-validation fold of every workflow.
+
 **Sigman lab multi-threshold analysis**
 https://github.com/SigmanGroup/Multi-Threshold-Analysis-Public — used for the
 yield classification model in BUNNY Case Study I.

@@ -1425,7 +1425,12 @@ broken environment. All three were run on 2026-08-27 with the results noted.
 
 **Use `./.venv/bin/python`, not `python`.** The bare interpreter on this machine
 is a miniconda 3.13 with scikit-learn 1.9 and pandas 3, which is not the pinned
-environment and will not reproduce a coefficient comparison.
+environment and will not reproduce a coefficient comparison. Measured: bare
+`python` reports 3.13.5 / sklearn 1.9.0 / pandas 3.0.5, the venv 3.11.15 /
+1.7.2 / 2.3.3. On Windows the interpreter is `.venv\Scripts\python`; every
+command below is otherwise identical. `python run.py` is safe to invoke with the
+*wrong* interpreter, because it only uses it to find the venv and then serves
+with `.venv`'s own — verified by checking which interpreter ends up serving.
 
 1. `./.venv/bin/python tests/test_layer.py` — 120 tests, no pytest needed. Was
    101; the 19 added cover derived ΔΔG‡, the bidirectional stepwise selector,
