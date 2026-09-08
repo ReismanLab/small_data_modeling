@@ -208,6 +208,11 @@ contribute and *any* test written there passes with it deleted.
 | in `clean_dataset_id`, accept anything (drop `ID_RE`) | `ord_import.py` | `test_an_ord_dataset_id_becomes_a_media_host_download_url` |
 | in `flatten`, emit a fixed schema instead of the input role keys | `ord_import.py` | `test_an_ord_reaction_flattens_to_one_column_per_role` |
 | in `flatten`, drop the multi-component `examples`/`rule` record | `ord_import.py` | `test_an_ord_reaction_flattens_to_one_column_per_role` |
+| in `choose_component`, `solvents = []` and `candidates = list(components)` — i.e. choose by amount, ignoring `reaction_role`; the original bug | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
+| in `_amount`, `return "amount", float(a.value)` — compare the bare value, ignoring the unit | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
+| in `_identity`, read SMILES only, so a named control well becomes a blank | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
+| in `flatten`, key a measurement on its type alone, so the second value per product is lost | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
+| in `flatten`, `if pick["solvents"]:` → `if False:` — discard the solvent instead of pooling it | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
 | in `clean_encoder`, `return DEFAULT_ENCODER` for an unknown name | `encoders.py` | `test_an_unknown_encoder_is_refused_not_defaulted` |
 | in `_levels`, `reference = sorted(kept)[0]` (alphabetical) | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |
 | in `fit_one_hot`, `"drop_reference": False` | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |

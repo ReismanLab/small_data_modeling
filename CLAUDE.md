@@ -424,11 +424,62 @@ response under 200 bytes is refused naming the host rule.
 
 **Input roles are the columns**, and their keys are **free text chosen by the
 submitter** — `Base`, `amine`, `aryl halide`, `metal and ligand`, `Solvent` in
-the Buchwald–Hartwig set — so flattening is per-dataset. A role with several
-components keeps the largest by amount and names the rest (`metal and ligand` is
-a ligand *and* a Pd source in 748 of 750). Per-column completeness is reported
-(`Solvent` on 741 of 750), and `reaction_type` is carried as a grouping column
-because the dataset pools four different reactions.
+the Buchwald–Hartwig set — so flattening is per-dataset. Per-column completeness
+is reported (`Solvent` on 741 of 750), and `reaction_type` is carried as a
+grouping column because the dataset pools four different reactions.
+
+**Which component of a role becomes the column value is decided by
+`reaction_role`, and choosing by amount instead destroyed a whole dataset with no
+symptom.** An input role is usually a *stock solution*: one REACTANT in
+MICROMOLE plus its SOLVENT in MICROLITER. `_amount` returned the bare `value`
+with no unit — its docstring asserting that "the comparison is always within one
+role" and so safe, which is exactly the false premise — so 0.20 µL of DMSO beat
+0.04 µmol of substrate. Measured on `ord_dataset-805ad863feef48579d95d86a728035f4`
+(50,688 Cu-catalysed C–N couplings, every role a DMSO solution), before against
+after:
+
+| column | was | is |
+|---|---|---|
+| `electrophile soln` | 3 solvents | 4 aryl halides |
+| `catalyst soln` | 3 solvents | 34 catalysts |
+| `nucleophile soln` | 3 solvents | 2 amines |
+| `base` | 5 solvents | 17 bases |
+| `ligand soln` | 3 solvents | **163 ligands** |
+| `solvent` | 3, from the one pure-solvent role | 4, pooled from every role |
+
+Every reagent column held a solvent, and on the first plate they were all
+*constant*, so all were dropped and the table arrived with nothing in it but a
+`base` column of DMSO — a run would have proceeded. Four rules now:
+
+- **SOLVENT components are pulled out of every role** and pooled into one
+  column, under the submitter's own label where they had one (`Solvent` in the
+  Buchwald set) and `solvent` otherwise; a role that is *nothing but* solvent
+  therefore gets no column of its own and feeds the pool instead. Volumes are
+  **summed per distinct solvent** before comparison, because a co-solvent
+  arrives inside every stock solution: 6,144 reactions of that dataset are 4:1
+  m-xylene/DMSO dispensed as 5 × 0.16 µL against 5 × 0.04 µL, and the largest
+  *single* entry need not be the major component.
+- **Amounts are compared only within one kind.** `_amount` returns
+  `(kind, value)` in the kind's base unit; different kinds are not compared at
+  all, and the record says `file order, because their amounts are in moles and
+  volume, which are not comparable`.
+- **The amount is a tie-break, not the rule.** It decides `metal and ligand` —
+  a ligand *and* a Pd source in 748 of 750, both CATALYST and both in MOLE, the
+  ligand larger at 8.86e-5 against 4.43e-5 — and nothing else. Every choice's
+  `basis` is counted in the report, because a submitter who left `reaction_role`
+  unset falls back to the amount and that must be visible rather than implied.
+- **A component with no structure keeps its NAME.** 6,336 catalyst and 1,056
+  ligand wells of that dataset are deliberate controls recorded as NAME `none`
+  with no SMILES; blanking them turns a designed control into missing data. The
+  count and the values are reported, since a descriptor library cannot join on
+  them.
+
+**A measurement type can appear twice on one product.** That dataset reports AREA
+both raw and over the internal standard (`TWC peak area`, `TWC peak area / IS`),
+and keying on the type alone kept the first and lost the other unrecorded. Each
+gets its own column — `measured_area`, `measured_area_2` — and
+`measurement_details` names the analysis, the internal-standard flag and the
+`details` string per column.
 
 **A reaction row is not identified by a molecule.** Detection picks the first
 SMILES-parsing column — `metal and ligand`, 27 distinct values over 750

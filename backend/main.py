@@ -252,8 +252,11 @@ def _ord_worker(did: str, project_name: str | None, max_reactions: int | None) -
                            "unrelated reactions together.")})
         st.update(status="done", session_id=state["session_id"],
                   report=report, suggested_outcome=ord_import.suggested_outcome(report),
-                  message=f"Imported {report['n_reactions']} reactions, "
-                          f"{len(report['role_keys'])} reaction roles")
+                  message=(
+                      f"Imported {report['n_reactions']} reactions, "
+                      f"{len(report['role_keys'])} reaction roles"
+                      + (f", solvent in '{report['solvent']['column']}'"
+                         if report["solvent"]["column"] else "")))
     except Exception as exc:                                # noqa: BLE001
         st.update(status="failed", error=str(exc),
                   message=f"Could not import: {exc}")

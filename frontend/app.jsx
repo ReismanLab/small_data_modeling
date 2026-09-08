@@ -461,7 +461,37 @@ function OrdImport({ setSession, setError }) {
               {prog.report.roles_with_several_components.role_keys.join(", ")}
               {" "}held several components in{" "}
               {prog.report.roles_with_several_components.n_reactions_affected}
-              {" "}reaction(s); the largest by amount was kept.</div>}
+              {" "}reaction(s); of the ones that are not solvent, the largest by
+              amount was kept and the rest are in the run notes.</div>}
+          {/* Where the solvent went. Worth stating even when it is boring: the
+              roles in a high-throughput dataset are usually stock solutions, so
+              most columns have a solvent in them that must NOT become the
+              column's value. */}
+          {(prog.report.solvent || {}).column && <div style={{ marginTop: 4 }}>
+            Solvent collected into <code>{prog.report.solvent.column}</code>
+            {" "}from{" "}
+            {(prog.report.solvent.extracted_from_roles || []).length > 0
+              ? <>the {prog.report.solvent.extracted_from_roles.length} stock
+                  solutions the reagents were dissolved in</>
+              : <>its own role</>}
+            {" "}&mdash; {prog.report.solvent.n_distinct} distinct
+            {prog.report.solvent.n_reactions_with_a_mixture > 0 && <>
+              , with a mixture in{" "}
+              {prog.report.solvent.n_reactions_with_a_mixture} reaction(s)</>}.
+          </div>}
+          {Object.keys(prog.report.values_not_structures || {}).length > 0 &&
+            <div style={{ marginTop: 4 }}>
+              Recorded by name rather than by structure:{" "}
+              {Object.entries(prog.report.values_not_structures).map(
+                ([c, v]) => `${c} (${v.n} of ${v.of}: ${
+                  Object.keys(v.values).join(", ")})`).join("; ")}.
+              A descriptor library cannot be looked up for those, so one-hot
+              them or leave those reactions out.</div>}
+          {(prog.report.columns_constant || []).length > 0 &&
+            <div style={{ marginTop: 4 }}>
+              The same in every reaction, so dropped:{" "}
+              {prog.report.columns_constant.map(c => c.column).join(", ")}.
+            </div>}
         </div>}
       </div>}
     </div>
@@ -503,11 +533,17 @@ function ColumnEncoders({ session, catalog, value, setValue, sets }) {
         can be looked up in a descriptor database; a solvent or a base is a
         category; a temperature is already a number. Leave a column unassigned to
         keep it out of the model &mdash; it stays in the table either way.
-        {withheld.length > 0 && <> <b>Withheld:</b>{" "}
+        {/* These ARE in the list below - what is withheld is the DEFAULT.
+            The prose used to say "Withheld" while the table beneath offered
+            them with a full dropdown, which on any reaction table is always
+            visible: an ORD import names its measurements `measured_*` and every
+            one of them is a possible outcome. */}
+        {withheld.length > 0 && <> <b>Not assigned by default:</b>{" "}
           {withheld.map(c => <code key={c} style={{ marginRight: 6 }}>{c}</code>)}
           &mdash; these could be your outcome, and column detection runs before
-          you pick one, so offering them would let an accepted default fit the
-          outcome on itself.</>}
+          you pick one, so an accepted default would fit the outcome on itself.
+          They are in the list below: assign one only if it is really a
+          descriptor.</>}
       </p>
       <div className="scroll" style={{ maxHeight: 460 }}>
         <table className="grid">
@@ -519,7 +555,13 @@ function ColumnEncoders({ session, catalog, value, setValue, sets }) {
               const cur = value[col];
               const kind = cur ? cur.encoder : "";
               const spec = encoders.find(e => e.key === kind);
-              const numericish = (cands.descriptor_columns || []).includes(col);
+              // Numeric is numeric whether or not it could be the outcome:
+              // `descriptor_columns` alone called a float column "text",
+              // because the outcome guard had taken it out of that list.
+              const numericish = (cands.descriptor_columns || []).includes(col)
+                || (cands.outcome_other || []).includes(col)
+                || (cands.yield || []).includes(col)
+                || (cands.ee || []).includes(col);
               return (
                 <tr key={col}>
                   <td><code>{col}</code></td>

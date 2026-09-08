@@ -3252,15 +3252,168 @@ def test_an_ord_dataset_id_becomes_a_media_host_download_url():
         _u.urlopen = real_open
 
 
+def test_an_ord_role_column_holds_the_reagent_and_not_its_solvent():
+    """The bug this guards was total, and it had no symptom.
+
+    An ORD input role is often a **stock solution**: one REACTANT in MICROMOLE
+    plus its SOLVENT in MICROLITER. `_amount` returned the bare `value` with no
+    unit, so 0.20 (uL of DMSO) beat 0.04 (umol of substrate) and the *solvent*
+    became the value of the column. Measured on
+    ord_dataset-805ad863feef48579d95d86a728035f4 (50,688 C-N couplings): DMSO
+    won five of five roles, so `electrophile soln`, `catalyst soln`,
+    `nucleophile soln` and `ligand soln` were all the string `CS(C)=O`, all
+    constant, and all dropped - leaving a table whose only variable was a `base`
+    column that also held DMSO. A screen designed over 32 ligands, 8 catalysts
+    and 4 bases presented as a dataset with nothing in it to model, and a run
+    would have proceeded.
+
+    `reaction_role` is the fix: ORD states outright which component is the
+    solvent. The amount is a tie-break only, and only within one kind.
+
+    Built in memory rather than read off a download, so the guard runs wherever
+    `ord-schema` is installed.
+    """
+    from backend import ord_import as oi
+    try:
+        pb = oi._require_schema()
+    except ValueError:
+        return                                  # ord-schema not installed here
+
+    def compound(smiles, role, kind, value, units, name=None):
+        c = pb.Compound()
+        if smiles:
+            c.identifiers.add(type="SMILES", value=smiles)
+        if name:
+            c.identifiers.add(type="NAME", value=name)
+        c.reaction_role = pb.ReactionRole.ReactionRoleType.Value(role)
+        getattr(c.amount, kind).value = value
+        getattr(c.amount, kind).units = units
+        return c
+
+    UMOL = pb.Moles.MolesUnit.Value("MICROMOLE")
+    ULITRE = pb.Volume.VolumeUnit.Value("MICROLITER")
+    MOLE = pb.Moles.MolesUnit.Value("MOLE")
+
+    # a stock solution: the numbers that used to decide it, in the real dataset
+    soln = [compound("FC(F)(F)C1=CC=C(I)C=C1", "REACTANT", "moles", 0.04, UMOL),
+            compound("CS(C)=O", "SOLVENT", "volume", 0.20, ULITRE)]
+    pick = oi.choose_component(soln, pb)
+    assert oi._identity(pick["kept"], pb)[0] == "FC(F)(F)C1=CC=C(I)C=C1", (
+        "the solvent won a reagent column: "
+        f"{oi._identity(pick['kept'], pb)[0]}")
+    assert [oi._identity(c, pb)[0] for c in pick["solvents"]] == ["CS(C)=O"]
+    assert "reaction_role" in pick["basis"], pick["basis"]
+
+    # the unit bug itself, asserted on the arithmetic rather than the outcome.
+    # A tolerance because protobuf stores these as float32.
+    k, v = oi._amount(soln[0], pb)
+    assert k == "moles" and abs(v - 0.04e-6) < 1e-14, (k, v)
+    k, v = oi._amount(soln[1], pb)
+    assert k == "volume" and abs(v - 0.20e-6) < 1e-14, (k, v)
+    # and the raw values are in the order that caused it, so a regression to
+    # comparing `value` cannot pass this test by accident
+    assert soln[1].amount.volume.value > soln[0].amount.moles.value
+
+    # a role that is nothing but solvent names no reagent - `Solvent` in the
+    # Buchwald-Hartwig set - and feeds the solvent column instead
+    only = oi.choose_component([compound("C1COCCO1", "SOLVENT", "volume", 100.0,
+                                         ULITRE)], pb)
+    assert only["kept"] is None and only["solvents"], only
+
+    # two real components in one role: `metal and ligand` is a ligand AND a Pd
+    # source, both CATALYST and both in MOLE, so the amount is a legitimate
+    # tie-break and the ligand (the larger) is what the column means
+    both = oi.choose_component(
+        [compound("[Pd]", "CATALYST", "moles", 4.43e-5, MOLE),
+         compound("P(c1ccccc1)(c1ccccc1)c1ccccc1", "CATALYST", "moles",
+                  8.86e-5, MOLE)], pb)
+    assert oi._identity(both["kept"], pb)[0].startswith("P("), both["basis"]
+    assert "largest amount" in both["basis"], both["basis"]
+    assert both["lost"], "the component that lost must be named, not dropped"
+
+    # amounts in different kinds are NOT compared: file order, and it says so
+    mixed = oi.choose_component(
+        [compound("CCO", "REAGENT", "volume", 1.0, ULITRE),
+         compound("CCN", "REAGENT", "moles", 999.0, UMOL)], pb)
+    assert oi._identity(mixed["kept"], pb)[0] == "CCO", mixed
+    assert "not comparable" in mixed["basis"], mixed["basis"]
+
+    # a component with no structure keeps its NAME. 98 wells of the real dataset
+    # are no-catalyst and no-ligand controls named "none"; blanking them would
+    # turn a designed control into missing data.
+    ctrl = oi.choose_component(
+        [compound(None, "CATALYST", "moles", 0.0, UMOL, name="none"),
+         compound("CS(C)=O", "SOLVENT", "volume", 0.20, ULITRE)], pb)
+    assert oi._identity(ctrl["kept"], pb) == ("none", "name"), ctrl
+
+    # End to end on a dataset built here, so the pooling is guarded on every
+    # machine with ord-schema rather than only where a download happens to sit.
+    # Three reactions in the shape the real one has: every role a stock solution
+    # in the same solvent, and one ligand that varies.
+    import tempfile
+    blobs = []
+    for i, lig in enumerate(["CN(C)C", "CCN(CC)CC", "CN1CCCC1"]):
+        r = pb.Reaction()
+        r.reaction_id = f"ord-synthetic{i:032d}"
+        for key, sm, role in (("electrophile soln", "Ic1ccccc1", "REACTANT"),
+                              ("ligand soln", lig, "CATALYST")):
+            inp = r.inputs[key]
+            inp.components.append(compound(sm, role, "moles", 0.04, UMOL))
+            inp.components.append(
+                compound("CS(C)=O", "SOLVENT", "volume", 0.20, ULITRE))
+        prod = r.outcomes.add().products.add()
+        prod.is_desired_product = True
+        prod.identifiers.add(type="SMILES", value="c1ccccc1N(C)C")
+        m = prod.measurements.add(type="YIELD", details="calibrated")
+        m.percentage.value = 10.0 * (i + 1)
+        # The same type twice on one product, as the real dataset reports AREA
+        # both raw and over the internal standard. Keying on the type alone kept
+        # the first and lost this one without a word.
+        m2 = prod.measurements.add(type="YIELD", details="uncorrected",
+                                   uses_internal_standard=True)
+        m2.percentage.value = 1.0 * (i + 1)
+        blobs.append({"reaction_id": r.reaction_id,
+                      "reaction": r.SerializeToString()})
+
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "synthetic.parquet"
+        pd.DataFrame(blobs).to_parquet(f)
+        df, rep = oi.flatten(f)
+
+    # the ligand is the ligand, in every row - not the solvent
+    assert list(df["ligand soln"]) == ["CN(C)C", "CCN(CC)CC", "CN1CCCC1"], (
+        f"the ligand column holds {list(df['ligand soln'])}")
+    # the solvent was pooled out of the roles into its own column, and since it
+    # is the same in every reaction it is then recorded as a dropped constant
+    assert rep["solvent"]["extracted_from_roles"] == [
+        "electrophile soln", "ligand soln"], rep["solvent"]
+    assert rep["solvent"]["column"], "the pooled solvent must reach a column"
+    assert any(c["column"] == rep["solvent"]["column"]
+               and c["value"] == "CS(C)=O"
+               for c in rep["columns_constant"]), rep["columns_constant"]
+    # the electrophile is constant here, so only the ligand survives as a
+    # variable - which is the table the real dataset should have produced
+    assert rep["role_keys"] == ["ligand soln"], rep["role_keys"]
+    assert list(df["measured_yield"]) == [10.0, 20.0, 30.0]
+    # both measurements survive, in their file order, each naming its analysis
+    assert list(df["measured_yield_2"]) == [1.0, 2.0, 3.0], (
+        "the second measurement of a repeated type was discarded")
+    assert rep["measurement_details"]["measured_yield"]["details"] == \
+        "calibrated"
+    assert rep["measurement_details"]["measured_yield_2"] == {
+        "type": "YIELD", "analysis": None, "uses_internal_standard": True,
+        "details": "uncorrected"}, rep["measurement_details"]
+
+
 def test_an_ord_reaction_flattens_to_one_column_per_role():
     """An ORD reaction holds its inputs in a map whose keys are **free text
     chosen by the submitter** - `Base`, `amine`, `aryl halide`, `metal and
     ligand` in the Buchwald-Hartwig set. Those keys are the columns, and they
     differ between datasets, so a fixed schema would silently drop a variable.
 
-    A role holding several components is the case that matters: `metal and
-    ligand` is a ligand AND a Pd source in 748 of 750 reactions. The largest by
-    amount is kept and the others are named - never silently dropped.
+    Solvents are pulled out of every role by their `reaction_role` and pooled
+    into one column, under the submitter's own label where they had one. See
+    `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` for why.
 
     Skips unless a decoded dataset is present, since `ord-schema` and the
     gitignored download are both optional.
@@ -3268,33 +3421,64 @@ def test_an_ord_reaction_flattens_to_one_column_per_role():
     import glob
     from backend import ord_import as oi
     try:
-        oi._require_schema()
+        pb = oi._require_schema()
     except ValueError:
         return                                  # ord-schema not installed here
-    found = sorted(glob.glob(str(oi.ORD_DIR / "*.parquet"))) + \
-        sorted(glob.glob("/tmp/ord2.parquet"))
+    found = sorted(glob.glob(str(oi.ORD_DIR / "*.parquet")))
     if not found:
         return
 
-    df, rep = oi.flatten(found[0])
+    df, rep = oi.flatten(found[0], max_reactions=200)
     assert len(df) > 0 and "reaction_id" in df.columns
     # the role keys come from the data, not from a list in the code
     assert rep["role_keys"], rep
     for key in rep["role_keys"]:
         assert key in df.columns, key
-    # each role records what kind of thing it was (REACTANT/CATALYST/SOLVENT...)
+    # each role records what kind of thing its column holds, and it is never
+    # the solvent - that is the whole invariant
     assert set(rep["role_kinds"]) >= set(rep["role_keys"])
-    # a multi-component role keeps the largest and NAMES the rest
+    for key in rep["role_keys"]:
+        assert "SOLVENT" not in rep["role_kinds"][key], (
+            f"{key} holds a solvent: {rep['role_kinds'][key]}")
+    # how every column was decided, counted rather than asserted
+    assert rep["component_choice"]["by_basis"], rep["component_choice"]
+    # a multi-component role keeps one and NAMES the rest
     multi = rep["roles_with_several_components"]
     if multi["role_keys"]:
-        assert "largest recorded amount" in multi["rule"]
+        assert "largest amount" in multi["rule"]
         assert multi["examples"] and multi["examples"][0]["also"], multi
+        assert multi["examples"][0]["basis"], "the basis must be per example"
         assert multi["n_reactions_affected"] > 0
+    # the solvent has its own column, or is recorded as constant and dropped
+    solv = rep["solvent"]
+    if solv["pure_solvent_roles"] or solv["extracted_from_roles"]:
+        assert solv["column"], (
+            f"solvents were found in {solv['pure_solvent_roles']} "
+            f"{solv['extracted_from_roles']} and reached no column")
+    if solv["column"]:
+        assert solv["column"] in df.columns or any(
+            c["column"] == solv["column"] for c in rep["columns_constant"]), solv
     # completeness per column, so a role present on only some reactions is
     # visible before the gap policy decides what to lose
     assert rep["completeness"], rep
     for c, v in rep["completeness"].items():
         assert v["of"] == rep["n_reactions"], c
+    # A measurement type appearing twice on one product gets two columns, each
+    # naming its analysis - it used to collapse to the first, unrecorded. Stated
+    # as a property of the counts, so it holds on any dataset: a type measured
+    # more often than there are reactions cannot fit in one column.
+    for c in rep["measurement_columns"]:
+        assert c in rep["measurement_details"], c
+    for kind, seen in rep["measurements_available"].items():
+        cols = [c for c in rep["measurement_columns"]
+                if rep["measurement_details"][c]["type"] == kind]
+        if seen > rep["n_reactions"] and cols:
+            assert len(cols) > 1, (
+                f"{kind} was measured {seen} times over {rep['n_reactions']} "
+                f"reactions and occupies one column, {cols}: the second value "
+                f"per reaction was discarded")
+            assert len({rep["measurement_details"][c]["details"]
+                        for c in cols}) > 1, cols
     # and the outcome is suggested, never applied
     assert oi.suggested_outcome(rep) in (None, *rep["measurement_columns"])
     assert "CC-BY-SA" in rep["licence"]
