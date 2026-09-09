@@ -214,6 +214,36 @@ contribute and *any* test written there passes with it deleted.
 | in `flatten`, key a measurement on its type alone, so the second value per product is lost | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
 | in `flatten`, `if pick["solvents"]:` → `if False:` — discard the solvent instead of pooling it | `ord_import.py` | `test_an_ord_role_column_holds_the_reagent_and_not_its_solvent` |
 | in `clean_encoder`, `return DEFAULT_ENCODER` for an unknown name | `encoders.py` | `test_an_unknown_encoder_is_refused_not_defaulted` |
+| in `_read_and_detect`, `columns = dict(detected["suggested_columns"])` — apply the guesses at upload | `sessions.py` | `test_every_column_starts_ignored_and_detection_is_only_a_suggestion` |
+| in `columns_from_legacy`, drop the `ligand_name` → `name` branch | `ingest.py` | `test_a_legacy_mapping_round_trips_through_the_column_annotations` |
+| in `reaction_keys`, `keys.append(row[0])` — key from the first input only | `ingest.py` | `test_the_reaction_key_is_the_tuple_of_inputs_and_groups_replicates` |
+| in `_cell_keys`, a blank cell → `None` instead of `""` | `ingest.py` | `test_the_reaction_key_is_the_tuple_of_inputs_and_groups_replicates` |
+| in `_cell_keys`, remove the `text_fallback` branch so a `none` well drops the row | `ingest.py` | `test_the_reaction_key_is_the_tuple_of_inputs_and_groups_replicates` |
+| in `reaction_keys`, `n_ids_spanning_several_input_combinations: 0` | `ingest.py` | `test_an_id_column_is_the_key_and_disagreement_with_the_inputs_is_counted` |
+| in `reaction_keys`, `(sizes > 1)` → `(sizes >= 1)` | `ingest.py` | `test_reactions_with_several_measurements_are_counted_before_and_after_confirm` |
+| in `build_clean_table`, `target = ... else GENERIC_OUTCOME` — write generic labels to the literal `outcome` | `ingest.py` | `test_several_generic_labels_keep_their_own_names_and_are_all_offered` |
+| in `exclusive_conflict`, `struct = []` — rule (ii) removed | `encoders.py` | `test_a_fingerprint_may_share_a_matrix_with_a_condition_but_not_with_a_structure` |
+| in `exclusive_conflict`, `return None` before the final refusal — rule (iii) removed | `encoders.py` | `test_a_fingerprint_may_share_a_matrix_with_a_condition_but_not_with_a_structure` |
+| in the library branch, `f"{prefix}::{c}"` — restore the doubled set-key prefix | `features.py` | `test_a_library_encoded_column_belongs_to_the_librarys_own_groups` |
+| in `ord_columns`, skip the `role_kinds` loop so role columns stay ignored | `main.py` | `test_an_ord_import_prefills_every_column_with_a_role` |
+| in `build_clean_table`, skip ignored columns in the carry-through | `ingest.py` | `test_every_column_reaches_the_tidy_table_untouched_unless_numeric` |
+| in `refuse_whole_table_database_on_a_reaction_key`, `return` before the kind check | `pipeline.py` | `test_the_run_refuses_a_whole_table_database_on_a_reaction_key` |
+| in `set_mapping`, `merged["columns"] = dict(mapping["columns"])` — no cleaning branch of its own | `sessions.py` | `test_column_encoders_survive_both_mapping_whitelists_as_a_dict` |
+| in `identity.KINDS["reaction"]`, give it the five structure capabilities | `identity.py` | `test_identity_has_a_reaction_kind_that_refuses_per_cell_keys` |
+| in `collapse_same_descriptors`, `if key in seen` → `if False` — every hyperparameter setting kept | `pipeline.py` | `test_the_leaderboard_keeps_one_model_per_architecture_and_descriptor_set` |
+| in `describe_descriptor`, `"condensation_meaning": None` | `features.py` | `test_a_descriptor_can_be_explained_from_its_library_metadata` |
+| in `describe_descriptor`, `lib_key = set_key` — the per-column `ligand.bunny_nih2` prefix not resolved | `features.py` | `test_a_descriptor_can_be_explained_from_its_library_metadata` |
+| in `descriptor_distribution`, drop `.drop_duplicates("ligand_smiles")` — one point per row | `interactive.py` | `test_a_descriptor_distribution_covers_every_molecule_once` |
+| in `fill_library_defaults`, `return plan, []` before the empty check — never filled | `encoders.py` | `test_a_library_column_without_a_database_takes_the_one_ticked` |
+| in `build_clean_table`, pass `thermo.DEFAULT_TEMPERATURE_K` regardless of the argument | `ingest.py` | `test_the_ddg_temperature_can_be_set_and_is_recorded` |
+| in `set_mapping`, do not store `state["temperature_k"]` | `sessions.py` | `test_the_ddg_temperature_can_be_set_and_is_recorded` |
+| in `set_mapping`, remove the 150-600 K bound | `sessions.py` | `test_the_ddg_temperature_can_be_set_and_is_recorded` |
+| in `coverage_for`, remove the `if lg is None` guard — a None key goes on to RDKit | `features.py` | `test_coverage_under_an_id_key_looks_up_the_structure_column` |
+| in `plan_for_ticked_databases`, `return {}` before the single-column case | `encoders.py` | `test_coverage_under_an_id_key_looks_up_the_structure_column` |
+| in `_lookup_values`, always return the row key | `main.py` | `test_coverage_under_an_id_key_looks_up_the_structure_column` |
+| move the `@app.post(.../coverage)` decorator back above `_lookup_values` | `main.py` | `test_the_coverage_route_reaches_coverage_and_not_its_helper` |
+| in `model_projection`, drop the `objective=` argument | `main.py` | `test_every_projection_route_ranks_candidates_by_the_outcomes_objective` |
+| in `build_clean_table`, make `out` a DataFrame again and add columns one at a time | `ingest.py` | `test_a_wide_table_is_tidied_without_a_fragmentation_warning` |
 | in `_levels`, `reference = sorted(kept)[0]` (alphabetical) | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |
 | in `fit_one_hot`, `"drop_reference": False` | `encoders.py` | `test_onehot_holds_out_the_most_frequent_level_so_the_design_stays_full_rank` |
 | in `fit_one_hot`, `min_count = 1` | `encoders.py` | `test_a_singleton_level_is_pooled_because_the_first_pass_keeps_it` |

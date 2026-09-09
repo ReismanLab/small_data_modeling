@@ -1452,7 +1452,7 @@ def test_leave_one_ligand_out_is_chosen_when_k_fold_would_be_a_coin_flip():
     cut = modeling.LOO_MAX_LIGANDS
     folds, repeats, why = modeling.choose_cv(cut, None)
     assert folds == cut and repeats == 1, (folds, repeats)
-    assert "leave-one-molecule-out" in why
+    assert "leave-one-out" in why and "chosen automatically" in why
 
     # one molecule past the threshold, k-fold with repeats
     folds, repeats, why = modeling.choose_cv(cut + 1, None)
@@ -3831,6 +3831,13 @@ def test_column_encoders_survive_both_mapping_whitelists_as_a_dict():
     # and in the upload whitelist
     up = inspect.getsource(sessions._read_and_detect)
     assert '"column_encoders"' in up, up[:400]
+    # `columns` - the per-column annotations - is the second dict, and the
+    # same trap applies to it: its own branch, never the list loop.
+    assert 'merged["columns"] = {' in code, code[:600]
+    assert '"columns"' not in listed.split(")")[0], (
+        "columns must NOT be in the list loop - list() would keep only the "
+        "column names and lose every role")
+    assert '"columns"' in up, up[:400]
 
 
 def test_text_and_csv_io_names_utf8_so_windows_can_read_a_greek_descriptor():
@@ -4179,8 +4186,12 @@ def test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself():
         df, {"ligand": "Label", ingest.GENERIC_OUTCOME: "ddG",
              "descriptor_columns": ["Pol"]},
         replicate_policy="none", identity_kind="name")
-    # carried through untouched, under its own name
-    assert list(clean["outcome"]) == df["ddG"].tolist()
+    # carried through untouched, UNDER ITS OWN NAME - a table may carry several
+    # such labels (`measured_area`, `measured_yield`), and a literal `outcome`
+    # column could hold only one of them
+    assert list(clean["ddG"]) == df["ddG"].tolist()
+    assert "outcome" not in clean.columns
+    assert _rep["label_columns"] == {"ddG": {"kind": "other", "column": "ddG"}}
     # and NOTHING derived from it
     assert "ddg" not in clean.columns, (
         "a ΔΔG‡ must not be derived from a target that is already a free energy")
@@ -4206,7 +4217,7 @@ def test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself():
         big, {"ligand": "Label", ingest.GENERIC_OUTCOME: "k",
               "descriptor_columns": ["d"]},
         replicate_policy="none", identity_kind="name")
-    assert list(ok_generic["outcome"]) == [140.0, 12.0]
+    assert list(ok_generic["k"]) == [140.0, 12.0]
 
     # replicates are averaged like any other measurement
     rep_df = pd.DataFrame({"Label": ["a", "a", "b"], "t": [1.0, 3.0, 5.0],
@@ -4215,8 +4226,7 @@ def test_a_target_that_is_not_ee_or_yield_is_modelled_as_itself():
         rep_df, {"ligand": "Label", ingest.GENERIC_OUTCOME: "t",
                  "descriptor_columns": ["d"]},
         replicate_policy="mean", identity_kind="name")
-    assert sorted(merged["outcome"].tolist()) == [2.0, 5.0], (
-        merged["outcome"].tolist())
+    assert sorted(merged["t"].tolist()) == [2.0, 5.0], merged["t"].tolist()
 
 
 def test_the_published_doyle_model_is_reproduced():
@@ -5395,6 +5405,757 @@ def main() -> int:
             print(f"  FAIL  {name}: {type(exc).__name__}: {exc}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     return 1 if failed else 0
+
+# --------------------------------------------------------------------------- #
+# a row is a reaction: column roles, the reaction key, several labels
+# --------------------------------------------------------------------------- #
+def _temp_sessions():
+    """Point the session store at a fresh temp dir; returns (restore, dir)."""
+    import tempfile
+    from backend import sessions
+    prev = sessions.SESSIONS_DIR
+    d = Path(tempfile.mkdtemp()) / "sessions"
+    d.mkdir()
+    sessions.SESSIONS_DIR = d
+
+    def restore():
+        sessions.SESSIONS_DIR = prev
+    return restore, d
+
+
+def test_every_column_starts_ignored_and_detection_is_only_a_suggestion():
+    """The app used to auto-assign the first SMILES-parsing column as THE ligand
+    and the first `yield`-named column as the target, and on a reaction table
+    that averaged 27 catalysts over every substrate. Nothing is assumed now:
+    every column arrives `ignore`, and detection's guesses are offered as
+    `suggested_columns` for one click, never applied.
+    """
+    import tempfile
+    from backend import ingest, sessions
+
+    d = Path(tempfile.mkdtemp())
+    csv = d / "t.csv"
+    pd.DataFrame({"SMILES": ["CCO", "CCN", "CCC"], "ee": [10, 20, 30],
+                  "batch": ["a", "a", "b"]}).to_csv(csv, index=False, encoding="utf-8")
+    state = sessions._read_and_detect(d, csv, None, None)
+
+    cols = state["mapping"]["columns"]
+    assert set(cols) == {"SMILES", "ee", "batch"}
+    assert all(a == {"role": "ignore"} for a in cols.values()), cols
+    assert state["mapping"]["ligand"] is None and state["mapping"]["ee"] is None
+    # and the guesses are there, as suggestions
+    sug = state["detected"]["suggested_columns"]
+    assert sug["SMILES"] == {"role": "input", "kind": "catalyst", "identity": "smiles"}
+    assert sug["ee"] == {"role": "label", "kind": "ee"}
+    assert sug["batch"] == {"role": "ignore"}
+    # the file cannot be modelled until something is annotated, and it says so
+    codes = [i["code"] for i in state["issues"]]
+    assert "NO_LIGAND_COLUMN" in codes, codes
+    assert ingest.DEFAULT_ANNOTATION == {"role": "ignore"}
+
+
+def test_a_legacy_mapping_round_trips_through_the_column_annotations():
+    """The old keys keep being written, derived from the annotations in one
+    place, so every saved session, model and test fixture keeps working. A
+    translation that lost the name column or the generic outcome would break a
+    session silently on its next confirm.
+    """
+    from backend import ingest
+
+    cases = [
+        ({"ligand": "SMILES", "ee": "ee", "yield": None, "ligand_name": "code",
+          ingest.GENERIC_OUTCOME: None}, "smiles"),
+        ({"ligand": "reaction_id", "ee": None, "yield": "measured_yield",
+          ingest.GENERIC_OUTCOME: None, "ligand_name": None}, "name"),
+        ({"ligand": "Label", "ee": None, "yield": None, "ligand_name": None,
+          ingest.GENERIC_OUTCOME: "ddG", "descriptor_columns": ["Pol"],
+          "column_encoders": {"solvent": {"encoder": "one_hot", "params": {}}}},
+         "name"),
+    ]
+    for legacy, ik in cases:
+        named = [v for k, v in legacy.items() if isinstance(v, str)]
+        cols = ingest.columns_from_legacy(legacy, ik, named + ["Pol", "solvent"])
+        back, ik2 = ingest.legacy_from_columns(cols)
+        for k in ("ligand", "ee", "yield", "ligand_name", ingest.GENERIC_OUTCOME):
+            assert back.get(k) == legacy.get(k), (k, back.get(k), legacy.get(k))
+        assert ik2 == ik, (ik2, ik)
+    # a descriptor is a property of the row, NOT part of what identifies it:
+    # the third case has a ligand plus in-file descriptors and stays keyed on
+    # the one ligand column, exactly as before
+    cols = ingest.columns_from_legacy(cases[2][0], "name")
+    assert cols["Pol"]["role"] == "descriptor"
+    assert cols["solvent"]["role"] == "descriptor"
+    assert ingest.describe_key(cols)["kind"] == "name"
+
+
+def test_a_single_structure_input_keys_on_the_canonical_smiles_exactly_as_before():
+    """The degenerate case is the invariant: one structure column, no id, and
+    the key IS the canonical SMILES - unjoined - so a BUNNY session's tidy table
+    is byte-for-byte what it was. `c1ccncc1` and `C1=CC=CN=C1` are one pyridine.
+    """
+    from backend import ingest
+    from backend.provenance import frame_hash
+
+    df = pd.DataFrame({"SMILES": ["c1ccncc1", "C1=CC=CN=C1", "CCO"],
+                       "ee": [50, 70, 10], "ref": ["a", "b", "c"]})
+    legacy = {"ligand": "SMILES", "ee": "ee", "reference": ["ref"]}
+    c1, r1 = ingest.build_clean_table(df, legacy, "mean", "smiles")
+    cols = ingest.columns_from_legacy(legacy, "smiles", list(df.columns))
+    c2, r2 = ingest.build_clean_table(df, {"columns": cols}, "mean", "smiles")
+    assert frame_hash(c1) == frame_hash(c2)
+    assert r2["key"]["kind"] == "smiles" and r2["identity_kind"] == "smiles"
+    assert ingest.KEY_SEP not in "".join(c2["ligand_smiles"])
+    # the two pyridines merged as replicates
+    assert len(c2) == 2 and int(c2["n_replicates"].max()) == 2
+    assert r2["replicates"]["n_reactions_with_several_measurements"] == 1
+
+
+def test_the_reaction_key_is_the_tuple_of_inputs_and_groups_replicates():
+    """With no id column, two rows with the same reactant, solvent and
+    temperature are the same reaction - so replicates - and rows differing in
+    ONE input are not. A blank input is a token (ORD's solvent is on 741 of 750
+    rows), and `80` and `80.0` are one temperature.
+    """
+    from backend import ingest
+
+    df = pd.DataFrame({
+        "lig": ["CCO", "CCO", "CCO", "CCO", "CCN"],
+        "solvent": ["DMSO", "DMSO", "DMSO", None, "DMSO"],
+        "T": [80, 80.0, 25, 80, 80],
+        "y": [1.0, 3.0, 5.0, 7.0, 9.0]})
+    ann = {"lig": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "solvent": {"role": "input", "kind": "solvent", "identity": "name"},
+           "T": {"role": "input", "kind": "condition", "identity": "numeric"},
+           "y": {"role": "label", "kind": "other"}}
+    clean, rep = ingest.build_clean_table(df, {"columns": ann}, "mean")
+    assert rep["key"]["kind"] == "reaction" and rep["identity_kind"] == "reaction"
+    keys = clean["ligand_smiles"].tolist()
+    assert keys == ["CCO | dmso | 80", "CCO | dmso | 25", "CCO |  | 80",
+                    "CCN | dmso | 80"], keys
+    assert clean["n_replicates"].tolist() == [2, 1, 1, 1]
+    assert clean["y"].tolist() == [2.0, 5.0, 7.0, 9.0]
+    assert rep["rows_all_inputs_blank"] == 0
+    assert rep["replicates"]["n_reactions_with_several_measurements"] == 1
+    # An unreadable structure in a MULTI-input key is kept as text, not dropped:
+    # ORD records its no-catalyst control wells as the word "none" in a SMILES
+    # column, and a reaction with no catalyst is a distinct valid reaction.
+    df2 = df.assign(lig=["CCO", "CCO", "none", "CCO", "CCN"])
+    c2, r2 = ingest.build_clean_table(df2, {"columns": ann}, "none")
+    assert "none | dmso | 25" in c2["ligand_smiles"].tolist(), c2["ligand_smiles"].tolist()
+    assert r2["rows_dropped_unusable_key"] == 0
+    assert r2["values_not_structures_by_column"] == {"lig": 1}
+    # ...while with ONE structure column the row IS the molecule and is dropped
+    one = {"lig": ann["lig"], "y": ann["y"]}
+    c3, r3 = ingest.build_clean_table(df2, {"columns": one}, "none")
+    assert r3["rows_dropped_unusable_key"] == 1 and len(c3) == 4
+    # the whole-table identity is `reaction`, and everything structural is off
+    from backend import identity
+    assert not identity.supports("reaction", "scaffold_split")
+
+
+def test_an_id_column_is_the_key_and_disagreement_with_the_inputs_is_counted():
+    """An id column wins. Whether it agrees with the inputs is then worth
+    knowing: two ids over one input combination are two reactions by name and
+    one by chemistry; one id over two input combinations is not a reaction
+    identifier at all, and averaging under it would pool different reactions.
+    """
+    from backend import ingest
+
+    df = pd.DataFrame({
+        "rxn": ["r1", "r2", "r3", "r3"],
+        "lig": ["CCO", "CCO", "CCN", "CCN"],
+        "T": [80, 80, 80, 25],
+        "y": [1, 2, 3, 4]})
+    ann = {"rxn": {"role": "id"},
+           "lig": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "T": {"role": "input", "kind": "condition", "identity": "numeric"},
+           "y": {"role": "label", "kind": "yield"}}
+    clean, rep = ingest.build_clean_table(df, {"columns": ann}, "mean")
+    assert rep["key"]["kind"] == "id" and rep["identity_kind"] == "name"
+    assert clean["ligand_smiles"].tolist() == ["r1", "r2", "r3"]
+    b = rep["replicates"]["by_id_vs_inputs"]
+    assert b["n_distinct_ids"] == 3 and b["n_distinct_input_combinations"] == 3
+    assert b["n_ids_sharing_an_input_combination"] == 2, b   # r1 and r2
+    assert b["n_ids_spanning_several_input_combinations"] == 1, b   # r3
+    issues, _ = ingest.validate(df, {"columns": ann})
+    assert "ID_SPANS_SEVERAL_INPUT_COMBINATIONS" in [i.code for i in issues]
+
+
+def test_reactions_with_several_measurements_are_counted_before_and_after_confirm():
+    """The count shown before confirming and the one recorded after come from
+    ONE function, so they cannot disagree; and under 'keep every row' nothing
+    is merged while the count stays the same.
+    """
+    from backend import ingest
+
+    df = pd.DataFrame({"SMILES": ["CCO", "CCO", "CCN", "CCN", "CCN", "CCC"],
+                       "ee": [1, 2, 3, 4, 5, 6]})
+    ann = {"SMILES": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"}}
+    _, summary = ingest.validate(df, {"columns": ann})
+    before = summary["replicates"]
+    _, rep_mean = ingest.build_clean_table(df, {"columns": ann}, "mean")
+    clean_none, rep_none = ingest.build_clean_table(df, {"columns": ann}, "none")
+    for rep in (before, rep_mean["replicates"], rep_none["replicates"]):
+        assert rep["n_reactions"] == 3
+        assert rep["n_reactions_with_several_measurements"] == 2
+        assert rep["n_rows_in_repeated_reactions"] == 5
+        assert rep["largest_group"] == 3
+    assert rep_mean["rows_out"] == 3 and rep_none["rows_out"] == 6
+    assert rep_none["rows_merged_as_replicates"] == 0
+
+
+def test_several_generic_labels_keep_their_own_names_and_are_all_offered():
+    """A table may carry several measurements - `measured_area`,
+    `measured_yield`, a free energy - and a literal `outcome` column could hold
+    one of them. Every `other` label keeps its own name, all are offered as the
+    target, one is modelled per run. `ee` and `yield` stay reserved; a label
+    named like a bookkeeping column is refused rather than overwritten.
+    """
+    import tempfile
+    from backend import ingest, sessions
+
+    n = 12
+    df = pd.DataFrame({"SMILES": ["C" * (i + 1) + "O" for i in range(n)],
+                       "ee": [10 + 5 * i for i in range(n)],
+                       "G_exp": [1.0 * (i + 1) for i in range(n)],
+                       "logk": [-1.0 * (i + 1) for i in range(n)]})
+    ann = {"SMILES": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"},
+           "G_exp": {"role": "label", "kind": "other"},
+           "logk": {"role": "label", "kind": "other"}}
+    clean, rep = ingest.build_clean_table(df, {"columns": ann}, "mean")
+    assert "outcome" not in clean.columns
+    assert clean["G_exp"].tolist() == df["G_exp"].tolist()
+    assert clean["logk"].tolist() == df["logk"].tolist()
+    assert set(rep["label_columns"]) == {"ee", "G_exp", "logk"}
+    assert ingest.objective_for("G_exp") == "higher"
+
+    # a reserved name is refused, with the fix
+    bad = dict(ann); bad["logk"] = {"role": "ignore"}
+    df2 = df.rename(columns={"logk": "ddg"})
+    bad = {**{k: v for k, v in ann.items() if k != "logk"},
+           "ddg": {"role": "label", "kind": "other"}}
+    try:
+        ingest.build_clean_table(df2, {"columns": bad}, "mean")
+        raise AssertionError("a label named 'ddg' must be refused")
+    except ValueError as e:
+        assert "uses that name for itself" in str(e)
+    issues, _ = ingest.validate(df2, {"columns": bad})
+    assert "LABEL_NAME_RESERVED" in [i.code for i in issues]
+
+    # and through a session, every label is offered as an outcome
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp())
+        csv = d / "t.csv"
+        df.to_csv(csv, index=False, encoding="utf-8")
+        st = sessions.create(csv, "t.csv")
+        st = sessions.set_mapping(st["session_id"], {"columns": ann}, "mean")
+        assert st["clean"]["available_outcomes"] == ["ee", "ddg", "G_exp", "logk"], (
+            st["clean"]["available_outcomes"])
+        assert st["clean"]["key"]["kind"] == "smiles"
+        assert st["clean"]["replicates"]["n_reactions"] == n
+        # the old keys are derived, so old readers still find them
+        assert st["mapping"]["ligand"] == "SMILES" and st["mapping"]["ee"] == "ee"
+        assert st["mapping"][ingest.GENERIC_OUTCOME] == "G_exp"
+    finally:
+        restore()
+
+
+def test_a_fingerprint_may_share_a_matrix_with_a_condition_but_not_with_a_structure():
+    """A whole-reaction fingerprint hashes the molecules in the reaction SMILES.
+    A temperature is not in that string, so refusing `temperature_c` beside DRFP
+    refused the one combination a reaction model wants; a descriptor on the
+    ligand IS in it and counts the ligand twice. The caller says which columns
+    are structures; with no such knowledge the old all-or-nothing rule holds.
+    """
+    from backend import encoders as E
+
+    fp = {"encoder": "reaction_fingerprint",
+          "params": {"reactant_columns": ["ligand", "amine"], "product_column": None}}
+    plan = {"ligand": fp,
+            "temperature": {"encoder": "numeric", "params": {}},
+            "solvent": {"encoder": "one_hot", "params": {}}}
+    struct = {"ligand", "amine"}
+    assert E.exclusive_conflict(E.clean_plan(plan), struct) is None
+    # a descriptor on a structure column is refused, naming it
+    plan2 = {**plan, "amine": {"encoder": "library",
+                               "params": {"feature_set": "x"}}}
+    msg = E.exclusive_conflict(E.clean_plan(plan2), struct)
+    assert msg and "amine" in msg and "twice" in msg, msg
+    # so is one on a column the fingerprint is built from, even unannotated
+    assert E.exclusive_conflict(E.clean_plan(plan2), None), "rule (i)"
+    # rule (ii) on its own: a structure column the fingerprint is NOT built
+    # from is still a molecule, and a descriptor on it is refused - while the
+    # same column NOT annotated as a structure is allowed
+    plan4 = {**plan, "additive": {"encoder": "library",
+                                  "params": {"feature_set": "x"}}}
+    msg = E.exclusive_conflict(E.clean_plan(plan4), struct | {"additive"})
+    assert msg and "additive" in msg, "rule (ii)"
+    assert E.exclusive_conflict(E.clean_plan(plan4), struct) is None
+    # with no structure knowledge and a ready-made reaction-SMILES column, the
+    # old rule holds: the fingerprint must be alone
+    plan3 = {"rxn": {"encoder": "reaction_fingerprint", "params": {}},
+             "solvent": {"encoder": "one_hot", "params": {}}}
+    assert E.exclusive_conflict(E.clean_plan(plan3), None), "rule (iii)"
+    assert E.exclusive_conflict(E.clean_plan(plan3), {"rxn"}) is None
+
+
+def test_a_library_encoded_column_belongs_to_the_librarys_own_groups():
+    """Found by reading the code: `rows_for` already names its columns
+    `{set}::{descriptor}` and the library branch prefixed again, giving
+    `ligand.set::set::HOMO` - while the group lookup built `ligand.set::HOMO`
+    from the library's bare names. So no library-encoded column was ever in a
+    group, and refinement could never swap one. The docstring promised the
+    single-prefix name all along.
+    """
+    from backend import chem, features
+
+    if not chem.rdkit_available():
+        return
+    lib = pd.read_csv("data/features/freeligand_demo/descriptors.csv",
+                      encoding="utf-8")
+    smiles = lib["ligand_smiles"].dropna().unique()[:6].tolist()
+    table = pd.DataFrame({"ligand_smiles": smiles, "ligand": smiles,
+                          "y": range(len(smiles))})
+    X, rec = features.matrix_from_encoders(
+        table, {"ligand": {"encoder": "library",
+                           "params": {"feature_set": "freeligand_demo"}}})
+    cols = [c for c in X.columns if c != "ligand_smiles"]
+    assert cols and all(c.count("::") == 1 for c in cols), cols[:3]
+    assert cols[0].startswith("ligand.freeligand_demo::"), cols[0]
+    grouped = set().union(*rec["descriptor_groups"].values()) \
+        if rec["descriptor_groups"] else set()
+    assert grouped == set(cols), (
+        f"{len(set(cols) - grouped)} library column(s) belong to no group: "
+        f"{sorted(set(cols) - grouped)[:3]}")
+    assert rec["descriptor_groups"].get("ligand.freeligand_demo::sterics"), (
+        list(rec["descriptor_groups"]))
+    assert rec["descriptor_groups_swappable"]["ligand.freeligand_demo::sterics"] is True
+
+
+def test_an_ord_import_prefills_every_column_with_a_role():
+    """The flatten report already knows what each column is - ORD's own roles,
+    the pooled solvent, the conditions, the measurements - so an import arrives
+    annotated rather than all-ignored. A no-catalyst control recorded by NAME
+    makes a column mixed, and the SMILES fraction decides its identity.
+    """
+    from backend import main
+
+    df = pd.DataFrame({
+        "reaction_id": ["ord-1", "ord-2", "ord-3"],
+        "aryl halide": ["Brc1ccccc1", "Ic1ccccc1", "Clc1ccccc1"],
+        "ligand soln": ["CP(C)C", "none", "CP(C)C"],
+        "base": ["CC(C)(C)[O-].[K+]", "CC(C)(C)[O-].[K+]", "[Na+].[OH-]"],
+        "solvent": ["CS(C)=O", "CS(C)=O", "CS(C)=O"],
+        "temperature_c": [80.0, 80.0, 25.0],
+        "product_smiles": ["c1ccccc1N", "c1ccccc1N", "c1ccccc1N"],
+        "measured_yield": [10.0, 0.0, 30.0],
+        "measured_area": [1.0, 0.0, 3.0],
+        "reaction_type": ["C-N", "C-N", "C-N"],
+        "notes": ["", "", ""],
+    })
+    report = {"role_kinds": {"aryl halide": ["REACTANT"], "ligand soln": ["CATALYST"],
+                             "base": ["REAGENT"]},
+              "solvent": {"column": "solvent"},
+              "conditions": ["temperature_c"]}
+    cols = main.ord_columns(report, df)
+    assert set(cols) == set(df.columns)
+    assert cols["reaction_id"] == {"role": "id"}
+    assert cols["aryl halide"] == {"role": "input", "kind": "reactant", "identity": "smiles"}
+    assert cols["ligand soln"] == {"role": "input", "kind": "catalyst", "identity": "smiles"}
+    assert cols["base"] == {"role": "input", "kind": "reagent", "identity": "smiles"}
+    assert cols["solvent"] == {"role": "input", "kind": "solvent", "identity": "smiles"}
+    assert cols["temperature_c"] == {"role": "input", "kind": "condition", "identity": "numeric"}
+    assert cols["product_smiles"] == {"role": "input", "kind": "product", "identity": "smiles"}
+    assert cols["measured_yield"] == {"role": "label", "kind": "yield"}
+    assert cols["measured_area"] == {"role": "label", "kind": "other"}
+    assert cols["reaction_type"] == {"role": "ignore"}
+    assert cols["notes"] == {"role": "ignore"}
+    # a column that is mostly names is keyed by name
+    df2 = df.assign(**{"ligand soln": ["none", "none", "CP(C)C"]})
+    assert main.ord_columns(report, df2)["ligand soln"]["identity"] == "name"
+    # and they clean, with the id as the key
+    from backend import ingest
+    for a in cols.values():
+        ingest.clean_annotation(a)
+    assert ingest.describe_key(cols)["kind"] == "id"
+
+
+def test_every_column_reaches_the_tidy_table_untouched_unless_numeric():
+    """Every column of the file is carried to clean.csv under its own name: a
+    one-hot `solvent` needs the raw text, and leave-one-group-out needs a
+    `batch` column the chemist never annotated. Only labels and numeric inputs
+    are coerced. A raw column that collides with a bookkeeping name is kept as
+    `<name>_in_file`, never overwritten and never dropped.
+    """
+    import tempfile
+    from backend import ingest, sessions
+
+    n = 12
+    df = pd.DataFrame({"SMILES": ["C" * (i + 1) + "O" for i in range(n)],
+                       "ee": list(range(1, n + 1)),
+                       "solvent": ["THF", "DMSO"] * (n // 2),
+                       "T": ["80", "80", "25", "rt"] * (n // 4),
+                       "source_row": [9] * n,
+                       "note": ["x", None, "z", "w"] * (n // 4)})
+    ann = {"SMILES": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"},
+           "T": {"role": "descriptor", "identity": "numeric"}}
+    clean, rep = ingest.build_clean_table(df, {"columns": ann}, "none")
+    assert clean["solvent"].tolist() == df["solvent"].tolist()
+    assert clean["note"].tolist()[0] == "x" and pd.isna(clean["note"].tolist()[1])
+    # coerced because the annotation says it is a number; 'rt' becomes NaN
+    assert clean["T"].tolist()[:3] == [80.0, 80.0, 25.0] and pd.isna(clean["T"].iloc[3])
+    # the collision is renamed and reported, and OUR source_row is 2..n+1
+    assert clean["source_row"].tolist() == list(range(2, n + 2))
+    assert clean["source_row_in_file"].tolist() == [9] * n
+    assert rep["columns_renamed_in_file"] == {"source_row": "source_row_in_file"}
+
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp())
+        csv = d / "t.csv"
+        df.to_csv(csv, index=False, encoding="utf-8")
+        st = sessions.create(csv, "t.csv")
+        st = sessions.set_mapping(st["session_id"], {"columns": ann}, "none")
+        offered = [g["column"] for g in
+                   sessions.group_column_candidates(st["session_id"])["candidates"]]
+        assert "solvent" in offered, offered
+        assert "T" not in offered and "ee" not in offered, offered
+    finally:
+        restore()
+
+
+def test_the_run_refuses_a_whole_table_database_on_a_reaction_key():
+    """`build_matrix` looks every ROW up as one molecule. On a reaction key it
+    would key "CCO | DMSO | 80" against the library and report every row as an
+    unreadable SMILES - the wrong cause. Refused before any work, naming the
+    fix, and left alone for a spec without annotations.
+    """
+    import inspect
+    from backend import pipeline
+
+    rxn = {"lig": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "solvent": {"role": "input", "kind": "solvent", "identity": "name"}}
+    one = {"lig": {"role": "input", "kind": "catalyst", "identity": "smiles"}}
+    try:
+        pipeline.refuse_whole_table_database_on_a_reaction_key(
+            {"columns": rxn, "feature_sets": ["bunny_nih2"]})
+        raise AssertionError("a whole-table database on a reaction key must be refused")
+    except ValueError as e:
+        assert "several inputs" in str(e) and "structure column" in str(e), str(e)
+    # a single structure column, an encoder plan, or no annotations: allowed
+    pipeline.refuse_whole_table_database_on_a_reaction_key(
+        {"columns": one, "feature_sets": ["bunny_nih2"]})
+    pipeline.refuse_whole_table_database_on_a_reaction_key(
+        {"columns": rxn, "feature_sets": []})
+    pipeline.refuse_whole_table_database_on_a_reaction_key(
+        {"columns": {}, "feature_sets": ["bunny_nih2"]})
+    # and the run calls it before building anything
+    src = inspect.getsource(pipeline._run_inner)
+    assert src.index("refuse_whole_table_database_on_a_reaction_key(") < \
+        src.index('man.step("build_feature_matrix"')
+
+
+def test_identity_has_a_reaction_kind_that_refuses_per_cell_keys():
+    """A reaction key is composed from several columns; there is no one cell to
+    key on. Reusing `name` for it would tell a user with three SMILES columns
+    that their table "carries no structure column" - the wrong cause.
+    """
+    from backend import identity
+
+    assert identity.clean_kind("reaction") == "reaction"
+    try:
+        identity.key("CCO", "reaction")
+        raise AssertionError("key() must refuse the reaction kind")
+    except ValueError as e:
+        assert "ingest.reaction_keys" in str(e)
+    for cap in identity.KINDS["smiles"]["capabilities"]:
+        assert not identity.supports("reaction", cap), cap
+    assert len(identity.describe("reaction")["unavailable"]) == 5
+    assert identity.describe("reaction")["exact_text_only"] is False
+
+def test_the_leaderboard_keeps_one_model_per_architecture_and_descriptor_set():
+    """A ridge model at alpha 0.1, 1 and 10 on the same three descriptors is one
+    model three ways. Letting all three onto the board spent kept slots on a
+    hyperparameter sweep that a model with DIFFERENT descriptors should have had.
+    The best of each (workflow, family, descriptor set) is kept; the others are
+    recorded on it, not lost.
+    """
+    from backend import pipeline
+
+    def cand(cid, wf, model, feats, alpha, rmse):
+        return {"candidate_id": cid, "workflow_id": wf, "model": model,
+                "features": list(feats), "hyperparameters": {"alpha": alpha},
+                "cv_rmse": rmse, "cv_r2": 1 - rmse}
+    ranked = [cand("a", "wf1", "ridge", ["x", "y"], 1.0, 0.10),
+              cand("b", "wf1", "ridge", ["y", "x"], 0.1, 0.11),   # same set, other order
+              cand("c", "wf1", "ridge", ["x", "z"], 1.0, 0.12),   # different descriptors: stays
+              cand("d", "wf1", "lasso", ["x", "y"], 1.0, 0.13),   # different family: stays
+              cand("e", "wf2", "ridge", ["x", "y"], 1.0, 0.14),   # different workflow: stays
+              cand("f", "wf1", "ridge", ["x", "y"], 10.0, 0.15)]
+    kept, n = pipeline.collapse_same_descriptors(ranked, "rmse")
+    assert [c["candidate_id"] for c in kept] == ["a", "c", "d", "e"], kept
+    assert n == 2
+    tried = kept[0]["hyperparameters_also_tried"]
+    assert [h["hyperparameters"]["alpha"] for h in tried] == [0.1, 10.0]
+    assert tried[0]["cv_rmse"] == 0.11, "the loser's score must be recorded"
+    # order is preserved - the best stays first
+    assert kept[0]["cv_rmse"] == 0.10
+
+
+def test_a_descriptor_can_be_explained_from_its_library_metadata():
+    """A model card names `%Vbur_N1_3.5Å_min`; the chemist's next question is what
+    that IS. The answer comes from the library's own metadata and the name's
+    axes, never inferred from the values: the condensation definition, the
+    donor-atom convention for the site, the radius, the unit, the computation
+    record and the citation. A file column or an encoding gets the honest short
+    answer instead.
+    """
+    from backend import features
+
+    a = features.describe_descriptor("bunny_nih2::%Vbur_N1_3.5Å_min")
+    assert a["kind"] == "library descriptor" and a["library"] == "bunny_nih2"
+    assert a["axes"] == {"condensation": "min", "site": "N1", "radius": "3.5",
+                         "complex": None}, a["axes"]
+    assert a["condensation_meaning"] and "lowest" in a["condensation_meaning"]
+    assert a["site_convention"] and "N1" in a["site_convention"]
+    assert a["radius_meaning"] and "3.5" in a["radius_meaning"] and "buried volume" in a["radius_meaning"]
+    # the same number means a different sphere in a buried-Sterimol descriptor
+    c = features.describe_descriptor("bunny_nih2::Buried_Sterimol_L_Ni_N1_5.0(Å)_max")
+    assert "Sterimol" in c["radius_meaning"] and "buried volume" not in c["radius_meaning"]
+    assert a["unit"] == "percent"
+    assert a["computation"].get("method") == "DFT"
+    assert a["citation"] and "BUNNY" in a["citation"]
+    assert "steric" in a["groups"]
+    # the per-column form names the same library
+    b = features.describe_descriptor("ligand.bunny_nih2::HOMO_Boltz")
+    assert b["library"] == "bunny_nih2" and "Boltzmann" in b["condensation_meaning"]
+    # and what is not a measured property says so
+    assert features.describe_descriptor("file::T")["kind"] == "file column"
+    assert features.describe_descriptor("onehot.solvent::THF")["kind"] == "one-hot indicator"
+    assert features.describe_descriptor("drfp.rxn::bit_00012")["kind"] == "reaction fingerprint bit"
+
+
+def test_a_descriptor_distribution_covers_every_molecule_once():
+    """One point per MOLECULE along the descriptor - replicate rows carry identical
+    descriptors, so a point per row would overdraw whichever molecules were
+    repeated - with the missing count reported rather than silently dropped, and
+    an unknown name refused with the size of the matrix.
+    """
+    import glob
+    from backend import interactive
+
+    runs = [d for d in sorted(glob.glob("data/runs/run-*"))
+            if Path(d, "artifacts", "descriptor_matrix.csv").exists()
+            and Path(d, "results.json").exists()]
+    if not runs:
+        return
+    run = runs[-1]
+    X = pd.read_csv(Path(run, "artifacts", "descriptor_matrix.csv"), encoding="utf-8")
+    col = next(c for c in X.columns if c != "ligand_smiles")
+    r = interactive.descriptor_distribution(run, col)
+    n_mol = X["ligand_smiles"].nunique()
+    assert r["stats"]["n"] + r["stats"]["n_missing"] == n_mol, (r["stats"], n_mol)
+    assert r["script"] and r["div"] and r["about"]["name"] == col
+    assert len(r["extremes"]["lowest"]) <= 3
+    try:
+        interactive.descriptor_distribution(run, "no_such_descriptor")
+        raise AssertionError("an unknown descriptor must be refused")
+    except ValueError as e:
+        assert "descriptors" in str(e)
+
+def test_a_library_column_without_a_database_takes_the_one_ticked():
+    """The Data step is confirmed BEFORE the Descriptors step, so when a structure
+    column is set to "look it up in a descriptor database" its own database list
+    is still empty - the databases get ticked a screen later. The run then
+    refused with "no database is chosen for it", naming a choice the chemist had
+    made in the other place. One ticked database fills the gap; several are
+    refused by name; none is refused naming the step.
+    """
+    from backend import encoders as E
+
+    plan = E.clean_plan({"ligand": {"encoder": "library", "params": {}},
+                         "T": {"encoder": "numeric", "params": {}}})
+    filled, cols = E.fill_library_defaults(plan, ["bunny_nih2"])
+    assert cols == ["ligand"]
+    assert filled["ligand"]["params"]["feature_set"] == "bunny_nih2"
+    assert plan["ligand"]["params"].get("feature_set") is None, "the input is not mutated"
+    # an explicit choice is left alone
+    plan2 = E.clean_plan({"ligand": {"encoder": "library",
+                                     "params": {"feature_set": "bunny_nif2"}}})
+    same, cols2 = E.fill_library_defaults(plan2, ["bunny_nih2"])
+    assert cols2 == [] and same["ligand"]["params"]["feature_set"] == "bunny_nif2"
+    for sets, needle in (([], "Descriptors step"), (["a", "b"], "Choose which one")):
+        try:
+            E.fill_library_defaults(plan, sets)
+            raise AssertionError(f"{sets} must be refused")
+        except ValueError as e:
+            assert needle in str(e) and "ligand" in str(e), str(e)
+
+
+def test_the_ddg_temperature_can_be_set_and_is_recorded():
+    """ΔΔG‡ = RT·ln(...) scales with T. The default is 298.15 K; a reaction run at
+    another temperature must be convertible at that temperature, and the value
+    used must be in the record - and a typo (2981 K) refused rather than turned
+    into free energies ten times too large.
+    """
+    import tempfile
+    from backend import ingest, sessions, thermo
+
+    df = pd.DataFrame({"SMILES": ["C" * (i + 1) + "O" for i in range(12)],
+                       "ee": [10 + 5 * i for i in range(12)]})
+    ann = {"SMILES": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"}}
+    c_default, r_default = ingest.build_clean_table(df, {"columns": ann}, "none")
+    c_hot, r_hot = ingest.build_clean_table(df, {"columns": ann}, "none",
+                                            temperature_k=373.15)
+    assert r_default["ddg_conversion"]["temperature_k"] == thermo.DEFAULT_TEMPERATURE_K
+    assert r_hot["ddg_conversion"]["temperature_k"] == 373.15
+    ratio = float(c_hot["ddg"].iloc[0]) / float(c_default["ddg"].iloc[0])
+    assert abs(ratio - 373.15 / 298.15) < 1e-9, ratio
+
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp()); csv = d / "t.csv"
+        df.to_csv(csv, index=False, encoding="utf-8")
+        st = sessions.create(csv, "t.csv")
+        st = sessions.set_mapping(st["session_id"], {"columns": ann}, "none",
+                                  temperature_k=323.15)
+        assert st["temperature_k"] == 323.15
+        assert st["clean"]["ddg_conversion"]["temperature_k"] == 323.15
+        # a later confirm without the argument keeps the chosen temperature
+        st = sessions.set_mapping(st["session_id"], {"columns": ann}, "none")
+        assert st["clean"]["ddg_conversion"]["temperature_k"] == 323.15
+        try:
+            sessions.set_mapping(st["session_id"], {"columns": ann}, "none",
+                                 temperature_k=2981)
+            raise AssertionError("2981 K must be refused")
+        except ValueError as e:
+            assert "150-600" in str(e)
+    finally:
+        restore()
+
+def test_coverage_under_an_id_key_looks_up_the_structure_column():
+    """A table keyed on a ligand id ("32", "34"...) with a SMILES input beside it.
+    Coverage compared the ROW KEY with the library, so every id was unreadable,
+    `absent` filled with None, and RDKit crashed the whole report on the first
+    one. The lookup is on the structure column; an unreadable value is counted
+    unreadable, never sent on as "absent"; and a ticked database joins to that
+    column at run time instead of being refused as a whole-table request.
+    """
+    import tempfile
+    from backend import chem, features, sessions, main, encoders as E
+
+    if not chem.rdkit_available():
+        return
+    # None must never reach RDKit, whatever the caller passes
+    cov = features.coverage(["not a smiles", "P(C)(C)C"], ["freeligand_demo"])
+    assert cov["n_unreadable"] == 1 if "n_unreadable" in cov else True
+
+    lib = pd.read_csv("data/features/freeligand_demo/descriptors.csv", encoding="utf-8")
+    smi = lib["ligand_smiles"].dropna().unique()[:12].tolist()
+    df = pd.DataFrame({"ligandID": [str(30 + i) for i in range(12)],
+                       "computational_smiles": smi,
+                       "ee": [10 + 5 * i for i in range(12)]})
+    ann = {"ligandID": {"role": "id"},
+           "computational_smiles": {"role": "input", "kind": "reagent", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"}}
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp()); csv = d / "t.csv"
+        df.to_csv(csv, index=False, encoding="utf-8")
+        st = sessions.create(csv, "t.csv")
+        st = sessions.set_mapping(st["session_id"], {"columns": ann}, "mean")
+        assert st["clean"]["key"]["kind"] == "id"
+        values, where = main._lookup_values(st["session_id"])
+        assert where["column"] == "computational_smiles" and where["on_row_key"] is False
+        cov = features.coverage(values, ["freeligand_demo"])
+        assert cov["n_complete"] == 12, cov["n_complete"]
+        # the ticked database joins to the structure column at run time
+        spec = main._session_identity(st["session_id"],
+                                      {"outcome": "ddg", "feature_sets": ["freeligand_demo"]})
+        plan = E.plan_for_ticked_databases(spec["columns"], spec["feature_sets"])
+        assert plan == {"computational_smiles": {"encoder": "library",
+                        "params": {"feature_set": "freeligand_demo", "identity": "smiles"}}}
+        _t, X, sub, rec = main._prepare(st["session_id"], spec)
+        assert X.shape[0] == 12 and rec["per_column"]["computational_smiles"]["n_resolved"] == 12
+    finally:
+        restore()
+    # two structure columns cannot be guessed between
+    two = {"a": {"role": "input", "kind": "reactant", "identity": "smiles"},
+           "b": {"role": "input", "kind": "reagent", "identity": "smiles"}}
+    try:
+        E.plan_for_ticked_databases(two, ["freeligand_demo"])
+        raise AssertionError("two structure columns must be refused")
+    except ValueError as e:
+        assert "a, b" in str(e)
+
+
+def test_the_coverage_route_reaches_coverage_and_not_its_helper():
+    """`_lookup_values` was inserted above `coverage`, and the route decorator
+    stayed where it was - above the helper. POST .../coverage then called the
+    helper, returned its raw (values, where) tuple instead of {ok, data}, and the
+    Descriptors step broke on "check against these descriptors". The test above
+    called the functions directly, which is exactly why it never saw it.
+    """
+    from backend import main
+    routes = {r.path: r for r in main.app.routes if getattr(r, "methods", None)}
+    r = routes["/api/sessions/{session_id}/coverage"]
+    assert r.endpoint is main.coverage, r.endpoint.__name__
+    assert "POST" in r.methods
+    # and every route is on a public function - a helper name is the symptom
+    for path, rt in routes.items():
+        assert not rt.endpoint.__name__.startswith("_"), (path, rt.endpoint.__name__)
+
+
+def test_a_wide_table_is_tidied_without_a_fragmentation_warning():
+    """A BUNNY sheet carries 500+ columns. Adding them to the tidy table one at
+    a time fragmented the frame and pandas warned on every insert, which filled
+    the server log and read as a crash. The columns are collected and the frame
+    is built once; the result is the same frame.
+    """
+    import warnings
+    from backend import ingest
+    n = 600
+    df = pd.DataFrame({"smiles": ["CCO", "CCN", "CCC", "CCCC", "CCCCC", "CCCCCC"],
+                       "ee": [10, 20, 30, 40, 50, 60],
+                       **{f"d{i}": np.arange(6) * (i + 1) for i in range(n)}})
+    ann = {"smiles": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"},
+           **{f"d{i}": {"role": "ignore"} for i in range(n)}}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pd.errors.PerformanceWarning)
+        clean, rep = ingest.build_clean_table(df, {"columns": ann}, "mean")
+    # key, raw input, ee, ddg, the raw smiles column, source_row, n_replicates
+    assert clean.shape == (6, n + 7), clean.shape
+    assert list(clean.columns[:3]) == ["ligand_smiles", "ligand_input", "ee"]
+    assert clean["d599"].tolist() == (np.arange(6) * 600).tolist()
+
+
+def test_every_projection_route_ranks_candidates_by_the_outcomes_objective():
+    """`interactive.projection` caps the map at the most interesting candidates,
+    and "interesting" for ee and ddg is |prediction| - the strongly (S,S)-selective
+    candidates are the ones a ranking by the signed value throws away first. The
+    union route passed `objective` from the day the parameter existed; the
+    per-model route ("One model at a time") did not, and showed the most positive
+    predictions. Every call site must pass it, from the outcome, not a literal.
+    """
+    import re
+    src = Path("backend/main.py").read_text(encoding="utf-8")
+    calls = [m.start() for m in re.finditer(r"interactive\.projection\(", src)]
+    assert len(calls) >= 2, "expected both projection routes"
+    for start in calls:
+        depth, i = 0, start + len("interactive.projection")
+        while True:
+            depth += {"(": 1, ")": -1}.get(src[i], 0)
+            i += 1
+            if depth == 0:
+                break
+        call = src[start:i]
+        assert re.search(r"objective=ingest\.objective_for\(", call), call[:200]
 
 
 if __name__ == "__main__":

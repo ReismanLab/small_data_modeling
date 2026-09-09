@@ -594,3 +594,84 @@ def prefilter_curve(curve: dict, chosen: float | None = None) -> dict:
     return {"script": script, "div": div, "curve": curve,
             "chosen": None if chosen is None else float(chosen),
             "resources": resources()}
+
+
+def descriptor_distribution(run_dir: Path, name: str) -> dict:
+    """Where every molecule of the run sits along ONE descriptor, with its structure.
+
+    A model card names its descriptors; the question a chemist asks next is
+    "which of my ligands is at the high end of this, and does that make sense".
+    One row per molecule (replicates carry identical descriptors), the value on
+    the x axis, coloured by the outcome, the structure on hover. The static
+    coefficient told you the slope; this shows what the slope was fitted on.
+    """
+    run_dir = Path(run_dir)
+    results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv", encoding="utf-8")
+    table = pd.read_csv(run_dir / "artifacts" / "modelling_table.csv", encoding="utf-8")
+    outcome = results.get("outcome", "outcome")
+    if name not in X.columns:
+        near = [c for c in X.columns if c.split("::")[-1] == name.split("::")[-1]]
+        raise ValueError(
+            f"'{name}' is not a column of this run's descriptor matrix"
+            + (f"; did you mean {near[0]}?" if near else
+               f". It has {X.shape[1] - 1} descriptors."))
+
+    # one row per molecule; the outcome is its mean over replicate rows
+    y_by = table.groupby("ligand_smiles")[outcome].mean() if outcome in table.columns else None
+    d = X[["ligand_smiles", name]].drop_duplicates("ligand_smiles")
+    d = d.assign(outcome=[float(y_by.get(l, np.nan)) if y_by is not None else np.nan
+                          for l in d["ligand_smiles"]])
+    missing = int(d[name].isna().sum())
+    d = d.dropna(subset=[name]).reset_index(drop=True)
+    vals = d[name].to_numpy(float)
+
+    rng = np.random.default_rng(0)
+    src = ColumnDataSource(dict(
+        value=vals,
+        jitter=rng.uniform(-0.3, 0.3, len(d)),
+        rug=[-0.95] * len(d),
+        outcome=d["outcome"].to_numpy(float),
+        ligand=d["ligand_smiles"].tolist(),
+        structure=[depict.png_data_uri(l) or "" for l in d["ligand_smiles"]],
+    ))
+    short = name.split("::")[-1]
+    fig = figure(width=720, height=260, tools=TOOLS, title=short,
+                 x_axis_label=short, y_axis_label="", y_range=(-1, 1))
+    fig.yaxis.visible = False
+    fig.ygrid.visible = False
+    has_y = bool(np.isfinite(d["outcome"].to_numpy(float)).any())
+    if has_y:
+        lo, hi = np.nanmin(d["outcome"]), np.nanmax(d["outcome"])
+        cmap = linear_cmap("outcome", "Viridis256", float(lo), float(hi))
+        r = fig.scatter(x="value", y="jitter", source=src, size=12, alpha=0.85,
+                        color=cmap, line_color="#333")
+        fig.add_layout(ColorBar(color_mapper=cmap["transform"], title=outcome,
+                                width=8), "right")
+    else:
+        r = fig.scatter(x="value", y="jitter", source=src, size=12, alpha=0.85,
+                        color="#4a6fa5", line_color="#333")
+    # a rug along the axis, so density reads even where points overlap
+    fig.scatter(x="value", y="rug", source=src, marker="dash",
+                size=10, angle=1.5708, color="#667", alpha=0.6)
+    fig.add_tools(HoverTool(renderers=[r], tooltips="""
+      <div style="max-width:280px;font-family:sans-serif;font-size:11px">
+        <img src="@structure" style="display:block;margin-bottom:4px"/>
+        <div>""" + short + """: <b>@value{0.000}</b></div>
+        <div>""" + outcome + """: <b>@outcome{0.000}</b></div>
+        <div style="word-break:break-all;color:#667">@ligand</div>
+      </div>"""))
+    fig.toolbar.logo = None
+    script, div = components(fig)
+    from . import features as _features
+    return {"script": script, "div": div, "resources": resources(),
+            "descriptor": name, "outcome": outcome,
+            "stats": {"n": int(len(d)), "n_missing": missing,
+                      "min": float(vals.min()) if len(vals) else None,
+                      "max": float(vals.max()) if len(vals) else None,
+                      "mean": float(vals.mean()) if len(vals) else None,
+                      "sd": float(vals.std(ddof=1)) if len(vals) > 1 else None},
+            "extremes": {
+                "lowest": d.nsmallest(3, name)["ligand_smiles"].tolist(),
+                "highest": d.nlargest(3, name)["ligand_smiles"].tolist()},
+            "about": _features.describe_descriptor(name)}

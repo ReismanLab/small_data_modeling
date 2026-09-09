@@ -408,6 +408,13 @@ class FeatureSet:
         na = rows.isna().to_numpy()
         cols = [c[len(prefix):] for c in rows.columns]
         for i, lg in enumerate(keys):
+            # An unreadable query (None) is not "absent from the library": it has
+            # no key to look up. It is counted unusable and reported upstream as
+            # unreadable; putting None in `absent` sent it on to RDKit, which
+            # crashed the whole coverage report on one bad cell.
+            if lg is None:
+                unusable_rows[i] = True
+                continue
             # `has` is exact matching; a mirror-resolved ligand is not absent,
             # and saying otherwise would contradict the row `rows_for` just built.
             if not self.has(lg) and lg not in via_mirror:
@@ -1318,9 +1325,15 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
                          keep_columns: list[str] | None = None,
                          file_sha256_16: str | None = None,
                          identity_kind: str = "smiles",
-                         pinned: dict | None = None
+                         pinned: dict | None = None,
+                         structure_columns: set | None = None
                          ) -> tuple[pd.DataFrame, dict]:
     """A descriptor matrix from a per-column encoder plan.
+
+    `structure_columns` says which columns hold molecules, so a whole-reaction
+    fingerprint may share the matrix with a temperature (not inside the reaction
+    SMILES) but not with a descriptor on the ligand (inside it). An argument,
+    not read off the session here - the `identity_kind` precedent.
 
     The third matrix builder, beside `build_matrix` (a curated library keyed by
     ligand identity) and `matrix_from_table` (numeric columns read off the row).
@@ -1342,7 +1355,7 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
     from . import encoders as enc
 
     plan = enc.clean_plan(plan, list(table.columns))
-    clash = enc.exclusive_conflict(plan)
+    clash = enc.exclusive_conflict(plan, structure_columns)
     if clash:
         raise ValueError(clash)
     live = enc.active(plan)
@@ -1451,14 +1464,23 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
                     f"{', '.join(repr(x) for x in shown)}). That database "
                     f"identifies ligands by "
                     f"{identity.KINDS[fs.identity_kind]['label'].lower()} while "
-                    f"this table uses "
-                    f"{identity.KINDS[identity.clean_kind(identity_kind)]['label'].lower()}. "
+                    f"this column is keyed by "
+                    f"{identity.KINDS[identity.clean_kind(params.get('identity') or identity_kind)]['label'].lower()}. "
                     f"Use a database that carries these ligands, correct the "
                     f"column, or model it as a category with One-hot.")
             rows = fs.rows_for(keys, fold_enantiomers=bool(
                 params.get("fold_enantiomers", True)))
             prefix = f"{col}.{set_key}"
-            block = rows.rename(columns={c: f"{prefix}::{c}" for c in rows.columns})
+            # `rows_for` already names its columns `{set_key}::{descriptor}`.
+            # Prefixing on top of that gave `ligand.bunny_nih2::bunny_nih2::HOMO`
+            # while the group lookup below built `ligand.bunny_nih2::HOMO` from
+            # the library's bare descriptor names - so no library column was
+            # ever in a group and refinement could never swap one. Strip the
+            # set key first; the docstring's `ligand.bunny_nih2::HOMO_Boltz` is
+            # now what the column is called.
+            block = rows.rename(columns={
+                c: f"{prefix}::{c.removeprefix(set_key + '::')}"
+                for c in rows.columns})
             blocks.append(block.set_axis(idx))
             here = set(block.columns)
             # The library's OWN groups, so swapping %Vbur at 3.5 A for 4.0 A on
@@ -1789,4 +1811,92 @@ def list_requests() -> list[dict]:
                          "n_ligands", "status", "note")} | {"path": str(p)})
         except Exception:
             continue
+    return out
+
+
+def describe_descriptor(full_name: str) -> dict:
+    """What one matrix column is and where its numbers came from.
+
+    A model card names its descriptors; this is the answer to "what IS
+    `%Vbur_N1_3.5Å_min`". Assembled from the library's own metadata - the
+    computation record, the conformer-condensation definitions, the donor-atom
+    convention, the units, the citation - plus the name decomposed along its
+    axes by `names.axes`. Nothing here is inferred from the values.
+
+    For a column that is not from a library the honest answer is shorter: a file
+    column has no computation record beyond the file's hash; a one-hot indicator
+    or a fingerprint bit is an encoding, not a measured property.
+    """
+    from . import names as _names
+    set_key, _, col = full_name.partition("::")
+    out: dict = {"name": full_name, "column": col, "source_key": set_key}
+
+    if set_key == IN_FILE_PREFIX:
+        out.update(kind="file column", explanation=(
+            "A column of the uploaded spreadsheet, used as it stands. There is no "
+            "computation record for it beyond the file's own fingerprint, which "
+            "the run manifest carries."))
+        return out
+    if set_key.startswith("onehot."):
+        out.update(kind="one-hot indicator", explanation=(
+            f"1 when the '{set_key.split('.', 1)[1]}' column holds the level "
+            f"'{col}', 0 otherwise. An encoding of a category, not a measured "
+            f"property - its coefficient is that level's offset from the "
+            f"reference level."))
+        return out
+    if set_key.startswith("ordinal."):
+        out.update(kind="ordinal rank", explanation=(
+            f"The position of the '{set_key.split('.', 1)[1]}' value in the order "
+            f"you gave, lowest first. Only the order is a fact; the spacing is an "
+            f"assumption."))
+        return out
+    if ".rxn" in set_key:
+        out.update(kind="reaction fingerprint bit", explanation=(
+            "One bit of a hashed whole-reaction fingerprint: set when a particular "
+            "changed substructure is present. A bit index is not a property and "
+            "carries no physical interpretation."))
+        return out
+
+    # `bunny_nih2` from a whole-table run, `ligand.bunny_nih2` from a per-column one
+    lib_key = set_key.split(".", 1)[1] if "." in set_key else set_key
+    try:
+        fs = get_set(lib_key)
+    except Exception as e:                                  # noqa: BLE001
+        out.update(kind="library descriptor", library=lib_key,
+                   explanation=f"From the descriptor database '{lib_key}', which is "
+                               f"not connected here ({e}).")
+        return out
+    meta = fs.meta or {}
+    ax = _names.axes(col)
+    units = meta.get("units") or {}
+    unit_key = max((k for k in units if k in col), key=len, default=None)
+    conds = meta.get("conformer_condensations") or {}
+    donor = meta.get("donor_atom_convention") or {}
+    groups = [g for g, members in fs.groups().items() if col in members]
+    out.update({
+        "kind": "library descriptor",
+        "library": lib_key,
+        "library_label": meta.get("label") or meta.get("name") or lib_key,
+        "library_description": meta.get("description"),
+        "computation": meta.get("computation") or {},
+        "provenance": meta.get("provenance") or {},
+        "citation": meta.get("citation"),
+        "version": meta.get("version"),
+        "unit": units.get(unit_key) if unit_key else None,
+        "groups": groups,
+        "axes": {k: ax.get(k) for k in ("condensation", "site", "radius", "complex")},
+        "condensation_meaning": conds.get(ax.get("condensation")) if ax.get("condensation") else None,
+        "site_convention": (donor.get("general_rule") if ax.get("site") else None),
+        "site_exception": (donor.get("exception") or donor.get("pyox_exception")) if ax.get("site") else None,
+        # The same "5.0" means different things in different descriptor families,
+        # and saying "buried volume" for a buried-Sterimol radius would be a
+        # confident wrong sentence. Named per family, generic otherwise.
+        "radius_meaning": (
+            None if not ax.get("radius") else
+            f"Sphere radius {ax['radius']} Å around the site atom, over which the "
+            f"buried volume is counted." if "Vbur" in col else
+            f"Sphere radius {ax['radius']} Å within which the Sterimol parameter is "
+            f"evaluated (buried Sterimol)." if "Sterimol" in col else
+            f"A radius parameter of {ax['radius']} Å in this descriptor's definition."),
+    })
     return out

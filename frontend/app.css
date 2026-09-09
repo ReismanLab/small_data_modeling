@@ -117,14 +117,17 @@ table.grid tr.movedrow td:first-child { border-left: 3px solid #f0ad4e; }
 .issue .fix { color: var(--muted); }
 .issue .rows { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
 
-.pick { border: 1px solid var(--line); border-radius: 9px; padding: 11px 13px;
-  margin-bottom: 8px; cursor: pointer; display: flex; gap: 11px; align-items: flex-start; }
-.pick.on { border-color: var(--blue); background: var(--blue-soft); }
+.pick { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px 8px;
+  padding: 5px 4px; border-bottom: 1px solid #f0f3f8; }
+.pick:last-child { border-bottom: none; }
+.pick.on .label { color: var(--blue); }
 .pick.bad { opacity: .6; }
-.pick input { margin-top: 3px; }
-.pick .label { font-weight: 550; font-size: 14px; }
-.pick .desc { color: var(--muted); font-size: 12.5px; }
-.pick .meta { color: var(--muted); font-size: 11.5px; margin-top: 4px;
+.pick .pickrow { display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; min-width: 0; }
+.pick input { margin: 0; }
+.pick .label { font-weight: 550; font-size: 13.5px; }
+.pick .desc { color: var(--muted); font-size: 12.5px; flex-basis: 100%; margin: 0 0 4px 26px; }
+.pick .pickchildren { flex-basis: 100%; margin-left: 26px; }
+.pick .meta { color: var(--muted); font-size: 11.5px; margin-left: 6px;
   font-family: ui-monospace, monospace; }
 
 .tag { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -228,3 +231,19 @@ table.grid td.smiles {
   flex: 1; font-family: ui-monospace, monospace; font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+
+/* An "i" that hides the explanation until it is wanted. The cards had grown a
+   paragraph of rationale each; the title says what the card is, and the reasons
+   are one click away rather than in the way. */
+button.info-btn { display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--blue);
+  background: none; color: var(--blue); font: 600 11px/1 serif; cursor: pointer;
+  vertical-align: middle; margin-left: 6px; padding: 0; }
+button.info-btn.on { background: var(--blue); color: #fff; }
+.info-body { margin: 6px 0 12px; }
+.with-info button.info-btn { margin-left: 8px; vertical-align: -1px; }
+.info-body p.hint { margin-bottom: 0; }
+
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; margin: 0; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; }

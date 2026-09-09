@@ -29,7 +29,7 @@ SPLITS: dict[str, dict] = {
     },
     "y_equidistant": {
         "label": "Spread evenly over the outcome range (y-equidistant)",
-        "description": "The BUNNY default (SI 6.1.2). Ligands are ordered by "
+        "description": "The BUNNY default (SI 6.1.2). Rows are ordered by "
                        "outcome and every k-th one held out, so the test set "
                        "covers low, middle and high selectivity exactly evenly. "
                        "Deterministic - the seed only shifts where the count "
@@ -44,7 +44,7 @@ SPLITS: dict[str, dict] = {
     # the seed. y_equidistant orders and counts, which is exact.
     "stratified_outcome": {
         "label": "Binned by outcome, random within each bin",
-        "description": "Bins ligands by outcome and samples inside each bin, so "
+        "description": "Bins rows by outcome and samples inside each bin, so "
                        "low and high performers appear in both sets - but not at "
                        "even intervals. Prefer y-equidistant, which is the "
                        "published procedure.",
@@ -57,7 +57,7 @@ SPLITS: dict[str, dict] = {
         # degenerating into one group per ligand.
         "needs_identity": "smiles",
         "label": "Scaffold split (hardest)",
-        "description": "Test ligands share no Bemis-Murcko scaffold with training "
+        "description": "Test molecules share no Bemis-Murcko scaffold with training "
                        "ligands. Measures extrapolation to new ligand families.",
         "default": False,
         # Whole scaffolds move together, so the fraction is a target the group
@@ -85,7 +85,7 @@ SPLITS: dict[str, dict] = {
     },
     "cluster": {
         "label": "Descriptor-space clusters",
-        "description": "Cluster ligands on descriptors, hold out whole clusters.",
+        "description": "Cluster rows on descriptors, hold out whole clusters.",
         "default": False,
         "honours_test_size": "approximate",
         "test_size_note": "whole clusters move together",
@@ -104,7 +104,7 @@ SPLITS: dict[str, dict] = {
     },
     "all_train": {
         "label": "No hold-out (cross-validation only)",
-        "description": "Use every ligand for training and judge by cross-validation. "
+        "description": "Use every row for training and judge by cross-validation. "
                        "For very small datasets.",
         "default": False,
         "honours_test_size": False,
@@ -476,10 +476,10 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
             # reaction predicts another for the *same* ligand - but it is still a
             # ligand seen in training, so it must not pass unremarked.
             record["warning"] = (
-                f"{len(shared)} ligand(s) appear in both train and test because "
-                f"'{col}' varies within a ligand. That is the intended question "
+                f"{len(shared)} key(s) appear in both train and test because "
+                f"'{col}' varies within one. That is the intended question "
                 f"for leave-one-reaction-out, but the hold-out is then not a test "
-                f"on unseen ligands and its score is not comparable with the "
+                f"on unseen molecules or reactions and its score is not comparable with the "
                 f"other splits.")
 
     else:
@@ -499,7 +499,7 @@ def make_split(strategy: str, params: dict, table: pd.DataFrame,
     if record["ligands_on_both_sides"] and strategy != "leave_group_out":
         names = record["ligands_on_both_sides"]
         raise ValueError(
-            f"Split '{strategy}' put {len(names)} ligand(s) on both sides of the "
+            f"Split '{strategy}' put {len(names)} key(s) on both sides of the "
             f"hold-out: {', '.join(names[:3])}"
             f"{' and others' if len(names) > 3 else ''}. Those rows carry "
             f"identical descriptors, so the hold-out score would be partly a "

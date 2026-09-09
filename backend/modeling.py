@@ -100,7 +100,7 @@ MODELS: dict[str, dict] = {
     },
     "knn": {
         "label": "k-nearest neighbours",
-        "description": "Predict from the most similar ligands. A useful sanity baseline.",
+        "description": "Predict from the most similar rows. A useful sanity baseline.",
         # "Nearest" is a Euclidean distance over the descriptor columns, so
         # without scaling the largest-valued descriptor decides the neighbours.
         "default": False, "linear": False, "needs_scaling": True,
@@ -224,28 +224,28 @@ def choose_cv(n_ligands: int, requested: int | str | None = None
         k = int(max(2, min(asked, max(2, n_ligands))))
         if k >= n_ligands:
             return n_ligands, 1, (
-                f"leave-one-ligand-out ({n_ligands} folds): you asked for {asked}-"
-                f"fold, and with {n_ligands} ligands that is one ligand per fold"
+                f"leave-one-out ({n_ligands} folds): you asked for {asked}-"
+                f"fold, and with {n_ligands} molecules or reactions that is one per fold"
                 if asked != n_ligands else
-                f"leave-one-ligand-out ({n_ligands} folds), as you asked - it is "
+                f"leave-one-out ({n_ligands} folds), as you asked - it is "
                 f"unique, so there is no fold assignment to average over")
         # A clamp that is applied and not recorded is the same trap as a
         # parameter recorded and not applied.
         clamped = ("" if k == asked else
                    f" (you asked for {asked}, which is more folds than there are "
-                   f"ligands to fill them)")
+                   f"molecules or reactions to fill them)")
         return k, 5, (f"{k}-fold as you asked{clamped}, averaged over 5 fold "
                       f"assignments; the assignment is arbitrary and the spread "
                       f"is reported")
     if n_ligands <= LOO_MAX_LIGANDS:
         return n_ligands, 1, (
-            f"leave-one-molecule-out ({n_ligands} folds), chosen automatically "
-            f"because {n_ligands} molecules is at or below the {LOO_MAX_LIGANDS} "
+            f"leave-one-out ({n_ligands} folds), chosen automatically "
+            f"because {n_ligands} is at or below the {LOO_MAX_LIGANDS} "
             f"where k-fold becomes usable: the choice of fold assignment moved "
             f"CV R2 by more than a unit on a dataset this size, and "
             f"leave-one-out has no such choice to make")
     return 5, 5, (
-        f"5-fold over {n_ligands} ligands, averaged across 5 fold assignments "
+        f"5-fold over {n_ligands} molecules or reactions, averaged across 5 fold assignments "
         f"because any one assignment is arbitrary; the spread is reported beside "
         f"the mean")
 

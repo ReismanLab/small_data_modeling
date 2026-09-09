@@ -72,6 +72,26 @@ KINDS: dict[str, dict] = {
         "needs_rdkit": False,
         "capabilities": (),
     },
+    # A row described by SEVERAL input columns - a ligand AND a base AND a solvent
+    # AND a temperature. Its key is composed by `ingest.reaction_keys` from the
+    # per-column keys, so there is no single cell to key on and `key()` refuses.
+    # Deliberately not folded into `name`: `describe("name")` tells a user that
+    # their table "carries no structure column", which is the wrong cause for a
+    # table with three SMILES columns. The per-column features (a library lookup
+    # on the ligand column, with enantiomer folding) still work - they key each
+    # column's own cells - but everything that needs the ROW to be one molecule
+    # does not.
+    "reaction": {
+        "label": "Reaction (several input columns)",
+        "description": "The row is a reaction described by more than one input "
+                       "column, so it is identified by the combination of its "
+                       "inputs (or by a reaction-id column). Each structure "
+                       "column is still a molecule and can be looked up in a "
+                       "descriptor database on its own; what is unavailable is "
+                       "everything that treats the whole row as one molecule.",
+        "needs_rdkit": False,
+        "capabilities": (),
+    },
 }
 
 DEFAULT_KIND = "smiles"
@@ -113,7 +133,7 @@ def clean_kind(value) -> str:
     k = str(value).strip().lower()
     if k not in KINDS:
         raise ValueError(
-            f"Unknown ligand identity mode '{value}'. Choose one of "
+            f"Unknown identity mode '{value}'. Choose one of "
             f"{', '.join(KINDS)}.")
     return k
 
@@ -131,7 +151,7 @@ def require(kind: str, capability: str, what: str) -> None:
     """
     if not supports(kind, capability):
         raise ValueError(
-            f"{what} is not available when ligands are identified by "
+            f"{what} is not available when rows are identified by "
             f"{KINDS[clean_kind(kind)]['label'].lower()}. "
             f"{WHY_UNAVAILABLE.get(capability, '')}")
 
@@ -178,6 +198,11 @@ def key(value, kind: str = DEFAULT_KIND) -> str | None:
     nothing and present as "every ligand is missing from the library".
     """
     k = clean_kind(kind)
+    if k == "reaction":
+        raise ValueError(
+            "A reaction key is composed from several columns by "
+            "ingest.reaction_keys, not computed from one cell. Key each input "
+            "column with its own identity ('smiles' or 'name') instead.")
     if k == "smiles":
         return chem.canonical_smiles(value) if isinstance(value, str) else None
     return normalise_name(value)

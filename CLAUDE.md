@@ -481,11 +481,250 @@ gets its own column — `measured_area`, `measured_area_2` — and
 `measurement_details` names the analysis, the internal-standard flag and the
 `details` string per column.
 
-**A reaction row is not identified by a molecule.** Detection picks the first
-SMILES-parsing column — `metal and ligand`, 27 distinct values over 750
-reactions — so the default replicate policy would have averaged 27 catalysts
-across every aryl halide and amine, collapsing 750 reactions to 27 rows. An ORD
-session keys on `reaction_id` with replicates kept: 750 rows, 750 molecules.
+**An ORD import arrives annotated** (`main.ord_columns`, pure and tested):
+`reaction_id` → id; each role column → input with ORD's own kind (REACTANT →
+reactant, CATALYST → catalyst, else reagent) and an identity decided by its
+values (`chem.smiles_fraction > 0.5`, since the `none` control wells make a
+column mixed); the pooled solvent → solvent; `product_smiles` → product; the
+conditions → condition/numeric; `measured_yield`/`measured_ee` → that label and
+every other `measured_*` → a label under its own name; `reaction_type` stays
+ignored and still reaches clean.csv for leave-one-group-out. Replicates are kept.
+Detection's default would have picked `metal and ligand` — 27 distinct values
+over 750 reactions — as the ligand and averaged 27 catalysts over every
+substrate.
+
+**A row is a reaction, and every column is annotated with what it is to it**
+(`ingest.ROLES`, `mapping["columns"]`). The app used to auto-pick one "ligand"
+column and require it: `build_clean_table` raised without `mapping["ligand"]`,
+and a reaction table only fitted by aliasing `reaction_id` into it. Now each
+column carries `{"role": ignore | label | id | input | descriptor | name}`; an
+input has a `kind` (reactant, reagent, catalyst, solvent, product, condition) and
+an `identity` (smiles, name, numeric — how ITS cells are keyed, per column, not
+per table); a label has a kind (ee, yield, other). **Every column starts
+`ignore`.** Detection still runs but only fills `detected["suggested_columns"]`,
+which the interface applies on one click — it used to pick the first
+SMILES-parsing column as the ligand and, on the Buchwald–Hartwig set, would have
+averaged 27 catalysts over every substrate.
+
+- **The old keys are still written**, derived from the annotations in exactly one
+  place (`sessions.set_mapping` → `ingest.legacy_from_columns`), so `validate`'s
+  structure checks, the structures gallery and every saved session keep working;
+  a pre-annotation `session.json` is translated the other way by
+  `columns_from_legacy`. Both `columns` and `column_encoders` are dicts and have
+  their own branch in **both** whitelists — the `list(mapping[key])` loop would
+  keep only the column names.
+- **`descriptor` is a role of its own, outside the key.** A polarisability
+  already in the file is a property of the row, not something that identifies
+  it. Legacy `descriptor_columns` first became `input/condition` and every
+  benchmark table (one ligand column plus its descriptors) turned into a
+  "reaction" key with the structure features switched off. Found by the Doyle
+  reproduction test.
+
+**The row key is the id column if one is annotated, else the combination of the
+inputs** (`ingest.reaction_keys`). Per-column keys — canonical SMILES for a
+structure, `normalise_name` for text, `f"{x:g}"` for a number so `80` and `80.0`
+agree — joined by `KEY_SEP = " | "`, with a refusal if the join collides. Joining
+ONE part is the part itself, so **a single structure column keys on its
+canonical SMILES byte-for-byte as before** (`test_a_single_structure_input_keys_on_the_canonical_smiles_exactly_as_before`
+asserts equal `frame_hash`), and BUNNY sessions, `build_matrix`, coverage,
+enantiomer folding, the scaffold split and screening are untouched. Consequences:
+
+- **The column keeps the on-disk name `ligand_smiles`** whatever composes it —
+  the same trade made for the `name` key. `clean["key"]` and the run manifest's
+  `dataset["key"]` record the composition: `kind` is `smiles`, `name`, `id` or
+  `reaction`; `identity.KINDS` gained `reaction` (no capabilities;
+  `identity.key(v, "reaction")` refuses — there is no one cell to key on).
+  Reusing `name` would have told a user with three SMILES columns that their
+  table "carries no structure column".
+- **A blank input is a token, not a dropped row** (`""` in the tuple): ORD's
+  solvent is on 741 of 750 rows, and a reaction with no solvent is a distinct
+  valid reaction. **An unreadable structure in a MULTI-input key is kept as
+  text**: ORD records its no-catalyst control wells as the word `none` in a
+  SMILES column — 6,336 catalyst and 1,056 ligand wells — and dropping them for
+  not parsing would throw away the controls. A library lookup on that column
+  cannot resolve them and says so (`values_not_structures_by_column`); a one-hot
+  treats `none` as the level it is. With ONE structure column the row IS the
+  molecule and an unreadable value drops it as it always did.
+- **Two rows with identical inputs are replicates**, whatever their id-less
+  provenance; `report["replicates"]` (`n_reactions_with_several_measurements`,
+  `n_rows_in_repeated_reactions`, `largest_group`) is computed in
+  `reaction_keys` so `validate` (before confirm) and `build_clean_table` (after)
+  cannot disagree. With an id AND inputs, `by_id_vs_inputs` counts ids that
+  repeat another id's inputs and ids that span several input combinations — on
+  the 805ad863 dataset, **50,688 ids over 44,414 distinct input combinations**,
+  11,561 ids repeating another's inputs; an id spanning several is warned as
+  "not a reaction identifier", since averaging under it would pool reactions.
+- **A whole-table database is refused on a reaction key up front**
+  (`pipeline.refuse_whole_table_database_on_a_reaction_key`): `build_matrix`
+  would key `"CCO | DMSO | 80"` against a library and report every row as an
+  unreadable SMILES — the wrong cause. The fix it names is assigning the
+  database to the structure column, where the lookup keys on that column's own
+  cells.
+- **Several `other` labels, each under its own name.** `ee` and `yield` stay
+  reserved (one each; ee still derives ΔΔG‡); the literal `outcome` column is no
+  longer written; a label named like a bookkeeping column (`RESERVED_COLUMNS`) is
+  refused rather than overwritten; `available_outcomes` lists them all and one is
+  modelled per run. **Every column reaches `clean.csv`** under its own name,
+  coerced only where the annotation says it is a number, with a colliding raw
+  name kept as `<name>_in_file`. Cost: `clean.table_hash` changes for a re-upload
+  of a file that used to drop columns, so the catalogue's comparability badge
+  separates pre- and post-change sessions of one file.
+
+**The representation follows the annotations.** Per input: the interface offers
+an encoder by identity (`smiles` → library; `name` → one-hot, ordinal, library;
+`numeric` → numeric, one-hot, ordinal), and copies `params.identity` into the
+plan. Whole reaction: ONE `reaction_fingerprint` entry keyed on the first
+reactant structure column, `reactant_columns` = the structure inputs that are not
+the product in table order, `product_column` = the product — built by
+`buildPlan` in `app.jsx`. Verified on the 805ad863 session: DRFP over seven
+structure columns plus `temperature_c` numeric gives 452 columns in 0.9 s, and a
+library lookup on `ligand soln` beside it is refused naming the column.
+
+**`exclusive_conflict` now knows which columns are structures**
+(`encoders.exclusive_conflict(plan, structure_columns)`). It refused a
+fingerprint beside a *temperature*, which is not inside the reaction SMILES —
+the one combination a reaction model wants. Three rules in order: an encoder on
+a column the fingerprint is built from is refused; with `structure_columns`
+given, an encoder on any structure column is refused and everything else
+allowed; with none given (a ready-made reaction-SMILES column, contents unknown)
+the old all-or-nothing rule holds. `pipeline` and `main._prepare` derive the set
+from `spec["columns"]` and pass it as an argument — never read off the session
+inside `features`.
+
+**Library-encoded columns had no swap groups.** `FeatureSet.rows_for` already
+names its columns `{set}::{descriptor}`; the library branch prefixed again,
+giving `ligand.bunny_nih2::bunny_nih2::HOMO_Boltz`, while the group lookup built
+`ligand.bunny_nih2::HOMO_Boltz` from the library's bare names — so `names` was
+always empty and refinement could never swap a library descriptor. Fixed by
+stripping the set key on rename, so the column is what the docstring promised.
+One exploratory run on disk (`run-20260903-194836`, the ORD aryl-bromide check)
+carries the doubled names and predates the fix; no saved model does.
+
+**Wording follows the key**: one structure describes the row → "molecule";
+several inputs → "reaction"; `app.jsx`'s `rowNoun(session, n)` and
+`resNoun(res, n)` read `clean.key.kind` / `dataset.key.kind`, and "ligand" is
+kept only where it is chemistry (the BUNNY libraries, enantiomer folding, N1/N2).
+Static registry texts say "molecules or reactions" or "rows".
+
+**Known limit: a reaction-level model cannot be screened.** `store._predict_with`
+builds candidates with `features.build_matrix(ligands, feature_sets)` — a flat
+list of SMILES — so a model fitted through `matrix_from_encoders` has no
+prediction path; the screening candidate space is the descriptor libraries' key
+space. It needs a candidate *table* with the same annotated columns and the
+pinned `encoder_state`, and `matrix_from_encoders` already accepts both
+(`keep_columns`, `pinned`). Likewise the Coverage step compares the row key with
+a library, so under a reaction key it should run per structure column.
+
+**One kept model per (workflow, family, descriptor set)**
+(`pipeline.collapse_same_descriptors`). A ridge model at alpha 0.1, 1 and 10 on
+the same descriptors is one model three ways, and all three used to take kept
+slots that a model with *different* descriptors should have had. The best of
+each group survives the ranking; the others' settings and scores are recorded on
+it as `hyperparameters_also_tried` (shown on the card), and
+`keeping.n_collapsed_same_descriptors` counts them. The key includes the
+workflow, so two selectors that pick the same set in different workflows both
+stay - that is a comparison of designs, not a sweep.
+
+**A descriptor on a model card is clickable** (`GET /api/runs/{id}/descriptor`,
+`interactive.descriptor_distribution`, `features.describe_descriptor`). One point
+per molecule along the descriptor - replicate rows carry identical descriptors,
+so per row would overdraw the repeated ones - coloured by the outcome, structure
+on hover, a rug for density, the three lowest and highest named. Beside it, what
+the descriptor IS, from the library's own metadata and nothing inferred from the
+values: `computation` (DFT level, software, geometry), `provenance`, `citation`,
+the unit, the group, and the name's axes via `names.axes` - the condensation's
+definition from `conformer_condensations`, the donor-atom convention for the
+site, the radius. **The same number means different spheres in different
+families**: 5.0 Å is a buried-volume radius in `%Vbur_*` and the buried-Sterimol
+sphere in `Buried_Sterimol_*`, and the first version said "buried volume" for
+both. A file column, a one-hot indicator or a fingerprint bit gets the honest
+short answer instead of a computation record it does not have.
+
+**Interface text lives behind an ⓘ** (`Info` in `app.jsx`). Card titles and
+controls stay; the paragraph of rationale each card had grown is one click away.
+Paragraphs that carry facts (counts, the results headline, "tested against
+chance: n of m") stay visible. Every sentence is a fixed template filled from the
+API - JSX for the interface's own wording, backend strings (`cv.reason`,
+`test_size_note`, `Issue.message`/`fix`) where the wording depends on which
+branch the code took, so the interface cannot describe a branch that did not run.
+
+**The equation is captioned by estimator.** Every linear estimator has
+coefficients, so ridge, LASSO, elastic net and PLS all print an equation - but
+only MVLR's are least-squares estimates. The caption names the penalty and says
+"NOT least-squares estimates" for the shrunk ones, with the hyperparameters, and
+that the coefficients are on standardised descriptors and cannot be applied to
+raw values.
+
+**Results is always reachable**, listing the completed runs on disk when no run
+is open in the session; **the split plot is offered once per distinct partition**
+(keyed on the held-out rows), not once per workflow; **Coverage sits above the
+first pass** on the Descriptors step, with the Continue button below both.
+
+**A library column with no database takes the one ticked on the Descriptors
+step** (`encoders.fill_library_defaults`). The Data step is confirmed *before*
+the Descriptors step, so when a structure column is set to "look it up in a
+descriptor database" its own list is still empty - the databases get ticked a
+screen later - and the run refused with "no database is chosen for it", naming
+a choice the chemist had made in the other place. One ticked database fills the
+gap and is recorded (`library_filled_from_ticked_databases`); several are
+refused by name; none is refused naming the step. Consequently, with a plan that
+has a library column, the ticked databases are the *pool* it draws from and not
+a second whole-table request; the whole-table refusal now fires only when a plan
+has no library column at all.
+
+**The ΔΔG‡ temperature is the chemist's** (`sessions.set_mapping(temperature_k=)`,
+the prompt on the Workflows step). 298.15 K unless changed; kept on the session so
+a later confirm does not fall back to the default; bounded 150-600 K because a
+typo of 2981 K would rescale every free energy tenfold and look plausible;
+recorded in `clean.ddg_conversion.temperature_k` and in the run's `dataset`.
+Changing it re-derives the whole ΔΔG‡ column by re-confirming the session.
+
+**A Bokeh hover tooltip lives outside the plot's own element, so dropping the
+plot's HTML left it on the page.** `BokehBox` renders a fragment with
+`innerHTML` and replaced it whenever the payload changed - a new first-pass
+threshold, another model on the screening map - or unmounted it when the step
+was left; the Figure view stayed registered in `Bokeh.index` and its tooltip
+stayed where the pointer had been ("253 descriptors kept" floating over the
+Data step). `destroyBokehViews(el)` now calls `view.remove()` on every root
+whose element is inside the box before the HTML goes, and the tooltip view goes
+with its parent. Verified through the view registry: after a threshold change
+the old Figure is gone from `Bokeh.index.roots` and the new one is the only
+root in the DOM; the hover itself cannot be driven in the hidden preview pane
+(no animation frames), so the removal was checked, not the paint.
+
+**A heading's ⓘ sits on the heading's line** (`Info title=`, `.with-info`). A
+heading followed by an `Info` block put the button alone on the next line, which
+read as a control that had lost its label. Not flex: a flex heading let the
+title shrink and wrap beside the button.
+
+**Picks are a checklist**: the name, a count, and the reasons behind an ⓘ. The
+inner-loop protocol is one line with the reasoning behind an ⓘ - the resolved
+protocol is still stated before the run, which is the point of it.
+
+**Coverage and the whole-table lookup follow the structure column, not the row
+key** (`main._lookup_values`, `encoders.plan_for_ticked_databases`). A BUNNY
+sheet annotated with `ligandID` as the id and `computational_smiles` as an input
+is keyed on the id, so its row keys are "32", "34"… Coverage compared THOSE with
+the library: every key unreadable, `absent` filled with `None`, and RDKit
+crashed the report on the first one (`MolFromSmiles(None)`). Now: the lookup
+values are the structure column's when the key is not one molecule; an
+unreadable query is counted unreadable and never enters `absent`
+(`matching.formula` also refuses a non-string); and a database ticked on the
+Descriptors step with no per-column plan joins to the one structure column at
+run time (recorded as `library_assigned_to_structure_column`) instead of being
+refused as a whole-table request - two structure columns are refused by name.
+Verified on the session that failed: 30 of 30 covered, a 30 × 513 matrix.
+
+**The coverage route was decorating the wrong function.** `_lookup_values` was
+inserted above `coverage` and the `@app.post(".../coverage")` decorator stayed
+where it was, so the route called the helper and returned its raw tuple; the
+Descriptors step broke on "check against these descriptors" while the test,
+which called the functions directly, stayed green. The test now checks the
+route table (`endpoint is main.coverage`) and that no route lands on a
+`_`-prefixed helper. Found in the same log: `build_clean_table` added a
+500-column BUNNY sheet to the tidy table one column at a time, and pandas'
+PerformanceWarning on every insert read as a crash. The columns are collected
+in a dict and the frame is built once.
 
 **Per-column encoders** (`encoders.py`, `features.matrix_from_encoders`). Five
 answers per column — `numeric`, `library`, `one_hot`, `ordinal`, `drop` — plus
@@ -1036,7 +1275,10 @@ near-duplicates by the duplicate rows alone.
 chemist wants to see. It now takes an `objective` from the same
 `ingest.OUTCOME_OBJECTIVE` table COBRA's "best few" uses, ranks by |prediction|
 under `magnitude`, and the note says "the 500 most selective" rather than
-"highest-predicted". Both projection endpoints pass it.
+"highest-predicted". Both projection endpoints pass it - the per-model one
+("One model at a time") did not until 2026-09-08 and showed the most positive
+predictions; `test_every_projection_route_ranks_candidates_by_the_outcomes_objective`
+now checks every call site.
 
 **The split plot is interactive, because "which molecules" was the question it
 could not answer.** `interactive.split_composition` draws one point per row with

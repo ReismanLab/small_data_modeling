@@ -21,7 +21,7 @@ from . import (cache, chem, depict, export, features, featurestore, ingest,
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable, utc_now
 
-app = FastAPI(title="Ligand correlation workbench")
+app = FastAPI(title="Reaction correlation workbench")
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
 
@@ -183,6 +183,51 @@ async def upload(file: UploadFile = File(...), sheet: str | None = Form(None),
 _ORD_IMPORTS: dict[str, dict] = {}
 
 
+def ord_columns(report: dict, df: pd.DataFrame) -> dict[str, dict]:
+    """Every column of a flattened ORD table, annotated from the flatten report.
+
+    Pure, so it is testable without a download. ORD's own roles map onto the
+    input kinds: REACTANT -> reactant, CATALYST -> catalyst, anything else
+    REAGENT; the pooled solvent column -> solvent; the product -> product; the
+    conditions -> condition; `measured_yield`/`measured_ee` -> that label and
+    every other `measured_*` -> a label under its own name. `reaction_id` is the
+    identifier. Everything else - `reaction_type` - stays ignored and still
+    reaches clean.csv for leave-one-group-out.
+
+    A role column's identity is decided by its VALUES: the no-catalyst control
+    wells are recorded by NAME ("none") with no structure, so a column can be
+    mostly SMILES and partly names, and the fraction decides. The report's
+    `values_not_structures` already tells the chemist which values those are.
+    """
+    def ident(col):
+        return "smiles" if chem.smiles_fraction(df[col].tolist()) > 0.5 else "name"
+
+    cols: dict[str, dict] = {c: dict(ingest.DEFAULT_ANNOTATION) for c in df.columns}
+    if "reaction_id" in cols:
+        cols["reaction_id"] = {"role": "id"}
+    for key, kinds in (report.get("role_kinds") or {}).items():
+        if key not in cols:
+            continue
+        kind = ("reactant" if "REACTANT" in kinds
+                else "catalyst" if "CATALYST" in kinds else "reagent")
+        cols[key] = {"role": "input", "kind": kind, "identity": ident(key)}
+    solvent = (report.get("solvent") or {}).get("column")
+    if solvent in cols:
+        cols[solvent] = {"role": "input", "kind": "solvent", "identity": ident(solvent)}
+    if "product_smiles" in cols:
+        cols["product_smiles"] = {"role": "input", "kind": "product",
+                                  "identity": ident("product_smiles")}
+    for c in report.get("conditions") or []:
+        if c in cols:
+            cols[c] = {"role": "input", "kind": "condition", "identity": "numeric"}
+    for c in cols:
+        if c.startswith("measured_"):
+            kind = ("yield" if c == "measured_yield"
+                    else "ee" if c == "measured_ee" else "other")
+            cols[c] = {"role": "label", "kind": kind}
+    return cols
+
+
 def _ord_worker(did: str, project_name: str | None, max_reactions: int | None) -> None:
     st = _ORD_IMPORTS[did]
 
@@ -213,35 +258,18 @@ def _ord_worker(did: str, project_name: str | None, max_reactions: int | None) -
         state = sessions.create(csv_path, f"ord_dataset-{did}.csv", None, None,
                                 project_name or f"ORD {did[:8]}")
 
-        # Set the mapping deliberately, because detection's defaults are wrong
-        # for a reaction table in two ways that would quietly destroy it.
-        #
-        # 1. It picks the first SMILES-parsing column as the ligand - here
-        #    `metal and ligand` - and that column has 27 distinct values over 750
-        #    reactions. The default replicate policy would then average the
-        #    yields of the 27 catalysts across every aryl halide and amine, and
-        #    750 reactions would become 27 rows.
-        # 2. A reaction row is not identified by any one molecule. It is
-        #    identified by the REACTION, so `reaction_id` is the key and the
-        #    replicate policy is "none": every reaction is its own row and
-        #    nothing is pooled.
-        #
-        # The role columns are then free to become descriptors rather than being
-        # swept into the grouping candidates, which is what the per-column
-        # encoders need.
-        outcome = ord_import.suggested_outcome(report)
-        mapping = {
-            "ligand": "reaction_id",
-            "ee": None, "yield": None, "outcome": None,
-            "group": [c for c in ("reaction_type",) if c in df.columns],
-        }
-        if outcome == "measured_yield":
-            mapping["yield"] = outcome
-        elif outcome:
-            mapping["outcome"] = outcome
-        state = sessions.set_mapping(state["session_id"], mapping,
-                                     replicate_policy="none",
-                                     identity_kind="name")
+        # Annotate every column from the flatten report, rather than leaving
+        # detection to guess. Detection's defaults are wrong for a reaction
+        # table in two ways that would quietly destroy it: it picks the first
+        # SMILES-parsing column as the ligand - `metal and ligand`, 27 distinct
+        # values over 750 reactions - and the default replicate policy then
+        # averages the yields of 27 catalysts across every aryl halide and
+        # amine, collapsing 750 reactions to 27 rows. A reaction row is
+        # identified by the REACTION: `reaction_id` is the id, every role is an
+        # input, replicates are kept.
+        state = sessions.set_mapping(state["session_id"],
+                                     {"columns": ord_columns(report, df)},
+                                     replicate_policy="none")
         sessions.note(state["session_id"], "ord_import",
                       {"dataset_id": did, "url": got["url"],
                        "sha256_16": got["sha256_16"], "report": report,
@@ -314,7 +342,9 @@ def rename_project(session_id: str, body: dict):
 @app.post("/api/sessions/{session_id}/mapping")
 def set_mapping(session_id: str, body: dict):
     policy = body.pop("replicate_policy", "mean")
-    return ok(sessions.set_mapping(session_id, body, policy))
+    temperature_k = body.pop("temperature_k", None)
+    return ok(sessions.set_mapping(session_id, body, policy,
+                                   temperature_k=temperature_k))
 
 
 @app.get("/api/sessions")
@@ -358,14 +388,23 @@ def session_structures(session_id: str, width: int = 210, height: int = 165,
     state = sessions.get(session_id)
     clean = state.get("clean")
     mapping = state.get("mapping") or {}
-    col = column or mapping.get("ligand")
+    annotations = mapping.get("columns") or {}
+    # The columns that hold molecules. When the row is one structure this is the
+    # key itself and the confirmed table is drawn; when it is a reaction of
+    # several inputs there is no one molecule per row, so each structure column
+    # is drawn from the file as uploaded, one column at a time.
+    structure_columns = [c for c, a in annotations.items()
+                         if a.get("role") == "input" and a.get("identity") == "smiles"]
+    key_kind = ((clean or {}).get("key") or {}).get("kind", "smiles")
+    col = column or (structure_columns[0] if structure_columns and key_kind != "smiles"
+                     else mapping.get("ligand"))
 
-    if clean and not column:
+    if clean and not column and key_kind == "smiles":
         table = sessions.clean_table(session_id)
         ligands = table["ligand_smiles"].tolist()
         names = (_labels(table["ligand_name"])
                  if "ligand_name" in table.columns else [None] * len(ligands))
-        source = "the confirmed table, one row per ligand"
+        source = "the confirmed table, one row per molecule"
     elif col:
         table = sessions.raw_table(session_id)
         if col not in table.columns:
@@ -380,11 +419,13 @@ def session_structures(session_id: str, width: int = 210, height: int = 165,
         source = f"column '{col}' of the file as uploaded, one row per experiment"
     else:
         raise HTTPException(400, (
-            "No ligand column has been chosen yet, so there is nothing to draw. "
-            "Pick the column of ligand SMILES under 'Which column is which'."))
+            "No structure column is annotated yet, so there is nothing to draw. "
+            "Mark the column of SMILES as a reaction input under 'What each "
+            "column is'."))
 
     return ok({**depict.gallery(ligands, names, width, height, limit),
                "column": col, "source": source,
+               "structure_columns": structure_columns,
                "confirmed_mapping": bool(clean)})
 
 
@@ -740,11 +781,44 @@ def prefilter_preview(session_id: str, body: dict):
                "at_setting": at_setting})
 
 
+def _lookup_values(session_id: str, column: str | None = None) -> tuple[list, dict]:
+    """The values a descriptor database is looked up on, and which column they are.
+
+    When the row is one molecule that is the row key. When it is keyed on an id
+    or on several inputs, the row key is not a SMILES - "32", or
+    "CCO | DMSO | 80" - and looking THAT up reported every row unreadable and
+    then crashed on the None it produced. The lookup is on the structure column.
+    """
+    from . import encoders as enc
+    st = sessions.get(session_id)
+    clean = _clean(session_id)
+    key = clean.get("key") or {}
+    cols = enc.structure_columns((st.get("mapping") or {}).get("columns") or {})
+    if key.get("kind", "smiles") == "smiles" and not column:
+        return clean["ligands"], {"column": key.get("columns", [None])[0] or "ligand_smiles",
+                                  "structure_columns": cols, "on_row_key": True}
+    if not cols:
+        raise HTTPException(400, (
+            "This table has no column annotated as a structure input, so there is "
+            "nothing to look up in a descriptor database. On the Data step mark the "
+            "SMILES column as a reaction input keyed by structure."))
+    col = column or cols[0]
+    if col not in cols:
+        raise HTTPException(400, f"'{col}' is not a structure input column; "
+                                 f"those are {', '.join(cols)}.")
+    table = sessions.clean_table(session_id)
+    if col not in table.columns:
+        raise HTTPException(400, f"'{col}' is not in the tidy table.")
+    return table[col].tolist(), {"column": col, "structure_columns": cols,
+                                 "on_row_key": False}
+
+
 @app.post("/api/sessions/{session_id}/coverage")
 def coverage(session_id: str, body: dict):
     if not body.get("feature_sets"):
         raise HTTPException(400, "Pick at least one descriptor database.")
-    cov = features.coverage(_clean(session_id)["ligands"], body["feature_sets"])
+    values, where = _lookup_values(session_id, body.get("column"))
+    cov = {**features.coverage(values, body["feature_sets"]), **where}
     sessions.note(session_id, "coverage_check",
                   {"feature_sets": body.get("feature_sets", []),
                    "n_complete": cov["n_complete"], "n_incomplete": cov["n_incomplete"]})
@@ -794,6 +868,14 @@ def workflow_catalog():
                # The per-column encoder registry, so the Data step can offer
                # them without restating their labels.
                "encoders": enc.catalog(),
+    # The vocabulary of the Data step, served rather than duplicated in the
+    # interface: a role list written twice drifts, exactly as the LOO threshold
+    # did when it was a literal 25 in two places.
+    "column_roles": {"roles": list(ingest.ROLES),
+                     "input_kinds": list(ingest.INPUT_KINDS),
+                     "label_kinds": list(ingest.LABEL_KINDS),
+                     "identities": list(ingest.COLUMN_IDENTITY)},
+    "reaction_backends": _reaction_backends(),
                # Served rather than written into `app.jsx`, so the screening
                # view's ee <-> ddG display switch cannot drift from the constants
                # the modelling actually used. The paper truncated R to 0.001987;
@@ -812,6 +894,14 @@ def workflow_catalog():
 # --------------------------------------------------------------------------- #
 # 4. estimate and run
 # --------------------------------------------------------------------------- #
+def _reaction_backends() -> list[dict]:
+    """The whole-reaction fingerprint backends, with availability."""
+    from . import rxn_fingerprints as rf
+    return [{"key": b["key"], "label": b["label"], "available": b["available"],
+             "why_not": b["why_not"], "deterministic": b["deterministic"]}
+            for b in rf.catalog()]
+
+
 def _session_identity(session_id: str, spec: dict) -> dict:
     """Fill the identity fields from the SESSION, not from the client.
 
@@ -831,12 +921,18 @@ def _session_identity(session_id: str, spec: dict) -> dict:
     if not spec.get("column_encoders"):
         spec["column_encoders"] = dict(
             (st.get("mapping") or {}).get("column_encoders") or {})
+    # What each column is to the reaction. Derived from the old keys for a
+    # session confirmed before annotations existed.
+    mapping = st.get("mapping") or {}
+    spec["columns"] = dict(mapping.get("columns") or ingest.columns_from_legacy(
+        mapping, spec["identity_kind"]))
     # The session stores it under "file", not "file_info" - reading the wrong key
     # left `source_file_sha256_16` as None on a real run, and that hash is the
     # ONLY provenance an in-file run has: with no database to fingerprint, it is
     # what makes an edited spreadsheet a visibly different run.
     spec["file_sha256_16"] = ((st.get("file") or {}).get("sha256_16")
                               or st.get("file_sha256_16"))
+    spec["temperature_k"] = st.get("temperature_k")
     return spec
 
 
@@ -854,7 +950,14 @@ def _prepare(session_id: str, spec: dict):
     table = sessions.clean_table(session_id)
     plan = enc.clean_plan(spec.get("column_encoders") or {}, list(table.columns))
     in_file = list(spec.get("descriptor_columns") or [])
+    annotations = spec.get("columns") or {}
+    key_kind = ingest.describe_key(annotations)["kind"] if annotations else None
+    if not plan and not in_file and spec.get("feature_sets") and key_kind not in (None, "smiles"):
+        plan = enc.plan_for_ticked_databases(annotations, spec["feature_sets"])
     if plan:
+        # Same rule as `pipeline._run_inner`: the ticked databases are the pool
+        # for library columns, and one ticked database fills an empty one.
+        plan, _filled = enc.fill_library_defaults(plan, spec.get("feature_sets") or [])
         merged = enc.clean_plan(in_file, list(table.columns))
         merged.update(plan)
         X, record = features.matrix_from_encoders(
@@ -862,7 +965,11 @@ def _prepare(session_id: str, spec: dict):
             spec.get("drop_incomplete", True),
             spec.get("drop_incomplete_columns", False),
             file_sha256_16=spec.get("file_sha256_16"),
-            identity_kind=spec.get("identity_kind", "smiles"))
+            identity_kind=spec.get("identity_kind", "smiles"),
+            structure_columns=({c for c, a in annotations.items()
+                                if a.get("role") == "input"
+                                and a.get("identity") == "smiles"}
+                               if annotations else None))
     elif in_file:
         X, record = features.matrix_from_table(
             table, in_file,
@@ -1065,6 +1172,14 @@ def interactive_split(run_id: str, workflow_id: str | None = None):
     """
     return ok(interactive.split_composition(
         RUNS_DIR / _safe_id("run", run_id), workflow_id))
+
+
+@app.get("/api/runs/{run_id}/descriptor")
+def run_descriptor(run_id: str, name: str):
+    """One descriptor across the run's molecules, with its structure on hover and
+    where its numbers came from. See `interactive.descriptor_distribution`."""
+    return ok(interactive.descriptor_distribution(
+        RUNS_DIR / _safe_id("run", run_id), name))
 
 
 @app.get("/api/runs/{run_id}/table")
@@ -1549,7 +1664,11 @@ def model_projection(folder: str, body: dict):
         outcome_label=meta.get("outcome", "outcome"),
         predictions=predictions,
         max_candidates=int(body.get("max_candidates",
-                                    interactive.DEFAULT_MAX_CANDIDATES))))
+                                    interactive.DEFAULT_MAX_CANDIDATES)),
+        # ee and ddg are ranked by |prediction|: the strongly (S,S)-selective
+        # candidates are as interesting as the (R,R) ones. The union route
+        # passed this from the start; this one kept ranking by the signed value.
+        objective=ingest.objective_for(meta.get("outcome", "outcome"))))
 
 
 def _measured_outcomes(meta: dict, ligands: list[str]):

@@ -47,15 +47,27 @@ def main() -> None:
     line("reading and validating the table")
     state = sessions.create(demo, demo.name)
     det = state["detected"]
-    check("ligand column found", det["ligand"] is not None, str(det["ligand"]))
-    check("ee column found", det["ee"] is not None, str(det["ee"]))
-    check("yield column found", det["yield"] is not None, str(det["yield"]))
+    check("ligand column suggested", det["ligand"] is not None, str(det["ligand"]))
+    check("ee column suggested", det["ee"] is not None, str(det["ee"]))
+    check("yield column suggested", det["yield"] is not None, str(det["yield"]))
+    # Nothing is applied at upload: every column starts ignored, and the
+    # suggestions are a separate list the chemist takes with one click.
+    roles = state["mapping"]["columns"]
+    check("every column starts ignored",
+          all(a["role"] == "ignore" for a in roles.values()),
+          f"{len(roles)} columns")
+    sug = det["suggested_columns"]
+    check("suggestions name the ligand as a structure input",
+          sug[det["ligand"]] == {"role": "input", "kind": "catalyst",
+                                 "identity": "smiles"}, str(sug[det["ligand"]]))
+
+    state = sessions.set_mapping(state["session_id"], {"columns": sug}, "mean")
     codes = {i["code"] for i in state["issues"]}
     check("bad SMILES reported", "INVALID_SMILES" in codes, str(sorted(codes)))
     check("non-numeric outcome reported", "OUTCOME_NON_NUMERIC" in codes)
-
-    state = sessions.set_mapping(state["session_id"], state["mapping"], "mean")
     check("mapping accepted", state["can_proceed"])
+    check("one structure column keys the row on its SMILES",
+          state["clean"]["key"]["kind"] == "smiles", str(state["clean"]["key"]))
     check("tidy table built", state["clean"]["rows_out"] > 30,
           f"{state['clean']['rows_out']} ligands")
 

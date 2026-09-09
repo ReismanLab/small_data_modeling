@@ -76,7 +76,7 @@ ENCODERS: dict[str, dict] = {
     "library": {
         "label": "Look this column up in a descriptor database",
         "description": "Join the column's values to an installed database by "
-                       "ligand identity - the same lookup a whole-table run "
+                       "molecule identity - the same lookup a whole-table run "
                        "does, restricted to one column. Gives that column every "
                        "descriptor the database holds.",
         "applies_to": "identity",
@@ -91,7 +91,7 @@ ENCODERS: dict[str, dict] = {
         "description": "One indicator column per value, with the most frequent "
                        "level held out as the reference so the design stays full "
                        "rank. Rare levels are pooled. Use it for a solvent, a "
-                       "base, a ligand class.",
+                       "base, a class label.",
         "applies_to": "categorical",
         "n_columns": "one per level, minus the reference",
         # Swapping solvent=THF for solvent=toluene is not another reading of the
@@ -222,18 +222,57 @@ def active(plan: dict[str, dict]) -> dict[str, dict]:
     return {c: s for c, s in plan.items() if s["encoder"] != "drop"}
 
 
-def exclusive_conflict(plan: dict[str, dict]) -> str | None:
-    """An encoder that must be alone in the matrix, when it is not."""
+def exclusive_conflict(plan: dict[str, dict],
+                       structure_columns: set | None = None) -> str | None:
+    """An encoder that must not share the matrix with certain others.
+
+    A whole-reaction fingerprint hashes the reaction SMILES, and the molecules
+    inside that string must not be described a second time by a per-column
+    encoder - that counts the ligand twice. What is NOT inside the string is a
+    different matter: a temperature or a time is a condition, not a molecule,
+    and refusing `temperature_c` beside DRFP refused the one combination a
+    reaction model actually wants. So, in order:
+
+    (i)   another encoder on a column the fingerprint itself is built from
+          (`reactant_columns`, `product_column`) is refused outright;
+    (ii)  when the caller says which columns are structures, an encoder on any
+          of those is refused and everything else is allowed;
+    (iii) when it does not - the fingerprint reads a ready-made reaction-SMILES
+          column and nothing says what that string contains - the old rule
+          holds and the fingerprint must be alone.
+    """
     live = active(plan)
     excl = [c for c, s in live.items() if ENCODERS[s["encoder"]]["exclusive"]]
-    if excl and len(live) > 1:
-        others = [c for c in live if c not in excl]
-        return (f"'{excl[0]}' uses {ENCODERS[live[excl[0]]['encoder']]['label']}, "
-                f"which describes the whole row rather than one column's value. "
-                f"Combining it with {len(others)} per-column descriptor(s) "
-                f"({', '.join(others[:3])}) counts the same molecules twice. "
-                f"Assign it on its own, or clear it.")
-    return None
+    if not excl or len(live) == 1:
+        return None
+    fp = excl[0]
+    label = ENCODERS[live[fp]["encoder"]]["label"]
+    params = live[fp].get("params") or {}
+    inside = set(params.get("reactant_columns") or [])
+    if params.get("product_column"):
+        inside.add(params["product_column"])
+    others = [c for c in live if c != fp]
+
+    twice = [c for c in others if c in inside]
+    if twice:
+        return (f"'{fp}' uses {label}, which already hashes the molecules in "
+                f"{', '.join(sorted(inside))}. Encoding {', '.join(twice)} as "
+                f"well counts the same molecules twice. Clear the encoder on "
+                f"{', '.join(twice)}, or drop the fingerprint.")
+    if structure_columns is not None:
+        struct = [c for c in others if c in set(structure_columns)]
+        if struct:
+            return (f"'{fp}' uses {label}, which describes every structure in "
+                    f"the reaction at once. {', '.join(struct)} "
+                    f"{'is' if len(struct) == 1 else 'are'} structure "
+                    f"column(s), so a descriptor on {'it' if len(struct) == 1 else 'them'} "
+                    f"counts the same molecule twice. Conditions - a temperature, "
+                    f"a time - may sit beside a fingerprint; structures may not.")
+        return None
+    return (f"'{fp}' uses {label}, which describes the whole row rather than "
+            f"one column's value. Combining it with {len(others)} per-column "
+            f"descriptor(s) ({', '.join(others[:3])}) counts the same molecules "
+            f"twice. Assign it on its own, or clear it.")
 
 
 # --------------------------------------------------------------------------- #
@@ -341,3 +380,74 @@ def apply_ordinal(values: pd.Series, state: dict, prefix: str
     frame = pd.DataFrame({f"{prefix}::rank": col})
     return frame, {"n_columns": 1, "order": state["order"],
                    "n_missing": int(col.isna().sum())}
+
+
+def fill_library_defaults(plan: dict, feature_sets: list[str]) -> tuple[dict, list[str]]:
+    """Give a `library` column with no database the one ticked on the Descriptors step.
+
+    The Data step is confirmed BEFORE the Descriptors step, so at confirm time the
+    column's own database list is usually empty - the databases are ticked a screen
+    later. Refusing at run time with "no database is chosen for it" then named a
+    choice the chemist had made, just not in the place the code looked. One ticked
+    database is the obvious answer and is filled in; several cannot be guessed
+    between and are refused naming them; none is refused naming the step.
+    Returns the plan and the columns that were filled.
+    """
+    live = active(plan)
+    empty = [c for c, s in live.items()
+             if s["encoder"] == "library" and not (s.get("params") or {}).get("feature_set")]
+    if not empty:
+        return plan, []
+    if not feature_sets:
+        raise ValueError(
+            f"Column{'s' if len(empty) > 1 else ''} {', '.join(empty)} "
+            f"{'are' if len(empty) > 1 else 'is'} set to be looked up in a "
+            f"descriptor database, but no database is chosen. Tick one on the "
+            f"Descriptors step, or pick it in the column's own list on the Data step.")
+    if len(feature_sets) > 1:
+        raise ValueError(
+            f"Column{'s' if len(empty) > 1 else ''} {', '.join(empty)} "
+            f"{'are' if len(empty) > 1 else 'is'} set to be looked up in a "
+            f"descriptor database, and {len(feature_sets)} are ticked "
+            f"({', '.join(feature_sets)}). Choose which one in the column's list "
+            f"on the Data step - guessing would join a different library to the "
+            f"one you meant.")
+    out = {c: dict(s) for c, s in plan.items()}
+    for c in empty:
+        out[c]["params"] = {**(out[c].get("params") or {}), "feature_set": feature_sets[0]}
+    return out, empty
+
+
+def structure_columns(annotations: dict) -> list[str]:
+    """The input columns keyed by structure, in table order."""
+    return [c for c, a in (annotations or {}).items()
+            if a.get("role") == "input" and a.get("identity") == "smiles"]
+
+
+def plan_for_ticked_databases(annotations: dict, feature_sets: list[str]) -> dict:
+    """When databases are ticked but no column asks for them, join them to the
+    one structure column.
+
+    A table keyed on a reaction id (or on several inputs) has no single molecule
+    per row, so a whole-table lookup cannot run - but if exactly one input column
+    holds structures, "the ticked database" can only mean that column, and that is
+    what the chemist meant. Returns a plan for it, or {} when there is nothing to
+    decide (no databases, no annotations). Several structure columns are refused
+    naming them, because guessing which one a library describes would join
+    descriptors to the wrong molecule.
+    """
+    if not feature_sets or not annotations:
+        return {}
+    cols = structure_columns(annotations)
+    if len(cols) > 1:
+        raise ValueError(
+            f"{len(feature_sets)} descriptor database(s) are ticked but the table "
+            f"has {len(cols)} structure columns ({', '.join(cols)}), so it is not "
+            f"clear which one the database describes. On the Data step set that "
+            f"column's descriptors to 'look it up in a descriptor database'.")
+    if not cols:
+        return {}
+    return {cols[0]: {"encoder": "library",
+                      "params": {"feature_set": feature_sets[0]
+                                 if len(feature_sets) == 1 else None,
+                                 "identity": "smiles"}}}

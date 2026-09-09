@@ -38,37 +38,29 @@ def _read_and_detect(d: Path, stored: Path, sheet: str | None,
     df, info = ingest.read_table(
         stored, sheet, header="auto" if header_row is None else int(header_row))
     detected = ingest.detect_columns(df)
-    mapping = {k: detected.get(k) for k in
-               ("ligand", "ee", "yield", "ligand_name")} | \
-              {ingest.GENERIC_OUTCOME: detected.get(ingest.GENERIC_OUTCOME),
-               "reference": detected.get("reference", []),
-               "notes": detected.get("notes", []),
-               # "group" belongs here too: without it the rxn/batch columns
-               # detection just found were thrown away at upload, so
-               # leave-one-group-out had nothing to offer however it was asked.
-               "group": detected.get("group", []),
-               # Left EMPTY on purpose, though detection offers candidates.
-               # Which numeric columns are descriptors and which are further
-               # measurements is the chemist's call, and pre-ticking them would
-               # quietly decide it - on a BUNNY-style upload every one of these
-               # is a measurement, not a descriptor.
-               "descriptor_columns": [],
+    # EVERY column starts ignored. Detection's guesses are in
+    # `detected["suggested_columns"]` for the interface to offer; applying them
+    # here would decide, for the chemist, that the first SMILES column is the
+    # ligand and the first numeric column called `yield` is the target - which
+    # on a reaction table averaged 27 catalysts over every substrate.
+    columns = {c: dict(ingest.DEFAULT_ANNOTATION) for c in df.columns}
+    legacy, id_kind = ingest.legacy_from_columns(columns)
+    mapping = {**legacy, "columns": columns,
                # A DICT, not a list - see the merge below for why that matters.
                "column_encoders": {}}
-    issues, summary = ingest.validate(
-        df, mapping, detected.get("identity_kind", identity.DEFAULT_KIND))
+    issues, summary = ingest.validate(df, mapping, id_kind)
     df.to_csv(d / "raw.csv", index=False, encoding="utf-8")
     return {
         "file_info": info,
         "table_hash": frame_hash(df),
         "detected": detected,
         "mapping": mapping,
-        "mapping_source": "auto-detected",
-        # How this file identifies a ligand, from detection. Structures whenever
-        # anything parses as SMILES; otherwise the identifier column, as text.
-        "identity_kind": detected.get("identity_kind", identity.DEFAULT_KIND),
-        "identity": identity.describe(
-            detected.get("identity_kind", identity.DEFAULT_KIND)),
+        "mapping_source": "nothing annotated yet",
+        # How a row is identified follows from the annotations - one structure
+        # column is a molecule, several inputs are a reaction - and nothing is
+        # annotated yet, so this is the default until the chemist confirms.
+        "identity_kind": id_kind,
+        "identity": identity.describe(id_kind),
         "issues": [i.dict() for i in issues],
         "summary": summary,
         "preview": _preview(df),
@@ -234,7 +226,8 @@ def group_column_candidates(session_id: str) -> dict:
 
 def set_mapping(session_id: str, mapping: dict,
                 replicate_policy: str = "mean",
-                identity_kind: str | None = None) -> dict:
+                identity_kind: str | None = None,
+                temperature_k: float | None = None) -> dict:
     """Apply a user-corrected mapping, re-validate, and build the tidy table.
 
     `identity_kind` says whether the ligand column holds structures (the default)
@@ -251,35 +244,58 @@ def set_mapping(session_id: str, mapping: dict,
     # Merge on key presence, not on truthiness: sending ligand_name=None means
     # "there is no such column", and must be able to clear a wrong detection.
     merged = dict(state["mapping"])
-    for key in ("ligand", "ee", "yield", "ligand_name",
-                ingest.GENERIC_OUTCOME):
-        if key in mapping:
-            merged[key] = mapping[key] or None
-    # "group" is here so a detected rxn/batch column survives a user-confirmed
-    # mapping. It was omitted, so confirming the mapping silently discarded the
-    # only columns leave-one-group-out could have used.
-    # `column_encoders` is a MAPPING, so it cannot go in the list loop below:
-    # `list(mapping[key])` would store it as a bare list of column names and
-    # lose every encoder choice - the same silent drop that hit `group` twice,
-    # arriving by a new route.
+    # Two shapes arrive here. The interface sends `columns` - one annotation per
+    # column - and the old keys are DERIVED from it, in this one place, so the
+    # two cannot drift. A caller sending only the old keys (a saved spec, a
+    # test, an older client) gets its annotations derived the other way. Both
+    # are dicts, so neither can go in the list loop below: `list(mapping[key])`
+    # would store a bare list of column names and lose every choice - the same
+    # silent drop that hit `group` twice, arriving by a new route.
+    if "columns" in mapping and mapping["columns"] is not None:
+        merged["columns"] = {c: ingest.clean_annotation(a, c)
+                             for c, a in dict(mapping["columns"]).items()}
+        legacy, id_kind = ingest.legacy_from_columns(merged["columns"])
+        merged.update(legacy)
+    else:
+        for key in ("ligand", "ee", "yield", "ligand_name",
+                    ingest.GENERIC_OUTCOME):
+            if key in mapping:
+                merged[key] = mapping[key] or None
+        for key in ("reference", "notes", "keep_numeric", "group",
+                    "descriptor_columns"):
+            if key in mapping and mapping[key] is not None:
+                merged[key] = list(mapping[key])
+            merged.setdefault(key, [])
+        id_kind = identity.clean_kind(
+            identity_kind if identity_kind is not None
+            else state.get("identity_kind"))
+        if id_kind not in ("smiles", "name"):
+            id_kind = identity.DEFAULT_KIND
+        merged["columns"] = ingest.columns_from_legacy(
+            merged, id_kind, list(df.columns))
+        # `descriptor_columns` and `column_encoders` may also arrive with the
+        # old keys; they are folded into the annotations above, and the id kind
+        # is what the annotations say.
+        id_kind = ingest.describe_key(merged["columns"])["identity_kind"]
     if "column_encoders" in mapping and mapping["column_encoders"] is not None:
         merged["column_encoders"] = dict(mapping["column_encoders"])
     merged.setdefault("column_encoders", {})
-
     for key in ("reference", "notes", "keep_numeric", "group",
-                # `descriptor_columns` must be in BOTH this merge and the upload
-                # whitelist, or it is silently dropped - exactly what happened to
-                # the `group` column twice over, which is recorded in CLAUDE.md.
                 "descriptor_columns"):
-        if key in mapping and mapping[key] is not None:
-            merged[key] = list(mapping[key])
         merged.setdefault(key, [])
 
-    # Resolved BEFORE validating, because validation asks a different question
-    # of a structure column and an identifier column.
-    id_kind = identity.clean_kind(
-        identity_kind if identity_kind is not None
-        else state.get("identity_kind"))
+    # The temperature ΔΔG‡ is derived at. Kept on the session so a later confirm
+    # does not silently fall back to the default, and bounded because a typo
+    # (2981 K) would give plausible-looking free energies ten times too large.
+    if temperature_k is not None:
+        t = float(temperature_k)
+        if not (150.0 <= t <= 600.0):
+            raise ValueError(
+                f"A temperature of {t:g} K is outside 150-600 K. ΔΔG‡ = RT·ln(...) "
+                f"scales with it, so a typo here rescales every free energy in the "
+                f"run. Enter the reaction temperature in kelvin (298.15 K is 25 °C).")
+        state["temperature_k"] = t
+    temperature = state.get("temperature_k")
     issues, summary = ingest.validate(df, merged, id_kind)
     state.update(mapping=merged, mapping_source="user-confirmed",
                  issues=[i.dict() for i in issues], summary=summary,
@@ -294,7 +310,8 @@ def set_mapping(session_id: str, mapping: dict,
 
     if not blocking:
         clean, report = ingest.build_clean_table(df, merged, replicate_policy,
-                                                identity_kind=id_kind)
+                                                identity_kind=id_kind,
+                                                temperature_k=temperature)
         clean.to_csv(d / "clean.csv", index=False, encoding="utf-8")
         state["clean"] = {
             **report,
@@ -310,8 +327,19 @@ def set_mapping(session_id: str, mapping: dict,
             "replicate_policy": replicate_policy,
             # MODELLABLE_OUTCOMES, not OUTCOME_KINDS: ΔΔG‡ is derived rather
             # than mapped, and it is the target this literature models.
-            "available_outcomes": [k for k in ingest.MODELLABLE_OUTCOMES
-                                   if k in clean.columns and clean[k].notna().any()],
+            # How the row is keyed and how often it repeats - the two facts a
+            # chemist needs before choosing the replicate policy.
+            "key": report["key"],
+            "replicates": report["replicates"],
+            "label_columns": report["label_columns"],
+            # ee, yield and the derived ΔΔG‡ first, then every other label under
+            # its own name. One is modelled per run, chosen on the Workflows step.
+            "available_outcomes": (
+                [k for k in ("ee", "yield", "ddg")
+                 if k in clean.columns and clean[k].notna().any()]
+                + [k for k in report["label_columns"]
+                   if k not in ingest.OUTCOME_KINDS and k in clean.columns
+                   and clean[k].notna().any()]),
             # Built by exclusion, so a new outcome or descriptor column would
             # otherwise be offered as something to group by. `ddg_in_file` and
             # the chosen descriptor columns are excluded for the same reason:
@@ -321,8 +349,15 @@ def set_mapping(session_id: str, mapping: dict,
                 c for c in clean.columns
                 if c not in {"ligand_smiles", "ligand_input", "source_row",
                              "n_replicates", "ddg", "ddg_in_file",
-                             *ingest.MODELLABLE_OUTCOMES}
+                             *ingest.MODELLABLE_OUTCOMES,
+                             *report["label_columns"]}
                 and c not in set(merged.get("descriptor_columns") or [])
+                # A numeric input or descriptor is a measurement of the row, not
+                # a label for which experiment it belongs to.
+                and not ((merged.get("columns") or {}).get(c, {}).get("role")
+                         in ("input", "descriptor")
+                         and (merged.get("columns") or {}).get(c, {})
+                         .get("identity") == "numeric")
                 # Only the NUMERIC-encoded columns are excluded. A one-hot
                 # `solvent` is still a legitimate leave-one-group-out column -
                 # though doing both at once is refused, because the indicator

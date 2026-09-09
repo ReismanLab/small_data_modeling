@@ -75,6 +75,16 @@ DEFAULT_SPEC = {
     # columns mean different things - a ligand looks up a database, a solvent is
     # a category, a temperature is a number.
     "column_encoders": {},
+    # The temperature ΔΔG‡ was derived at, from the session (298.15 K unless the
+    # chemist changed it). Recorded so a run's free energies can be traced to it.
+    "temperature_k": None,
+    # What each column of the file IS to the reaction (ingest.ROLES). Filled from
+    # the session like `identity_kind`. Read here for two things: which columns
+    # are structures, so a whole-reaction fingerprint may share the matrix with a
+    # temperature but not with a descriptor on the ligand; and how the row is
+    # keyed, so a whole-table database is refused on a reaction key up front
+    # rather than reporting every row as an unreadable SMILES.
+    "columns": {},
     # The upload's own hash, which is what provenance rests on when there is no
     # database version to fingerprint.
     "file_sha256_16": None,
@@ -246,6 +256,61 @@ def run(table: pd.DataFrame, spec: dict, session_id: str | None = None,
         raise
 
 
+def refuse_whole_table_database_on_a_reaction_key(spec: dict) -> None:
+    """A whole-table descriptor database looks every ROW up as one molecule.
+
+    Under a reaction key - the joined inputs, or an id - that lookup would key
+    "CCO | DMSO | 80" against a library and report every row as an unreadable
+    SMILES, which names the wrong cause. Refused before any work, naming the
+    fix: assign the database to the structure column, where the lookup keys on
+    that column's own cells. A spec without annotations (older saved specs) is
+    left alone, since its key is a single molecule by construction.
+    """
+    annotations = spec.get("columns") or {}
+    if not annotations or not spec.get("feature_sets"):
+        return
+    desc = ingest.describe_key(annotations)
+    if desc["kind"] in (None, "smiles"):
+        return
+    raise ValueError(
+        f"A whole-table descriptor database looks every ROW up as one "
+        f"molecule, and here a row is keyed as "
+        f"{'a reaction of several inputs' if desc['kind'] == 'reaction' else 'an identifier'}"
+        f" ({', '.join(desc['columns'][:4])}). Assign the database to the "
+        f"structure column on the Data step instead - the lookup then keys on "
+        f"that column's own values - or annotate a single structure column as "
+        f"the only input.")
+
+
+def collapse_same_descriptors(ranked: list[dict], metric: str) -> tuple[list[dict], int]:
+    """One model per (workflow, family, descriptor set): the best-scoring one.
+
+    A ridge model at alpha 0.1, 1 and 10 on the same three descriptors is one
+    model three ways, not three models, and letting all three onto the board
+    spent kept slots on a hyperparameter sweep that a model with DIFFERENT
+    descriptors should have had. The losers are not discarded silently: their
+    settings and scores are recorded on the winner as `hyperparameters_also_tried`,
+    so "why alpha = 1" is answerable from the card.
+
+    `ranked` must already be in score order, best first.
+    """
+    field = _METRIC_FIELD[metric]
+    seen: dict[tuple, dict] = {}
+    out: list[dict] = []
+    n_collapsed = 0
+    for c in ranked:
+        key = (c["workflow_id"], c["model"], tuple(sorted(c["features"])))
+        if key in seen:
+            seen[key].setdefault("hyperparameters_also_tried", []).append({
+                "hyperparameters": c.get("hyperparameters"),
+                field: c.get(field), "cv_r2": c.get("cv_r2")})
+            n_collapsed += 1
+        else:
+            seen[key] = c
+            out.append(c)
+    return out, n_collapsed
+
+
 def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     outcome = spec["outcome"]
     seed = int(spec["seed"])
@@ -267,16 +332,32 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         merged = enc.clean_plan(in_file, list(table.columns))
         merged.update(plan)
         plan, in_file = merged, []
-    if plan and spec["feature_sets"]:
+    # With a per-column plan, the databases ticked on the Descriptors step are the
+    # POOL its library columns draw from, not a second, whole-table request. A
+    # library column left without a database takes the one ticked database.
+    library_filled: list[str] = []
+    whole_table_sets = list(spec["feature_sets"])
+    # No plan, databases ticked, and the row is not one molecule (an id or a
+    # reaction key): the ticked database can only mean the one structure column,
+    # so it is joined to that column rather than refused.
+    key_kind = (ingest.describe_key(spec.get("columns") or {})["kind"]
+                if spec.get("columns") else None)
+    library_assigned: dict = {}
+    if not plan and not in_file and spec["feature_sets"] and key_kind not in (None, "smiles"):
+        plan = enc.plan_for_ticked_databases(spec.get("columns") or {}, spec["feature_sets"])
+        library_assigned = {c: v["params"].get("feature_set") for c, v in plan.items()}
+    if plan:
+        plan, library_filled = enc.fill_library_defaults(plan, spec["feature_sets"])
+        if any(s["encoder"] == "library" for s in enc.active(plan).values()):
+            whole_table_sets = []
+    if plan and whole_table_sets:
         raise ValueError(
-            f"This run asks for descriptors both per column ({len(plan)} "
-            f"column(s)) and from {len(spec['feature_sets'])} whole-table "
-            f"descriptor database(s). Pick one: the per-column assignments "
-            f"already say which database joins to which column, so a table-wide "
-            f"list would add a block of descriptors no column asked for. Clear "
-            f"the databases on the Descriptors step, or clear the per-column "
-            f"assignments on the Data step.")
-    if in_file and spec["feature_sets"]:
+            f"This run assigns descriptors per column ({len(plan)} column(s), none "
+            f"of them a database lookup) and also ticks {len(whole_table_sets)} "
+            f"whole-table database(s). A database joins to ONE structure column: "
+            f"set that column's descriptors to 'look it up in a descriptor "
+            f"database' on the Data step, or untick the databases.")
+    if in_file and whole_table_sets:
         raise ValueError(
             f"This run asks for descriptors from BOTH the uploaded file "
             f"({len(in_file)} column(s)) and {len(spec['feature_sets'])} "
@@ -284,15 +365,24 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
             f"ligand identity while a file column is read off the row, so mixing "
             f"them silently mixes two provenance chains in one matrix. Clear the "
             f"descriptor columns on the Data step, or untick the databases.")
-    if not plan and not in_file and not spec["feature_sets"]:
+    if not plan and not in_file and not whole_table_sets:
         raise ValueError(
             "No descriptors. Either tick a descriptor database on the "
             "Descriptors step, or - if your descriptors are already columns of "
             "your spreadsheet - choose them on the Data step.")
+    annotations = spec.get("columns") or {}
+    structure_columns = ({c for c, a in annotations.items()
+                          if a.get("role") == "input"
+                          and a.get("identity") == "smiles"}
+                         if annotations else None)
+    if not plan:
+        refuse_whole_table_database_on_a_reaction_key(spec)
 
     with man.step("build_feature_matrix", feature_sets=spec["feature_sets"],
                   descriptor_columns=in_file,
                   column_encoders={c: v["encoder"] for c, v in plan.items()},
+                  library_filled_from_ticked_databases=library_filled,
+                  library_assigned_to_structure_column=library_assigned,
                   drop_incomplete=spec["drop_incomplete"],
                   drop_incomplete_columns=spec["drop_incomplete_columns"]) as st:
         st.inputs = {"table_hash": frame_hash(table), "n_ligands": len(ligands)}
@@ -303,7 +393,8 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                 table, plan, spec["drop_incomplete"],
                 spec["drop_incomplete_columns"],
                 file_sha256_16=spec.get("file_sha256_16"),
-                identity_kind=spec["identity_kind"])
+                identity_kind=spec["identity_kind"],
+                structure_columns=structure_columns)
             st.cached, key = False, None
         elif in_file:
             # Descriptors already in the spreadsheet. Not cached through
@@ -402,6 +493,11 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         "outcome_stats": {"mean": float(y.mean()), "std": float(y.std(ddof=1)),
                           "min": float(y.min()), "max": float(y.max())},
         "ligands": sub["ligand_smiles"].tolist(),
+        # What composes the row key - one structure, an id, or the joined
+        # inputs of a reaction - so a reader of the manifest knows what
+        # "ligand" means in the counts above.
+        "key": ingest.describe_key(annotations) if annotations else None,
+        "temperature_k": spec.get("temperature_k") if outcome == "ddg" else None,
         "table_hash": frame_hash(sub), "matrix_hash": frame_hash(Xd),
     })
 
@@ -721,6 +817,7 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     # ---- 3. leaderboard --------------------------------------------------- #
     metric = str(spec.get("metric") or workflows.DEFAULT_METRIC)
     ranked = sorted(candidates, key=lambda c: _score(c, metric))
+    ranked, n_collapsed = collapse_same_descriptors(ranked, metric)
     n_best = int(spec["n_best"])
     scope = str(spec.get("n_best_scope") or "per_workflow")
     if scope == "per_workflow":
@@ -739,9 +836,14 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
     else:
         kept = ranked[:n_best]
         kept_note = f"the best {n_best} of the whole run"
+    if n_collapsed:
+        kept_note += (f"; {n_collapsed} candidate(s) that repeated another's "
+                      f"family and descriptors with other hyperparameters were "
+                      f"folded into the better one")
     keeping = {"n_best": n_best, "scope": scope,
                "criterion": _METRIC_FIELD[metric], "metric": metric,
                "n_kept": len(kept), "note": kept_note,
+               "n_collapsed_same_descriptors": int(n_collapsed),
                "kept_per_workflow": {w: sum(1 for c in kept
                                             if c["workflow_id"] == w)
                                      for w in sorted({c["workflow_id"]

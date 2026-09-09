@@ -62,7 +62,7 @@ COINCIDENCE = "same_formula_different_structure"
 @lru_cache(maxsize=200_000)
 def formula(smiles: str) -> str | None:
     """Molecular formula — the cheap, tautomer-invariant filter."""
-    if not RDKIT:
+    if not RDKIT or not isinstance(smiles, str):
         return None
     mol = Chem.MolFromSmiles(smiles)
     return rdMolDescriptors.CalcMolFormula(mol) if mol is not None else None

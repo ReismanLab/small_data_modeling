@@ -27,8 +27,12 @@ PATTERNS = {
                r"\bstructure\b", r"\bmol\b"],
     "ee": [r"\bee\b", r"\be\.e\.?\b", r"enantio", r"\ber\b", r"%\s*ee", r"ee[_ ]?%"],
     "yield": [r"yield", r"\bconv", r"\byld\b", r"%\s*yield", r"\bproduct\b"],
-    "ligand_name": [r"\bname\b", r"\bid\b", r"\blabel\b", r"\bligand[_ ]?name\b",
-                    r"\bcompound\b", r"\bcode\b"],
+    # `ligandID` lowercases to "ligandid", which `\bid\b` does not see - so a
+    # BUNNY sheet's id column was suggested as nothing, and the chemist's next
+    # guess was "reaction id", which keys the row on the text and switches the
+    # structure features off. Suggested as a name (a caption), which is what it is.
+    "ligand_name": [r"\bname\b", r"\bid\b", r"ligand ?id\b", r"\blabel\b",
+                    r"\bligand[_ ]?name\b", r"\bcompound\b", r"\bcode\b"],
     "reference": [r"reference", r"\bref\b", r"experiment", r"\bexp\b", r"notebook",
                   r"\beln\b", r"\bentry\b", r"\bdoi\b", r"\bsource\b"],
     "notes": [r"note", r"comment", r"remark", r"observation"],
@@ -95,6 +99,360 @@ def objective_for(outcome: str) -> str:
 GENERIC_OUTCOME = "outcome"
 
 MODELLABLE_OUTCOMES = OUTCOME_KINDS + DERIVED_OUTCOMES + (GENERIC_OUTCOME,)
+
+
+# --------------------------------------------------------------------------- #
+# column roles: a row is a reaction
+# --------------------------------------------------------------------------- #
+# The app used to assume one "ligand" column per row and auto-pick it. A row is
+# a REACTION described by several variables - a ligand AND a base AND a solvent
+# AND a temperature - so every column is annotated with what it is to the
+# reaction, and nothing is assumed: every column starts `ignore`, and detection
+# only suggests. The annotation then drives two things downstream: the row key
+# (which rows are the same reaction, and so replicates), and the representation
+# (a whole-reaction fingerprint assembled from the reactant/reagent/product
+# columns, or one encoder per input).
+# `descriptor` is a property already in the file - a computed polarisability, a
+# Hammett constant - that a model may use but that does NOT identify the
+# reaction: two rows of the same ligand at the same conditions are replicates
+# whatever their descriptor columns say. Making descriptors inputs turned every
+# benchmark table (one ligand column plus its descriptors) into a "reaction" key
+# and switched off the structure features for no reason.
+ROLES = ("ignore", "label", "id", "input", "descriptor", "name")
+INPUT_KINDS = ("reactant", "reagent", "catalyst", "solvent", "product", "condition")
+LABEL_KINDS = ("ee", "yield", "other")
+# How ONE column's cells are keyed: canonical SMILES, normalised text, or a
+# number. Per column, not per table - a reaction table has a SMILES column for
+# the ligand and a text column for the base side by side.
+COLUMN_IDENTITY = ("smiles", "name", "numeric")
+DEFAULT_ANNOTATION = {"role": "ignore"}
+# Joins the per-column keys of a multi-input reaction into one row key. A value
+# containing it would make two different reactions one key, so the join is
+# checked for collisions rather than trusted.
+KEY_SEP = " | "
+# Names the tidy table uses for its own bookkeeping or derives itself. A raw
+# column with one of these names is carried as `<name>_in_file`, never
+# overwritten and never silently dropped - the `ddg_in_file` rule, generalised.
+RESERVED_COLUMNS = ("ligand_smiles", "ligand_input", "ligand_name", "source_row",
+                    "n_replicates", "ddg", "ee", "yield")
+
+
+def clean_annotation(entry, column: str = "") -> dict:
+    """One column's annotation, refusing an unknown value by name.
+
+    Never defaults: a label with no kind would be modelled through the ee
+    transform or not at all depending on which default was chosen, and an input
+    with no identity would be keyed as text or as a structure by accident.
+    """
+    if entry is None:
+        return dict(DEFAULT_ANNOTATION)
+    if isinstance(entry, str):
+        entry = {"role": entry}
+    if not isinstance(entry, dict):
+        raise ValueError(f"Column '{column}': the annotation must be a role "
+                         f"name or an object with a 'role', not {entry!r}.")
+    role = str(entry.get("role") or "ignore").strip().lower()
+    if role not in ROLES:
+        raise ValueError(f"Column '{column}': unknown role '{role}'. Choose one "
+                         f"of {', '.join(ROLES)}.")
+    out = {"role": role}
+    if role == "label":
+        kind = str(entry.get("kind") or "").strip().lower()
+        if kind not in LABEL_KINDS:
+            raise ValueError(
+                f"Column '{column}' is a label but its kind is "
+                f"'{kind or 'missing'}'. Choose one of {', '.join(LABEL_KINDS)}: "
+                f"'ee' derives ΔΔG‡ from it, 'yield' is unsigned, 'other' is "
+                f"modelled as itself.")
+        out["kind"] = kind
+    elif role == "input":
+        kind = str(entry.get("kind") or "").strip().lower()
+        if kind not in INPUT_KINDS:
+            raise ValueError(
+                f"Column '{column}' is a reaction input but its kind is "
+                f"'{kind or 'missing'}'. Choose one of {', '.join(INPUT_KINDS)}.")
+        ident = str(entry.get("identity") or "").strip().lower()
+        if ident not in COLUMN_IDENTITY:
+            raise ValueError(
+                f"Column '{column}' is a reaction input but how its values are "
+                f"keyed is '{ident or 'missing'}'. Choose 'smiles' for "
+                f"structures, 'name' for text, 'numeric' for a number.")
+        out["kind"] = kind
+        out["identity"] = ident
+    elif role == "descriptor":
+        ident = str(entry.get("identity") or "numeric").strip().lower()
+        if ident not in ("numeric", "name"):
+            raise ValueError(
+                f"Column '{column}' is a descriptor keyed as '{ident}'. A "
+                f"descriptor is 'numeric' (used as it is) or 'name' (a category "
+                f"to one-hot).")
+        out["identity"] = ident
+    return out
+
+
+def columns_from_legacy(mapping: dict, identity_kind: str = identity.DEFAULT_KIND,
+                        all_columns=None) -> dict[str, dict]:
+    """The annotations a pre-annotation mapping means.
+
+    The old keys - `ligand`, `ee`, `yield`, `outcome`, `ligand_name`, the
+    `descriptor_columns` list and the `column_encoders` plan - are still written
+    beside the annotations (derived from them in `sessions.set_mapping`, in one
+    place) so every saved session, model and test fixture keeps working. This is
+    the other direction, for a `session.json` written before annotations existed.
+    """
+    ik = identity.clean_kind(identity_kind)
+    ik = ik if ik in ("smiles", "name") else "smiles"
+    cols: dict[str, dict] = {c: dict(DEFAULT_ANNOTATION) for c in (all_columns or [])}
+    taken: set = set()
+
+    def put(col, ann):
+        if col:
+            cols[col] = ann
+            taken.add(col)
+
+    # The one molecule column was, in this literature, the catalyst's ligand.
+    put(mapping.get("ligand"), {"role": "input", "kind": "catalyst", "identity": ik})
+    for kind in OUTCOME_KINDS:
+        put(mapping.get(kind), {"role": "label", "kind": kind})
+    put(mapping.get(GENERIC_OUTCOME), {"role": "label", "kind": "other"})
+    put(mapping.get("ligand_name"), {"role": "name"})
+    for c in mapping.get("descriptor_columns") or []:
+        if c not in taken:
+            put(c, {"role": "descriptor", "identity": "numeric"})
+    for c, spec in (mapping.get("column_encoders") or {}).items():
+        if c in taken:
+            continue
+        enc = (spec or {}).get("encoder") if isinstance(spec, dict) else spec
+        params = (spec or {}).get("params") or {} if isinstance(spec, dict) else {}
+        if enc == "library":
+            put(c, {"role": "input", "kind": "catalyst",
+                    "identity": params.get("identity") or "smiles"})
+        elif enc == "reaction_fingerprint":
+            put(c, {"role": "input", "kind": "reactant", "identity": "smiles"})
+        elif enc in (None, "", "numeric"):
+            put(c, {"role": "descriptor", "identity": "numeric"})
+        elif enc in ("one_hot", "ordinal"):
+            put(c, {"role": "descriptor", "identity": "name"})
+        # `drop` stays `ignore`
+    return cols
+
+
+def describe_key(columns: dict) -> dict:
+    """What identifies a row, from the annotations.
+
+    - an `id` column -> its text (kind `id`);
+    - one input keyed by structure -> its canonical SMILES (kind `smiles`) -
+      exactly the key this app has always used, so a table with one ligand
+      column behaves as before;
+    - one input keyed by text or number -> that value (kind `name`);
+    - several inputs -> their combination (kind `reaction`).
+    """
+    ids = [c for c, a in columns.items() if a.get("role") == "id"]
+    inputs = [c for c, a in columns.items() if a.get("role") == "input"]
+    if len(ids) > 1:
+        raise ValueError(
+            f"Two columns are annotated as the reaction identifier "
+            f"({', '.join(ids)}). A row has one identifier; mark the other as "
+            f"an input, or ignore it.")
+    if ids:
+        return {"kind": "id", "columns": ids, "inputs": inputs,
+                "identity_kind": "name"}
+    if not inputs:
+        return {"kind": None, "columns": [], "inputs": [],
+                "identity_kind": identity.DEFAULT_KIND}
+    if len(inputs) == 1:
+        smiles = columns[inputs[0]].get("identity") == "smiles"
+        return {"kind": "smiles" if smiles else "name", "columns": inputs,
+                "inputs": inputs, "identity_kind": "smiles" if smiles else "name"}
+    return {"kind": "reaction", "columns": inputs, "inputs": inputs,
+            "identity_kind": "reaction"}
+
+
+def legacy_from_columns(columns: dict) -> tuple[dict, str]:
+    """The old mapping keys and the table-level identity kind, from the annotations.
+
+    `ligand` is whatever the row is keyed on - the id column, else the structure
+    input, else the first input - because `ingest.validate`'s structure checks,
+    the structures gallery and every existing test read it. `group` is every
+    ignored column: harmless, since every column reaches clean.csv now and the
+    grouping candidates are computed from the tidy table by exclusion.
+    """
+    desc = describe_key(columns)
+    inputs = desc["inputs"]
+    smiles_inputs = [c for c in inputs if columns[c].get("identity") == "smiles"]
+    ligand = (desc["columns"][0] if desc["kind"] == "id"
+              else smiles_inputs[0] if smiles_inputs
+              else inputs[0] if inputs else None)
+    labels = {k: [c for c, a in columns.items()
+                  if a.get("role") == "label" and a.get("kind") == k]
+              for k in LABEL_KINDS}
+    names = [c for c, a in columns.items() if a.get("role") == "name"]
+    legacy = {
+        "ligand": ligand,
+        "ee": labels["ee"][0] if labels["ee"] else None,
+        "yield": labels["yield"][0] if labels["yield"] else None,
+        GENERIC_OUTCOME: labels["other"][0] if labels["other"] else None,
+        "ligand_name": names[0] if names else None,
+        "group": [c for c, a in columns.items() if a.get("role") == "ignore"],
+        "reference": [],
+        "notes": [],
+        "descriptor_columns": [],
+    }
+    return legacy, desc["identity_kind"]
+
+
+def annotations_for(df_columns, mapping: dict,
+                    identity_kind: str = identity.DEFAULT_KIND) -> dict[str, dict]:
+    """The cleaned annotation of every column in the file, from either shape."""
+    raw = mapping.get("columns") or columns_from_legacy(
+        mapping, identity_kind, list(df_columns))
+    unknown = [c for c in raw if c not in set(df_columns)
+               and (raw[c] or {}).get("role", "ignore") != "ignore"]
+    if unknown:
+        raise ValueError(
+            f"{', '.join(map(str, unknown[:3]))} "
+            f"{'is' if len(unknown) == 1 else 'are'} annotated but not in the "
+            f"file, which has {len(df_columns)} columns. Re-read the file, or "
+            f"annotate the columns it actually has.")
+    return {c: clean_annotation(raw.get(c), c) for c in df_columns}
+
+
+def _blank(v) -> bool:
+    return (v is None or (isinstance(v, float) and v != v)
+            or (isinstance(v, str) and not v.strip()))
+
+
+def _cell_keys(series: pd.Series, ident: str, text_fallback: bool = False) -> list:
+    """Per-cell keys for one input column: '' for a blank, None for unusable.
+
+    `text_fallback` keeps an unreadable structure as its normalised text instead
+    of None. Right for a multi-input key and wrong for a single one: ORD records
+    its no-catalyst control wells as the word "none" in a SMILES column, and a
+    reaction with no catalyst is a distinct valid reaction - dropping 6,336 of
+    them for not parsing would throw away the controls. A library lookup on
+    that column still cannot resolve them, and says so; a one-hot treats "none"
+    as a level, which is what it is. With ONE structure column the row IS the
+    molecule, and a row whose only input does not parse has no molecule and is
+    dropped as it always was.
+    """
+    nums = pd.to_numeric(series, errors="coerce") if ident == "numeric" else None
+    out = []
+    for i, v in enumerate(series.tolist()):
+        if _blank(v):
+            out.append("")
+        elif ident == "smiles":
+            k = identity.key(v if isinstance(v, str) else str(v), "smiles")
+            if k is None and text_fallback:
+                k = identity.key(v, "name")
+            out.append(k)
+        elif ident == "name":
+            out.append(identity.key(v, "name"))
+        else:
+            x = nums.iloc[i]
+            out.append(None if x != x else f"{float(x):g}")
+    return out
+
+
+def reaction_keys(df: pd.DataFrame, columns: dict) -> tuple[pd.Series, dict]:
+    """The row key, and a report of how it was made and how often it repeats.
+
+    Computed in ONE place so the count shown before confirming (validate) and
+    the one recorded after (build_clean_table) cannot disagree.
+
+    A blank input is a token, not a dropped row: ORD's Buchwald-Hartwig set has
+    its solvent on 741 of 750 reactions, and a reaction with no solvent recorded
+    is a distinct valid reaction. A row is dropped when every input is blank or
+    when a structure cell is present and unreadable, reported per column.
+    """
+    desc = describe_key(columns)
+    if desc["kind"] is None:
+        raise ValueError(
+            "No column says what a row IS. Annotate at least one column as a "
+            "reaction input (the ligand, a substrate, a solvent, a temperature) "
+            "or one as the reaction identifier.")
+    report: dict = {"key": {**desc, "separator": KEY_SEP}}
+
+    def tuple_keys(cols):
+        parts = {c: _cell_keys(df[c], columns[c]["identity"],
+                               text_fallback=len(cols) > 1) for c in cols}
+        keys, unusable, all_blank = [], {c: 0 for c in cols}, 0
+        for i in range(len(df)):
+            row = [parts[c][i] for c in cols]
+            if any(p is None for p in row):
+                for c in cols:
+                    if parts[c][i] is None:
+                        unusable[c] += 1
+                keys.append(None)
+            elif all(p == "" for p in row):
+                all_blank += 1
+                keys.append(None)
+            else:
+                # Joining ONE part is the part itself, so a table with a single
+                # ligand column keys on its canonical SMILES byte-for-byte as it
+                # always did - the degenerate case needs no branch.
+                keys.append(KEY_SEP.join(row))
+        if len(cols) > 1:
+            tuples = {tuple(parts[c][i] for c in cols)
+                      for i, k in enumerate(keys) if k is not None}
+            if len(tuples) != len({k for k in keys if k is not None}):
+                raise ValueError(
+                    f"Two different reactions produce the same key once their "
+                    f"inputs are joined with '{KEY_SEP}' - a value in one of "
+                    f"{', '.join(cols)} contains that separator. Annotate a "
+                    f"reaction-id column instead, or edit the value.")
+        return keys, unusable, all_blank
+
+    if desc["kind"] == "id":
+        col = desc["columns"][0]
+        keys = [identity.key(v, "name") for v in df[col]]
+        report["rows_dropped_by_column"] = {col: int(sum(k is None for k in keys))}
+        report["rows_all_inputs_blank"] = 0
+    else:
+        keys, unusable, all_blank = tuple_keys(desc["inputs"])
+        report["rows_dropped_by_column"] = {c: int(n) for c, n in unusable.items()}
+        report["rows_all_inputs_blank"] = int(all_blank)
+
+    # Structure cells kept as text - counted per column, because a library
+    # encoder on that column will not resolve them and the count is what says
+    # so before a run is configured.
+    report["values_not_structures_by_column"] = {}
+    for c in desc["inputs"]:
+        if columns[c].get("identity") != "smiles":
+            continue
+        n = sum(1 for v in df[c].tolist()
+                if not _blank(v) and identity.key(
+                    v if isinstance(v, str) else str(v), "smiles") is None)
+        if n:
+            report["values_not_structures_by_column"][c] = int(n)
+
+    ser = pd.Series(keys, index=df.index, dtype="object")
+    sizes = ser.dropna().value_counts()
+    report["replicates"] = {
+        "n_rows": int(ser.notna().sum()),
+        "n_reactions": int(len(sizes)),
+        "n_reactions_with_several_measurements": int((sizes > 1).sum()),
+        "n_rows_in_repeated_reactions": int(sizes[sizes > 1].sum()),
+        "largest_group": int(sizes.max()) if len(sizes) else 0,
+        "key_from": list(desc["columns"]),
+    }
+    # An id column AND inputs: the id is the key, and whether it agrees with the
+    # inputs is worth knowing. An id that repeats the same inputs is two
+    # reactions by name and one by chemistry; an id spanning several input
+    # combinations is not a reaction identifier at all, and averaging under it
+    # would pool different reactions.
+    if desc["kind"] == "id" and desc["inputs"]:
+        ikeys, _, _ = tuple_keys(desc["inputs"])
+        pairs = pd.DataFrame({"id": keys, "inp": ikeys}).dropna().drop_duplicates()
+        per_inp = pairs.groupby("inp")["id"].nunique()
+        per_id = pairs.groupby("id")["inp"].nunique()
+        report["replicates"]["by_id_vs_inputs"] = {
+            "n_distinct_ids": int(pairs["id"].nunique()),
+            "n_distinct_input_combinations": int(pairs["inp"].nunique()),
+            "n_ids_sharing_an_input_combination": int(per_inp[per_inp > 1].sum()),
+            "n_ids_spanning_several_input_combinations": int((per_id > 1).sum()),
+            "input_columns": list(desc["inputs"]),
+        }
+    return ser, report
 
 
 @dataclass
@@ -354,8 +712,16 @@ def detect_columns(df: pd.DataFrame) -> dict:
     for col in df.columns:
         if col in used:
             continue
+        # A column whose NAME says it is an identifier is one whatever its dtype:
+        # `ligandID` holding 30, 31, 32... is a caption, and requiring text here
+        # left it unsuggested, so the chemist's next guess was "reaction id" -
+        # which keys the row on the number and switches the structure features
+        # off. Still requires mostly-distinct values, so a numeric descriptor
+        # called `id_energy` is not mistaken for a caption.
         if result["ligand_name"] is None and _match(col, "ligand_name") \
-                and _numeric_share(df[col]) < 0.9:
+                and (_numeric_share(df[col]) < 0.9
+                     or df[col].astype(str).nunique(dropna=True)
+                     >= max(2, int(0.8 * len(df)))):
             result["ligand_name"] = col
         elif _match(col, "reference"):
             result["reference"].append(col)
@@ -406,6 +772,10 @@ def detect_columns(df: pd.DataFrame) -> dict:
                  | set(result["candidates"].get("yield") or []))]
     result["descriptor_columns"] = []
     result["all_columns"] = list(df.columns)
+    # The same guesses as annotations. Offered, never applied: every column
+    # starts `ignore`, and the interface has a button to take these.
+    result["suggested_columns"] = columns_from_legacy(
+        result, result["identity_kind"], list(df.columns))
     return result
 
 
@@ -413,7 +783,7 @@ def detect_columns(df: pd.DataFrame) -> dict:
 # validation
 # --------------------------------------------------------------------------- #
 def _smiles_issues(df: pd.DataFrame, lig: str, check: dict, canon: list,
-                   issues: list, summary: dict) -> None:
+                   issues: list, summary: dict, dropped: bool = True) -> None:
     """The checks that only mean anything for a structure column.
 
     Extracted so `validate` can skip all of them under a name key. Running them
@@ -433,12 +803,16 @@ def _smiles_issues(df: pd.DataFrame, lig: str, check: dict, canon: list,
         examples = ", ".join(f"row {u['row'] + 2}: {u['value']!r}"
                              for u in check["unreadable"][:3])
         issues.append(Issue(
-            "INVALID_SMILES", sev,
-            f"{len(bad)} of {len(df)} ligand entries could not be read as a "
+            "INVALID_SMILES", sev if dropped else "warning",
+            f"{len(bad)} of {len(df)} entries in '{lig}' could not be read as a "
             f"structure ({detail}).",
-            f"These rows are dropped, and their ligands will be missing from "
-            f"every model. Fix them in the file and upload again. First few — "
-            f"{examples}.",
+            (f"These rows are dropped, and their molecules will be missing from "
+             f"every model. Fix them in the file and upload again. "
+             if dropped else
+             f"The row is kept - the reaction has other inputs - and the value "
+             f"is treated as text in the row key. A descriptor database cannot "
+             f"be looked up for it; a one-hot encoder treats it as a level. ")
+            + f"First few — {examples}.",
             column=lig, rows=bad))
 
     # Salts and counterions: a likely cause of a ligand later being reported as
@@ -448,9 +822,9 @@ def _smiles_issues(df: pd.DataFrame, lig: str, check: dict, canon: list,
         summary["fragments"] = frags
         issues.append(Issue(
             "MULTI_FRAGMENT_LIGAND", "warning",
-            f"{frags['n_multi_fragment']} ligand(s) describe more than one "
-            f"disconnected species — usually a salt or counterion.",
-            "The descriptor library almost certainly stores the free ligand, so "
+            f"{frags['n_multi_fragment']} structure(s) in '{lig}' describe more "
+            f"than one disconnected species — usually a salt or counterion.",
+            "A descriptor library almost certainly stores the free molecule, so "
             "these will be reported as having no descriptors. Strip the "
             "counterion in your file, or use chem.largest_fragment().",
             column=lig))
@@ -459,163 +833,200 @@ def _smiles_issues(df: pd.DataFrame, lig: str, check: dict, canon: list,
 def validate(df: pd.DataFrame, mapping: dict,
              identity_kind: str = identity.DEFAULT_KIND
              ) -> tuple[list[Issue], dict]:
-    """Check a (possibly user-corrected) column mapping. Returns issues + summary."""
+    """Check the column annotations against the file. Returns issues + summary.
+
+    Reads `mapping["columns"]`, or translates a pre-annotation mapping. The
+    structure checks run on every column keyed by SMILES; the identifier checks
+    on an id column or a lone text input; the replicate count comes from
+    `reaction_keys`, the same function the tidy table uses.
+    """
     issues: list[Issue] = []
-    lig = mapping.get("ligand")
-    outcomes = [k for k in (*OUTCOME_KINDS, GENERIC_OUTCOME) if mapping.get(k)]
     summary: dict = {"n_rows": int(len(df))}
 
-    if not chem.rdkit_available():
+    try:
+        columns = annotations_for(df.columns, mapping, identity_kind)
+        desc = describe_key(columns)
+    except ValueError as e:
+        issues.append(Issue("BAD_COLUMN_ROLE", "error", str(e),
+                            "Correct the annotation under 'What each column is'."))
+        return issues, summary
+    summary["key"] = desc
+    structure_cols = [c for c in desc["inputs"]
+                      if columns[c].get("identity") == "smiles"]
+    labels = [(c, a["kind"]) for c, a in columns.items() if a["role"] == "label"]
+
+    if structure_cols and not chem.rdkit_available():
         issues.append(Issue(
             "RDKIT_MISSING", "error",
-            "RDKit is not installed, so ligands cannot be identified. Every "
-            "ligand is keyed on its canonical SMILES, and without RDKit two "
-            "spellings of the same molecule — 'c1ccncc1' and 'C1=CC=CN=C1' — "
-            "do not match. Descriptor lookup would report ligands as absent "
-            "from the library when they are present.",
+            "RDKit is not installed, so structures cannot be identified. Every "
+            "structure column is keyed on its canonical SMILES, and without "
+            "RDKit two spellings of the same molecule - 'c1ccncc1' and "
+            "'C1=CC=CN=C1' - do not match. Descriptor lookup would report "
+            "molecules as absent from the library when they are present.",
             "Install it: pip install rdkit. Descriptor lookup and coverage "
             "refuse to run until you do."))
 
-    # -- ligand column ------------------------------------------------------ #
-    if not lig:
+    if desc["kind"] is None:
         issues.append(Issue(
             "NO_LIGAND_COLUMN", "error",
-            "No column of ligand structures was found.",
-            "Add a column of SMILES strings, or pick the right column below.",
+            "No column is annotated as a reaction input or as the reaction "
+            "identifier, so nothing says what a row is.",
+            "Mark the columns that describe the reaction - the ligand, a "
+            "substrate, a solvent, a temperature - as inputs, or one column as "
+            "the reaction id. Everything starts ignored on purpose.",
             rows=[]))
         return issues, summary
-    if lig not in df.columns:
-        issues.append(Issue("UNKNOWN_COLUMN", "error",
-                            f"Column '{lig}' is not in the file.",
-                            "Choose one of the listed columns.", column=lig))
-        return issues, summary
 
-    raw = df[lig].astype("object")
+    # -- structure columns: every one, not only the key ----------------------- #
+    summary["structure_columns"] = {}
+    for c in structure_cols:
+        check = chem.validate_smiles_column(df[c].astype("object"), c)
+        sub: dict = {"smiles_check": {k: v for k, v in check.items()
+                                      if k != "canonical"}}
+        # A row whose ONLY input does not parse has no molecule and is dropped;
+        # in a multi-input reaction the value stays as text and the row is kept.
+        _smiles_issues(df, c, check, check["canonical"], issues, sub,
+                       dropped=(desc["kind"] == "smiles"))
+        summary["structure_columns"][c] = sub
+    if desc["kind"] == "smiles":
+        summary["smiles_check"] = summary["structure_columns"][
+            desc["columns"][0]]["smiles_check"]
 
-    # Under a name key there is no structure to validate, and running the SMILES
-    # checks anyway produced two BLOCKING errors on every benchmark file - "29 of
-    # 29 ligand entries could not be read as a structure" and "only 0 rows have
-    # both a valid ligand and an ee value". Both were true statements about
-    # SMILES parsing and both were the wrong question.
-    id_kind = identity.clean_kind(identity_kind)
-    if id_kind != "smiles":
-        keys = [identity.key(v, id_kind) for v in raw]
+    # -- a text key: blanks and case collisions ------------------------------ #
+    if desc["kind"] in ("id", "name"):
+        col = desc["columns"][0]
+        raw = df[col].astype("object")
+        keys = [identity.key(v, "name") for v in raw]
         blank = [i + 2 for i, k in enumerate(keys) if k is None]
-        summary["identity_kind"] = id_kind
-        summary["n_valid_ligands"] = int(sum(k is not None for k in keys))
-        summary["n_unique_ligands"] = len({k for k in keys if k is not None})
         if blank:
             issues.append(Issue(
                 "BLANK_LIGAND_IDENTIFIER",
                 "error" if len(blank) > 0.5 * len(df) else "warning",
-                f"{len(blank)} of {len(df)} rows have no identifier in "
-                f"'{lig}'.",
-                "These rows are dropped, because there is nothing to match them "
-                "on. Fill the identifier in the file and upload again.",
-                column=lig, rows=blank))
-        coll = identity.collisions(raw.tolist(), id_kind)
+                f"{len(blank)} of {len(df)} rows have no value in '{col}'.",
+                "These rows are dropped, because there is nothing to key them "
+                "on. Fill the value in the file and upload again.",
+                column=col, rows=blank))
+        coll = identity.collisions(raw.tolist(), "name")
         summary["identity_collisions"] = coll
         if coll.get("n_merged"):
             issues.append(Issue(
-                "IDENTIFIERS_DIFFER_ONLY_BY_CASE", "warning",
-                coll["note"],
-                "If those really are different ligands, make their labels differ "
-                "by more than case or spacing. If they are the same ligand, this "
-                "is correct and their rows are replicates.",
-                column=lig))
-        canon = keys                # the identity keys play the same role below
-    else:
-        canon = None
+                "IDENTIFIERS_DIFFER_ONLY_BY_CASE", "warning", coll["note"],
+                "If those really are different, make the labels differ by more "
+                "than case or spacing. If they are the same, this is correct "
+                "and their rows are replicates.",
+                column=col))
 
-    # Full validation of the ligand column, now that the user has told us which
-    # column it is. Reasons are reported per row, because "could not be parsed"
-    # and "impossible valence" call for different corrections. Skipped entirely
-    # under a name key: there is no structure to parse, and running these anyway
-    # produced two BLOCKING errors on every benchmark file - "29 of 29 ligand
-    # entries could not be read as a structure" and "only 0 rows have both a
-    # valid ligand and an ee value". Both true about SMILES parsing, both the
-    # wrong question.
-    if canon is None:
-        check = chem.validate_smiles_column(raw, lig)
-        canon = check["canonical"]
-        summary["smiles_check"] = {k: v for k, v in check.items()
-                                   if k != "canonical"}
-        _smiles_issues(df, lig, check, canon, issues, summary)
-
-    ser = pd.Series(canon)
-    dup_mask = ser.duplicated(keep=False) & ser.notna()
-    if dup_mask.any():
+    # -- the key and how often it repeats ------------------------------------ #
+    try:
+        keys, krep = reaction_keys(df, columns)
+    except ValueError as e:
+        issues.append(Issue("BAD_REACTION_KEY", "error", str(e),
+                            "Change the annotation so every row has a key."))
+        return issues, summary
+    summary["identity_kind"] = desc["identity_kind"]
+    summary["key"] = krep["key"]
+    summary["replicates"] = krep["replicates"]
+    summary["rows_dropped_by_column"] = krep["rows_dropped_by_column"]
+    summary["values_not_structures_by_column"] = krep["values_not_structures_by_column"]
+    rep = krep["replicates"]
+    summary["n_valid_ligands"] = rep["n_rows"]
+    summary["n_unique_ligands"] = rep["n_reactions"]
+    noun = "molecule" if desc["kind"] in ("smiles", "name") else "reaction"
+    if rep["n_reactions_with_several_measurements"]:
         issues.append(Issue(
-            "DUPLICATE_LIGANDS", "warning",
-            f"{int(dup_mask.sum())} rows share "
-            f"{'a structure' if id_kind == 'smiles' else 'an identifier'} with "
-            f"another row ({ser[dup_mask].nunique()} distinct duplicated "
-            f"ligands).",
-            "Replicates are averaged unless you say otherwise on the next screen.",
-            column=lig, rows=[i + 2 for i in np.flatnonzero(dup_mask.to_numpy())]))
-    summary["n_unique_ligands"] = int(ser.dropna().nunique())
-    summary["n_valid_ligands"] = int(sum(c is not None for c in canon))
+            "REPEATED_REACTIONS", "info",
+            f"{rep['n_reactions_with_several_measurements']} of "
+            f"{rep['n_reactions']} {noun}s carry more than one measurement "
+            f"({rep['n_rows_in_repeated_reactions']} rows).",
+            "They are averaged unless you say otherwise under 'Repeated "
+            f"{noun}s'."))
+    span = (rep.get("by_id_vs_inputs") or {}).get(
+        "n_ids_spanning_several_input_combinations", 0)
+    if span:
+        issues.append(Issue(
+            "ID_SPANS_SEVERAL_INPUT_COMBINATIONS", "warning",
+            f"{span} reaction id(s) cover rows whose inputs differ, so the id "
+            f"is not a reaction identifier.",
+            "Under 'average the replicates' different reactions would be "
+            "pooled. Ignore the id column and key on the inputs, or keep every "
+            "row separately.", column=desc["columns"][0]))
 
-    # -- outcomes ----------------------------------------------------------- #
-    if not outcomes:
+    # -- labels -------------------------------------------------------------- #
+    if not labels:
         issues.append(Issue(
             "NO_OUTCOME_COLUMN", "info",
-            "No yield or ee column was found - only ligands.",
+            "No column is annotated as a label (ee, yield or another "
+            "measurement).",
             "Proceed in virtual-screening mode (predict with a saved model), "
-            "or map an outcome column to train a new model."))
-    for kind in outcomes:
-        col = mapping[kind]
-        if col not in df.columns:
-            issues.append(Issue("UNKNOWN_COLUMN", "error",
-                                f"Column '{col}' is not in the file.",
-                                "Choose one of the listed columns.", column=col))
-            continue
+            "or annotate a label column to train a new model."))
+    for kind in OUTCOME_KINDS:
+        dup = [c for c, k in labels if k == kind]
+        if len(dup) > 1:
+            issues.append(Issue(
+                "DUPLICATE_LABEL_KIND", "error",
+                f"{len(dup)} columns are annotated as '{kind}' "
+                f"({', '.join(dup)}); only one can be.",
+                "Mark the second as 'other' to keep it under its own name, or "
+                "ignore it.", column=dup[1]))
+    for col, kind in labels:
+        if kind == "other" and col in RESERVED_COLUMNS:
+            issues.append(Issue(
+                "LABEL_NAME_RESERVED", "error",
+                f"'{col}' cannot be a label under its own name: the tidy table "
+                f"uses that name for itself.",
+                "Rename the column in the file, or annotate it as 'ee' or "
+                "'yield' if that is what it is.", column=col))
+    for col, kind in labels:
         num = pd.to_numeric(df[col], errors="coerce")
-        nonnum = [i + 2 for i in np.flatnonzero(num.isna().to_numpy() & df[col].notna().to_numpy())]
+        nonnum = [i + 2 for i in np.flatnonzero(num.isna().to_numpy()
+                                                & df[col].notna().to_numpy())]
         if nonnum:
             issues.append(Issue(
                 "OUTCOME_NON_NUMERIC", "warning",
                 f"{len(nonnum)} values in '{col}' are not numbers "
                 f"(e.g. {df[col].iloc[nonnum[0] - 2]!r}).",
-                "Replace text like 'n.d.' or '>99' with a number or leave the cell empty.",
-                column=col, rows=nonnum))
+                "Replace text like 'n.d.' or '>99' with a number or leave the "
+                "cell empty.", column=col, rows=nonnum))
         missing = [i + 2 for i in np.flatnonzero(num.isna().to_numpy())]
         if missing:
             issues.append(Issue(
                 "OUTCOME_MISSING", "warning",
-                f"{len(missing)} rows have no usable {kind} value.",
+                f"{len(missing)} rows have no usable value in '{col}'.",
                 "Those rows are dropped when modelling this outcome.",
                 column=col, rows=missing))
-
         good = num.dropna()
+        target = kind if kind in OUTCOME_KINDS else col
         if len(good):
             lo, hi = float(good.min()), float(good.max())
-            summary.setdefault("outcomes", {})[kind] = {
-                "column": col, "n": int(len(good)), "min": lo, "max": hi,
-                "mean": float(good.mean()), "std": float(good.std(ddof=1)) if len(good) > 1 else 0.0,
+            summary.setdefault("outcomes", {})[target] = {
+                "column": col, "kind": kind, "n": int(len(good)), "min": lo,
+                "max": hi, "mean": float(good.mean()),
+                "std": float(good.std(ddof=1)) if len(good) > 1 else 0.0,
                 "scale_guess": "fraction_0_1" if hi <= 1.001 else "percent_0_100",
             }
-            if hi > 100.5 or lo < -100.5:
+            if kind in OUTCOME_KINDS and (hi > 100.5 or lo < -100.5):
                 issues.append(Issue(
                     "OUTCOME_OUT_OF_RANGE", "warning",
-                    f"'{col}' ranges {lo:g} to {hi:g}, outside the usual 0-100 for {kind}.",
-                    "Check the units. Negative ee is fine if you encode both enantiomers.",
-                    column=col))
+                    f"'{col}' ranges {lo:g} to {hi:g}, outside the usual 0-100 "
+                    f"for {kind}.",
+                    "Check the units. Negative ee is fine if you encode both "
+                    "enantiomers.", column=col))
             if len(good) >= 3 and good.std(ddof=1) < 1e-9:
                 issues.append(Issue(
                     "OUTCOME_CONSTANT", "error",
                     f"Every value in '{col}' is the same ({lo:g}).",
-                    "A model cannot be trained on a constant outcome.", column=col))
-
-        n_usable = int((num.notna() & pd.Series([c is not None for c in canon])).sum())
+                    "A model cannot be trained on a constant outcome.",
+                    column=col))
+        n_usable = int((num.notna() & keys.notna()).sum())
         if n_usable < 10:
             issues.append(Issue(
                 "TOO_FEW_ROWS", "error" if n_usable < 5 else "warning",
-                f"Only {n_usable} rows have both a valid ligand and a {kind} value.",
-                "At least ~15-20 ligands are needed for a model worth trusting.",
+                f"Only {n_usable} rows have both a usable key and a value in "
+                f"'{col}'.",
+                f"At least ~15-20 {noun}s are needed for a model worth trusting.",
                 column=col))
 
-    summary["mode"] = "train" if outcomes else "virtual_screening"
+    summary["mode"] = "train" if labels else "virtual_screening"
     return issues, summary
 
 
@@ -624,86 +1035,111 @@ def validate(df: pd.DataFrame, mapping: dict,
 # --------------------------------------------------------------------------- #
 def build_clean_table(df: pd.DataFrame, mapping: dict,
                       replicate_policy: str = "mean",
-                      identity_kind: str = identity.DEFAULT_KIND
+                      identity_kind: str = identity.DEFAULT_KIND,
+                      temperature_k: float | None = None
                       ) -> tuple[pd.DataFrame, dict]:
     """Produce the tidy table the rest of the pipeline uses.
 
-    Columns: ligand_smiles (the identity key), ligand_input, ligand_name, ee,
-             yield, plus any reference/notes columns carried through untouched.
+    Columns: `ligand_smiles` (the row key), `ligand_input`, `ligand_name`, the
+    labels (`ee`, `yield`, and every other label under its own name), then
+    EVERY other column of the file under its own name - untouched, except that
+    labels and numeric-keyed inputs are coerced to numbers.
 
-    `identity_kind` is `"smiles"` - the default, and the right answer whenever
-    structures are available - or `"name"` for a table that carries no structure
-    column at all. The key column keeps the name `ligand_smiles` under both,
-    because every saved model, cache entry and run folder on disk reads it; the
-    mode travels beside it as `identity_kind` and the chemistry-dependent
-    features check that rather than sniffing the values. Renaming the column
-    would have been tidier and would have invalidated every model already saved.
+    The key column keeps the name `ligand_smiles` whatever composes it - one
+    structure's canonical SMILES, an identifier, or the joined inputs of a
+    reaction - because every saved model, cache entry and run folder on disk
+    reads it. What it is made of travels beside it as `report["key"]`, and the
+    chemistry-dependent features check that rather than sniffing the values.
+    Renaming the column would have been tidier and would have invalidated
+    every model already saved.
     """
-    lig = mapping["ligand"]
-    # NOT `kind`: a few lines below, `for kind in OUTCOME_KINDS` rebinds that
-    # name, so reading it after the loop gave "yield".
-    id_kind = identity.clean_kind(identity_kind)
-    out = pd.DataFrame(index=df.index)
-    out["ligand_input"] = df[lig].astype("object")
-    # `identity.key` and not a local normalisation: the descriptor store computes
-    # its join key with the same function, and two normalisations differing by a
-    # strip() would join to nothing and present as "every ligand is missing".
-    out["ligand_smiles"] = [identity.key(v, id_kind) for v in out["ligand_input"]]
-    if mapping.get("ligand_name"):
-        out["ligand_name"] = df[mapping["ligand_name"]].astype("object")
+    columns = annotations_for(df.columns, mapping, identity_kind)
+    keys, krep = reaction_keys(df, columns)
+    desc = krep["key"]
+    id_kind = desc["identity_kind"]
 
-    report = {"rows_in": int(len(df)), "replicate_policy": replicate_policy}
-    for kind in OUTCOME_KINDS:
-        if mapping.get(kind):
-            out[kind] = pd.to_numeric(df[mapping[kind]], errors="coerce")
-    # Copied straight through under its own name. Note what is deliberately NOT
-    # done: no ΔΔG‡ is derived from it. `ee` is a bounded percentage and the
-    # transform is written for that; a barrier in kcal/mol or a rate constant is
-    # already the quantity the descriptors act on.
-    if mapping.get(GENERIC_OUTCOME):
-        out[GENERIC_OUTCOME] = pd.to_numeric(
-            df[mapping[GENERIC_OUTCOME]], errors="coerce")
-        report["generic_outcome_column"] = mapping[GENERIC_OUTCOME]
-    for col in (mapping.get("reference", []) + mapping.get("notes", [])
-                + mapping.get("group", [])):
-        if col in df.columns:
-            out[col] = df[col]
-    for col in mapping.get("keep_numeric", []):
-        if col in df.columns:
-            out[col] = pd.to_numeric(df[col], errors="coerce")
-    # Descriptors that are already in the spreadsheet. Carried through under
-    # their own name so `features.matrix_from_table` can read them off the tidy
-    # table - `keep_numeric` reached `clean.csv` and was never seen by the matrix
-    # builder, which is why "my descriptors are in my file" was impossible.
-    for col in mapping.get("descriptor_columns", []):
-        if col in df.columns and col not in out.columns:
-            out[col] = pd.to_numeric(df[col], errors="coerce")
-    # Columns with a per-column encoder. Only the `numeric` ones are coerced:
-    # running `to_numeric` over a `solvent` column would turn it into NaN, and
-    # the one-hot encoder that is meant to read it would then see nothing. The
-    # rest are copied untouched, like reference/notes/group, so `clean.csv`
-    # keeps the raw value - which is also what leave-one-group-out needs.
-    for col, spec in (mapping.get("column_encoders") or {}).items():
-        if col not in df.columns or col in out.columns:
+    # Columns are collected in a dict and made into a frame once at the end:
+    # a 500-column BUNNY sheet added one column at a time fragments the frame
+    # and pandas warns on every insert, which read as a crash in the server log.
+    out: dict = {}
+    # The raw value the key was made from. For a reaction there is no one cell,
+    # so the composed key stands in: it is readable ("CCO | DMSO | 80").
+    if desc["kind"] in ("id", "smiles", "name"):
+        out["ligand_input"] = df[desc["columns"][0]].astype("object")
+    else:
+        out["ligand_input"] = keys.astype("object")
+    out["ligand_smiles"] = keys
+    names = [c for c, a in columns.items() if a["role"] == "name"]
+    if names:
+        out["ligand_name"] = df[names[0]].astype("object")
+
+    report: dict = {"rows_in": int(len(df)), "replicate_policy": replicate_policy,
+                    "key": desc, "columns": columns, "label_columns": {}}
+
+    # -- labels. ee and yield keep their reserved names; every other label is
+    # kept under its own, and nothing is derived from it (the ee transform is
+    # written for a bounded percentage; a barrier in kcal/mol is already the
+    # quantity the descriptors act on).
+    labels = [(c, a["kind"]) for c, a in columns.items() if a["role"] == "label"]
+    written: set = set()
+    for col, kind in labels:
+        target = kind if kind in OUTCOME_KINDS else col
+        if target in report["label_columns"]:
+            raise ValueError(
+                f"Two columns are annotated as '{kind}' "
+                f"({report['label_columns'][target]['column']} and {col}). "
+                f"Only one can be; mark the other as 'other' or ignore it.")
+        if kind == "other" and col in RESERVED_COLUMNS:
+            raise ValueError(
+                f"'{col}' cannot be a label under its own name: the tidy table "
+                f"uses that name for itself. Rename the column, or annotate it "
+                f"as 'ee' or 'yield' if that is what it is.")
+        out[target] = pd.to_numeric(df[col], errors="coerce")
+        report["label_columns"][target] = {"kind": kind, "column": col}
+        written.add(col)
+    others = [t for t, v in report["label_columns"].items() if v["kind"] == "other"]
+    if others:
+        report["generic_outcome_columns"] = others
+        report["generic_outcome_column"] = others[0]        # older readers
+
+    # -- every other column, under its own name. Untouched so `clean.csv` keeps
+    # the raw value - a one-hot `solvent`, a leave-one-group-out `batch` - and
+    # coerced only where the annotation says the column IS a number.
+    renamed: dict = {}
+    for col in df.columns:
+        if col in written or col in names:
             continue
-        kind = (spec or {}).get("encoder") if isinstance(spec, dict) else spec
-        if kind in (None, "", "numeric"):
-            out[col] = pd.to_numeric(df[col], errors="coerce")
-        elif kind != "drop":
-            out[col] = df[col]
+        target = col
+        if col in RESERVED_COLUMNS or col in out:
+            target = f"{col}_in_file"
+            renamed[col] = target
+        a = columns[col]
+        if a["role"] in ("input", "descriptor") and a.get("identity") == "numeric":
+            out[target] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            out[target] = df[col]
+    report["columns_renamed_in_file"] = renamed
+    if "ddg" in renamed:
+        report["ddg_column_renamed"] = (
+            "A column in your file was already called 'ddg'. It has been kept "
+            "as 'ddg_in_file' and is not modelled; the 'ddg' this app models is "
+            "computed from your ee column with the full-precision gas constant. "
+            "See ingest.DERIVED_OUTCOMES.")
 
     out["source_row"] = [i + 2 for i in range(len(df))]
+    out = pd.DataFrame(out, index=df.index)
     dropped = out["ligand_smiles"].isna()
-    # Under `name` an unusable cell is a blank one, not an unreadable structure -
-    # reporting "invalid SMILES" for an empty identifier names the wrong cause and
-    # sends the user looking for a chemistry problem they do not have. Both keys
-    # are written so an older reader still finds the one it expects.
     report["identity_kind"] = id_kind
     report["identity"] = identity.describe(id_kind)
     report["rows_dropped_invalid_smiles"] = int(dropped.sum())
     report["rows_dropped_unusable_key"] = int(dropped.sum())
+    report["rows_dropped_by_column"] = krep["rows_dropped_by_column"]
+    report["rows_all_inputs_blank"] = krep["rows_all_inputs_blank"]
+    report["values_not_structures_by_column"] = krep["values_not_structures_by_column"]
     report["rows_dropped_reason"] = (
-        "unreadable SMILES" if id_kind == "smiles" else "blank identifier")
+        "unreadable SMILES" if desc["kind"] == "smiles"
+        else "blank identifier" if desc["kind"] in ("id", "name")
+        else "an unreadable structure, or every input blank")
     if id_kind == "name":
         # Case folding is the one normalisation that can merge labels a chemist
         # meant to keep apart, and the symptom is a replicate count nobody asked
@@ -711,15 +1147,16 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
         report["identity_collisions"] = identity.collisions(
             out["ligand_input"].tolist(), id_kind)
     out = out[~dropped].copy()
+    report["replicates"] = krep["replicates"]
 
-    numeric = [k for k in (*OUTCOME_KINDS, GENERIC_OUTCOME) if k in out.columns]
+    numeric = [t for t in report["label_columns"] if t in out.columns]
     if replicate_policy in ("mean", "median") and numeric:
         agg = {c: (replicate_policy if c in numeric else "first")
                for c in out.columns if c != "ligand_smiles"}
-        agg["n_replicates"] = "size"
         out["n_replicates"] = 1
         grouped = out.groupby("ligand_smiles", as_index=False, sort=False).agg(
-            {**{c: agg[c] for c in out.columns if c not in ("ligand_smiles", "n_replicates")},
+            {**{c: agg[c] for c in out.columns
+                if c not in ("ligand_smiles", "n_replicates")},
              "n_replicates": "size"})
         report["rows_merged_as_replicates"] = int(len(out) - len(grouped))
         out = grouped
@@ -739,18 +1176,10 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
     # first and averaging ΔΔG‡ would average a non-linear function of the
     # measurement and give a different number with no experimental meaning.
     if "ee" in out.columns:
-        # A reference/notes/numeric column the user carried through may itself be
-        # called `ddg`. Renaming it is the safe direction: overwriting it would
-        # silently replace their numbers with ours under the same heading, and
-        # dropping it would lose data they asked to keep.
-        if "ddg" in out.columns:
-            out = out.rename(columns={"ddg": "ddg_in_file"})
-            report["ddg_column_renamed"] = (
-                "A column in your file was already called 'ddg'. It has been kept "
-                "as 'ddg_in_file' and is not modelled; the 'ddg' this app models "
-                "is computed from your ee column with the full-precision gas "
-                "constant. See ingest.DERIVED_OUTCOMES.")
-        conv = thermo.convert_column(out["ee"].tolist())
+        conv = thermo.convert_column(
+            out["ee"].tolist(),
+            temperature_k=(float(temperature_k) if temperature_k is not None
+                           else thermo.DEFAULT_TEMPERATURE_K))
         out["ddg"] = pd.to_numeric(pd.Series(conv["ddg_kcal"], index=out.index),
                                    errors="coerce")
         report["ddg_conversion"] = {
