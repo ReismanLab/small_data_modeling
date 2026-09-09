@@ -1,29 +1,39 @@
-# N,N-ligand correlation workbench
+# Reaction correlation workbench
 
-> **Status: mid-refactor.** The modelling engine is being handed to
-> [ROBERT](https://robert.readthedocs.io) while this project keeps what has no
-> equivalent elsewhere — descriptor-library management, ΔΔG‡ handling,
-> stereochemical integrity checks, chemically meaningful splits, and reporting
-> experimental noise as a ceiling on model quality. See [PLAN.md](PLAN.md) for
-> what is done and what is next, and [REFERENCES.md](REFERENCES.md) for
-> everything this depends on and how to cite it.
->
-> New modules (`thermo`, `stereo`, `names`, `replicates`, `splits`,
-> `sparse_mlr`, `baselines`, `robert_io`) are tested: `python tests/test_layer.py`.
-> The older engine (`modeling`, `workflows`, `validity`) still runs but is
-> scheduled for deletion during milestone M1.
+Drop a table of reactions on a browser page - one row per reaction, with the
+ligand, the substrate, the solvent, whatever was varied, and what was measured -
+say what each column is, choose descriptor databases and workflows, and get back
+models you can defend. Every number carries a complete record of how it was
+made: the file hash, the database versions, the code version, every parameter of
+every step.
 
+It was built to validate and extend the **BUNNY** N,N-bidentate ligand descriptor
+library (Gutiérrez-Valencia, Schleinitz, Wild et al., *ACS Catal.* **2026**,
+[10.1021/acscatal.6c02585](https://doi.org/10.1021/acscatal.6c02585)), and it
+stands on other people's work throughout: the **ROBERT** package for the
+machine-learning protocol it follows, the **Sigman group's** modelling code for
+the stepwise MLR search, the **COBRA** application for the few-entry benchmark
+battery, the **Open Reaction Database**, and the reaction fingerprints of the
+Reymond and Schwaller groups. All of them are listed, with what each was used
+for, in [the references section below](#references-and-acknowledgements) and
+in full in [REFERENCES.md](REFERENCES.md).
 
-Drop a table of ligands with yields and ee values on a browser page, choose
-which descriptor databases and workflows to use, and get back models you can
-defend — each one carrying a complete record of how it was made.
+> **Status.** The modelling engine in use is this project's own
+> (`workflows.py`, `modeling.py`, `sparse_mlr.py`, `validity.py`, `cobra.py`).
+> The plan in [PLAN.md](PLAN.md) hands the generic parts to
+> [ROBERT](https://robert.readthedocs.io); `backend/robert_io.py` writes ROBERT's
+> input files and reads its output, but **ROBERT has not yet been invoked by the
+> app**. What is tested is in `tests/test_layer.py` (214 tests, each one
+> confirmed to fail when the fix it guards is reverted - see
+> [VERIFY.md](VERIFY.md)). What is known to be unfinished is listed in
+> [CLAUDE.md](CLAUDE.md) under *Known limits*.
 
 ## Running it
 
 You need Python 3.11 or newer and nothing else. The first run builds a virtual
 environment in `.venv/` and installs everything into it.
 
-**Any platform — macOS, Linux, Windows:**
+**Any platform - macOS, Linux, Windows:**
 
 ```bash
 python run.py
@@ -45,17 +55,22 @@ python run.py --port 8011
 ```
 
 > On Windows, use `python run.py`. `run.sh` is a bash script and it hard-codes
-> `.venv/bin/python`, which on Windows is `.venv\Scripts\python.exe` — `run.py`
+> `.venv/bin/python`, which on Windows is `.venv\Scripts\python.exe` - `run.py`
 > branches on the platform, so it is the one entry point that works everywhere.
 > If `python` is not on your PATH, try `py run.py`.
 
+Two things are optional and installed separately, because they are large:
+`pip install robert` for the ROBERT handoff, and
+`pip install torch transformers rxnfp` for the learned reaction fingerprint. The
+app runs without either and says what is missing when you ask for it.
+
 ### Running the other scripts
 
-The commands below are written with the virtual environment's interpreter
-spelled out, because the bare `python` on a machine with conda or several
-Pythons installed is usually **not** the one `run.py` created — and this project
-pins `scikit-learn` and `pandas` deliberately, so the wrong interpreter will not
-reproduce a published coefficient.
+The commands below spell out the virtual environment's interpreter, because the
+bare `python` on a machine with conda or several Pythons installed is usually
+**not** the one `run.py` created - and this project pins `scikit-learn` and
+`pandas` deliberately, so the wrong interpreter will not reproduce a published
+coefficient.
 
 | | macOS / Linux | Windows |
 |---|---|---|
@@ -65,9 +80,7 @@ reproduce a published coefficient.
 | descriptor status | `./.venv/bin/python descriptors.py status --verify` | `.venv\Scripts\python descriptors.py status --verify` |
 
 Everywhere else in this repository's documentation you will see
-`./.venv/bin/python`; on Windows substitute `.venv\Scripts\python`. Forward
-slashes work in the Python arguments themselves, so only the interpreter path
-differs.
+`./.venv/bin/python`; on Windows substitute `.venv\Scripts\python`.
 
 No descriptor databases yet? Generate synthetic ones and a messy demo table:
 
@@ -77,9 +90,10 @@ No descriptor databases yet? Generate synthetic ones and a messy demo table:
 ```
 
 `selftest.py` is the fastest way to confirm an install is healthy. It checks
-that a planted correlation is recovered, that the manifest records every step,
-that plots render, that a saved model can screen new ligands, and that a
-repeated run comes back from cache with identical numbers.
+that a planted correlation is recovered (CV R² 0.7794, the same number every
+time), that the manifest records every step, that plots render, that a saved
+model can screen new molecules, and that a repeated run comes back from cache
+with identical numbers.
 
 ## What happens, in order
 
@@ -87,98 +101,110 @@ Seven tabs: **Data**, **Descriptors**, **Workflows**, **Run**, **Results**,
 **Screening**, **Library**. The first five are the stages of a run; the last two
 are places you come back to.
 
-0. **Name the project.** Given at upload and carried into every run made from
-   that file, so the library lists what a run was *for* rather than an id like
-   `run-20260827-150641`. Renameable at any time; the id remains the key
-   underneath, so two projects may safely share a name.
-1. **Your table.** Excel or CSV. Column roles are detected by content, not just
-   by name — the ligand column is the one whose values actually parse as
-   structures. Anything wrong becomes a numbered warning with the spreadsheet
-   rows involved and what to do about it. Errors block; warnings do not. A file
-   with ligands and no outcomes is accepted and routed to virtual screening.
-2. **Descriptors.** Pick one or more databases. They can live here or on a
-   synced group folder — see [data/features/README.md](data/features/README.md)
-   for the two layouts and how to connect one. Coverage is checked ligand by
-   ligand, distinguishing ligands that are *absent* from the database (they need
-   calculating) from ligands that are merely *missing a descriptor added later*
-   (only that column needs computing). Either way you can drop them, or write a
-   job specification that restates the exact protocol from the database's own
-   metadata so newly computed rows stay comparable with the old ones.
-3. **Workflows.** Choose splitting strategies, preprocessing recipes and
-   descriptor-selection methods. Every combination you tick becomes a separate
-   workflow, and all of them are compared. Defaults are pre-ticked.
+1. **Name your project.** Leave it blank and the filename is used; rename it
+   at any time. The name is what the library lists a run under; the file's own
+   hash is the identity underneath, so two projects may safely share a name.
 
-   If your table has an ee column, ΔΔG‡ is derived from it and becomes the
-   default outcome — with the question put explicitly, because it is a change to
-   what you are modelling. ΔΔG‡ is the free-energy difference the descriptors act
-   on and is roughly linear in them; ee is a bounded ratio that compresses
-   exactly the interesting end. Selection methods include the Sigman-style
-   **bidirectional stepwise MVLR** search, which reports the top ten comparable
-   models rather than one: a descriptor appearing in most of them is a finding,
-   one appearing in a single model is a coincidence.
-4. **Search.** Each workflow is fitted with every chosen model family across its
-   hyperparameter grid. Selection is made on cross-validation inside the
-   training set; the hold-out set is scored once and never used to choose.
-5. **Refinement.** The best models are fine-tuned by swapping each retained
-   descriptor for other members of its group, keeping a swap only when
-   cross-validation improves. This is where a statistically convenient
-   descriptor gets replaced by the physically meaningful one.
-6. **Statistical validity.** The outcome is shuffled and the whole descriptor
-   search repeated, many times, giving a p-value that accounts for the search
-   itself. That, the external R², and the ligands-per-descriptor ratio are
-   checked against thresholds you can see and change. Models are labelled
-   *pass*, *untested*, *borderline* or *fail*, and a model that nobody tested
-   against chance is never ranked above one that was tested and passed.
-6b. **The COBRA battery.** Twelve metrics that ask a different question from
-   everything above: leave-one-ligand-out Q², COBRA's scaled form of
-   y-scrambling, bootstrap stability of the predictions *and* of the
-   coefficients, the error when the **best** few ligands are held out, and a
-   simulated optimisation campaign scored by precision and recall. The last two
-   are the ones a catalyst optimisation actually asks and a random hold-out
-   cannot. It runs on every kept model by default and can be started per model
-   from the results table afterwards, which is usually the better trade — the
-   estimate screen prices it either way.
-7. **Results.** A table, one row per kept model: the model, its selection and
-   preprocessing, the descriptors chosen, cross-validated R², both hold-out
-   statistics, CV RMSE, p vs chance, the verdict, and the COBRA metrics.
-   **detail ↗** opens one model on its own page in a new tab — the equation, the
-   checks, the plots, the descriptor swaps and the full battery — so the table
-   stays open beside it. Any stage of any past run can also be replotted: the
-   data as given, how it was split, which descriptors scored well, every
-   candidate model, parity and residuals, the permutation null, the descriptor
-   swaps, the COBRA radar.
+2. **Load the data.** Either upload an Excel or CSV table (the header row is
+   detected, and can be overridden), or paste an **Open Reaction Database**
+   dataset id and the app downloads it and flattens it into a table - one column
+   per input role, the solvent pooled from every role, one column per
+   measurement, with a report of every choice it made.
+
+3. **Say what each column is.** Every column starts *ignored*; a one-click
+   suggestion fills in what detection found, and you correct it. A column is a
+   **label** (ee, yield, or anything else under its own name), the **reaction
+   id**, a **reaction input** (reactant, reagent, catalyst, solvent, product,
+   condition - each read as a structure, a name or a number), a **descriptor**
+   already in the file, a **name or code** used only as a caption, or ignored.
+   The row key follows: the id if you gave one, else the combination of the
+   inputs - and with one structure column that is its canonical SMILES, so a
+   ligand table behaves exactly as a ligand table should. Rows with identical
+   inputs are replicates; the app tells you how many reactions were measured
+   more than once and asks whether to average them or keep every row grouped.
+   Anything wrong becomes a numbered warning with the spreadsheet rows involved
+   and what to do about it. Errors block; warnings do not.
+
+4. **Descriptors.** Pick one or more databases. They can live here, on a synced
+   group folder (see [data/features/README.md](data/features/README.md)), or be
+   **downloaded** from the MolSSI Descriptor Libraries, where seventeen
+   published libraries are catalogued with their real download URLs. Coverage is
+   checked molecule by molecule, distinguishing molecules *absent* from a
+   database from those *missing one descriptor*; enantiomers are folded onto the
+   library's stored configuration, and the 48 handedness-dependent descriptors
+   are withheld rather than mislabelled. An optional **first pass** removes
+   near-constant and near-duplicate descriptors before any modelling, with the
+   descriptor-count curve drawn so the correlation threshold is a choice rather
+   than a convention - click the curve to set it.
+
+   How the reaction is represented follows the annotations: each input can have
+   its own encoder (a database lookup by structure, one-hot or ordinal for a
+   category, numeric for a condition), or the whole reaction can become a
+   **DRFP** or **rxnfp** fingerprint built from the structure columns, with the
+   conditions kept as numbers beside it.
+
+5. **Workflows.** If your table has an ee column, ΔΔG‡ is derived from it at a
+   temperature you can set and becomes the default outcome, with the question
+   put explicitly. Then checklists, each with the reasoning behind an ⓘ:
+
+   - **Train / test splitting** - random, y-equidistant (the BUNNY protocol),
+     binned-by-outcome, scaffold, cluster, Kennard-Stone, leave-one-group-out,
+     or no hold-out; one hold-out fraction for the run, with each split
+     recording the fraction it actually achieved. Every split moves whole
+     molecules or whole reactions together.
+   - **Preprocessing** - five recipes; scaling is fitted on training rows only,
+     and a model that needs scaling is refused with the one recipe that skips it.
+   - **Descriptor selection** - top-k by correlation, forward BIC, LASSO,
+     random-forest importance, mutual information, the Sigman-style
+     **bidirectional stepwise MVLR** search (leave-one-out Q² in closed form,
+     intra-model R² ≤ 0.5), or a **chemist's choice** of named descriptors with
+     the pruned near-duplicates of each offered as alternatives. Selection is
+     refitted inside every cross-validation fold, and the descriptor count is
+     capped at one per three training rows.
+   - **Model families** - MVLR, ridge, LASSO, elastic net, PLS, random forest,
+     gradient boosting, Gaussian process, SVR, k-nearest neighbours.
+   - **Refinement and validity** - swap each retained descriptor for the
+     near-duplicate that preprocessing pruned, y-randomisation, the COBRA
+     battery, and how many models to keep per workflow.
+
+   The inner train/validation protocol is chosen from the molecule count
+   (leave-one-out below 16, otherwise 5-fold repeated five times) and stated
+   before the run. Every combination you tick becomes a separate workflow, all
+   of them compared, and the estimate screen prices the run stage by stage.
+
+6. **Run.** Each workflow is fitted with every chosen model family across its
+   hyperparameter grid. Selection and preprocessing are refitted inside every
+   fold; the hold-out set is scored once and never used to choose. The best
+   models per workflow are refined by descriptor swapping, tested against a
+   shuffled outcome with the whole search repeated, and put through the COBRA
+   battery: leave-one-molecule-out Q², scaled y-scrambling, bootstrap stability
+   of predictions and coefficients, the error when the *best* few are held out,
+   and a simulated optimisation campaign scored by precision and recall.
+
+7. **Results.** A leaderboard with one row per kept model - one per
+   architecture and descriptor set, the other hyperparameters recorded on it -
+   showing cross-validated R² and RMSE, both hold-out statistics, p against
+   chance, the verdict (*pass*, *untested*, *borderline*, *fail*; an untested
+   model never ranks above a tested pass) and the COBRA metrics. **detail ↗**
+   opens one model on its own page: the equation, captioned by estimator so a
+   ridge equation is not read as least squares; every descriptor clickable to
+   its distribution across the molecules and the library's own record of how it
+   was computed; collinearity as pairwise R² and VIF; the plots; the swaps; the
+   battery. Tests that were skipped for cost can be run per model afterwards.
+   The split is drawn once per distinct partition, molecule on hover.
+
 8. **Keeping a model.** Saving writes the fitted estimator, the fitted
-   preprocessing, and a metadata file naming the run, the dataset hash, the
-   database file hashes, the code version and the environment. A saved model
-   can then score the virtual space — every ligand in your databases that is
-   not in your table — flagging any prediction that extrapolates beyond the
-   training range, and warning you if a database has changed since.
-9. **Screening.** Its own tab, and it starts from the data rather than from a
-   list of saved models. Choose the file the models were fitted on — identified
-   by its own contents, so the same spreadsheet uploaded twice under two project
-   names is one origin — then the descriptor databases and the outcome. You get
-   an exhaustive, sortable table of *every* model ever kept on that data, saved
-   or not, with the columns from the results board plus the train/test split each
-   one was judged on; click a heading to sort, click again to reverse. Tick the
-   ones you want and screen the whole library with them: a prediction column per
-   model, plus the mean, how many models produced a value, and the spread between
-   them — a large spread on a high mean is a ligand worth measuring precisely
-   because the models cannot agree about it. A model that was never saved is
-   refitted from its run and gives the identical prediction. Models predicting
-   different outcomes are refused rather than merged, and the outcome filter
-   catches that before you have ticked anything. Every column sorts, including
-   each model's own prediction column, the mean and the spread; the table shows
-   the hyperparameters, the replicate policy and the code fingerprint of each run,
-   because two rows that look identical in the other columns can score very
-   differently on one of those. Alongside it, one 2D map over every descriptor the
-   chosen models use between them, with the measured and predicted distributions
-   beside it — which is how you notice a linear model predicting a selectivity no
-   chemistry supports. Alongside it, an interactive 2D map of the ligand space
-   coloured by the predicted outcome, with the ligands you have already measured
-   drawn as outlined squares at their measured value on the same scale — so a
-   bright point far from every square is both the most interesting candidate and
-   the one the model is extrapolating hardest to. One map per model, because the
-   axes are a projection of that model's own descriptors.
+   preprocessing and a metadata file naming the run, the dataset hash, the
+   database file hashes, the code version and the environment.
+
+9. **Screening.** Starts from the data: choose the file the models were fitted
+   on, the databases and the outcome, and get an exhaustive sortable table of
+   *every* model ever kept on that data, saved or not. Tick some and screen the
+   whole library: a prediction per model, the mean, the spread, an Excel export
+   with the provenance beside it, and one 2D map of the molecule space per model
+   with the measured molecules drawn as outlined squares on the same colour
+   scale. Under ee or ΔΔG‡ the map keeps the most *selective* candidates in
+   either direction, not the most positive.
 
 ## A database that keeps growing
 
@@ -186,12 +212,7 @@ A descriptor database you keep adding to is stored as **append-only batches**:
 files written once and never touched again, listed in an `index.json` that
 records each one's hash. Adding descriptors only ever adds a file, so a synced
 folder cannot produce a write conflict; a version is "batches 1..n", and a saved
-model pins the batch hashes it used. Months later the app can still tell you
-*"four batches were added since; this model's own data is intact"* rather than
-just *"the file changed"*.
-
-Manage it with buttons (**Descriptors → Connect a database stored elsewhere**,
-then **Add new descriptors**) or from the command line:
+model pins the batch hashes it used.
 
 ```bash
 python descriptors.py init ~/path/to/NiH2 --label "Ni(H)2 complex" --method DFT …
@@ -200,9 +221,8 @@ python descriptors.py add NiH2 new_rows.csv --note "September run"
 python descriptors.py status NiH2 --verify
 ```
 
-Full details, including the exact paths to paste for Google Drive, Box,
-SharePoint and Dropbox — and the one sync setting you must change — are in
-[data/features/README.md](data/features/README.md).
+Full details, including the paths to paste for Google Drive, Box, SharePoint
+and Dropbox, are in [data/features/README.md](data/features/README.md).
 
 ## Traceability
 
@@ -218,76 +238,168 @@ plots/            whatever you asked to look at
 ```
 
 Nothing is computed without a record, and nothing is recorded without its
-inputs identified by hash. If two runs disagree, comparing their manifests tells
-you why.
+inputs identified by hash. Every step is also cached on the hash of its name,
+code version, parameters and inputs, so re-running something unchanged comes
+straight back and changing one setting recomputes only what depends on it.
 
-## Cache
+## Benchmarks
 
-Every step is keyed by the hash of its own name, the code version, its
-parameters and its inputs. Change one setting and only what depends on it is
-recomputed; re-run something unchanged and the stored result comes straight
-back. Clearing the cache (Library tab) only ever costs time.
+`data/benchmarks/` holds a manifest of thirty published datasets from four
+papers (Dalmau, Sigman & Alegre-Requena, *Chem. Sci.* 2025; Dalmau &
+Alegre-Requena, *WIREs* 2024; Haas, Kalyani & Sigman, *Sci. Adv.* 2025; Dalmau,
+García-Abellán & Alegre-Requena, *ACS Catal.* 2026), the models their authors
+reported, and a reproduction plan comparing this app's protocol with theirs and
+with ROBERT's. The Lau/Doyle *JACS* 2021 set reproduces: adjusted R² 0.74
+published, 0.7435 here. See [data/benchmarks/REPRODUCTION.md](data/benchmarks/REPRODUCTION.md).
 
 ## Layout
 
 ```
 backend/
-  paths.py        every path in one place
-  provenance.py   hashing, manifests, code and environment fingerprints
-  cache.py        content-addressed step cache
-  chem.py         SMILES canonicalisation and scaffolds (RDKit optional)
-  ingest.py       reading tables, detecting columns, warnings
-  thermo.py       ee to ΔΔG‡: temperature, sign convention, the 100% ee ceiling
-  stereo.py       mirror-image test: achirality and enantiomer pairs
-  names.py        reversible name sanitisation, and swap groups from BUNNY's axes
-  replicates.py   pooled σ, the error floor, and R²_max
-  splits.py       train/test splits, all grouped by ligand
-  sparse_mlr.py   bidirectional stepwise MLR (the interpretable published kind)
-  baselines.py    Morgan, ligand-class and mean baselines
-  robert_io.py    handoff to and from ROBERT
-  features.py     descriptor databases, coverage, calculation requests
-  featurestore.py append-only batch stores, for a database that grows
-  workflows.py    splitting / preprocessing / selection registries
-  modeling.py     model zoo and single-candidate evaluation
-  metrics.py      scoring, in numpy
-  refine.py       descriptor swapping within groups
-  validity.py     y-randomisation and the thresholds
-  runtime.py      measured time estimates
-  pipeline.py     the orchestrator
-  plots.py        retrospective figures
-  sessions.py     one uploaded table and its decisions
-  store.py        saving models, and reusing them
-  main.py         HTTP layer, thin
+  paths.py            every path in one place
+  provenance.py       hashing, manifests, code and environment fingerprints
+  cache.py            content-addressed step cache
+  chem.py             SMILES canonicalisation, Bemis-Murcko scaffolds (RDKit)
+  identity.py         how a row is keyed: structure, name, id or reaction
+  ingest.py           reading tables, column annotation, the row key, warnings
+  ord_import.py       Open Reaction Database datasets flattened into tables
+  matching.py         why a molecule was not found: stereo, tautomer, salt
+  stereo.py           mirror-image test: achirality and enantiomer pairs
+  thermo.py           ee to ΔΔG‡: temperature, sign convention, the 100% ceiling
+  names.py            reversible name sanitisation, swap groups from BUNNY's axes
+  replicates.py       pooled σ, the error floor, and R²_max
+  features.py         descriptor databases, coverage, enantiomer folding
+  featurestore.py     append-only batch stores, for a database that grows
+  remote_libraries.py the MolSSI descriptor libraries that can be downloaded
+  encoders.py         per-column representation: numeric, library, one-hot, ordinal
+  rxn_fingerprints.py whole-reaction fingerprints: DRFP and rxnfp
+  prefilter.py        the unsupervised first pass and its descriptor-count curve
+  workflows.py        splitting / preprocessing / selection registries
+  splits.py           standalone splits: Kennard-Stone, leave-one-class-out
+  modeling.py         model zoo, grouped inner cross-validation
+  sparse_mlr.py       bidirectional stepwise MLR (Sigman protocol, reimplemented)
+  metrics.py          scoring, in numpy
+  refine.py           descriptor swapping among the pruned near-duplicates
+  validity.py         y-randomisation and the verdict thresholds
+  cobra.py            the COBRA battery (Cao & Cavallo, reimplemented)
+  collinearity.py     pairwise R² and VIF inside a finished model
+  baselines.py        Morgan, ligand-class and mean baselines
+  robert_io.py        handoff files to and from ROBERT (not yet invoked)
+  runtime.py          measured time estimates
+  pipeline.py         the orchestrator
+  plots.py            static figures
+  interactive.py      Bokeh plots: parity, split, projection, descriptor, curve
+  depict.py           structure drawings as SVG
+  catalogue.py        which models exist, and which data each came from
+  store.py            saving models, and reusing them for screening
+  export.py           Excel export with provenance beside the predictions
+  sessions.py         one uploaded table and its decisions
+  main.py             HTTP layer
 frontend/
-  index.html      loads React from a CDN - no build step
-  app.jsx         the whole interface
+  index.html          loads React and Babel from a CDN - no build step
+  app.jsx             the whole interface
   app.css
 data/
-  features/       your descriptor databases, or pointers to them
-                  (see data/features/README.md)
-  sessions/       uploaded tables and their column decisions
-  runs/           manifests, results, artifacts, plots
-  saved_models/   kept models with full metadata
-  cache/          content-addressed step cache
-  calculation_requests/  job specs for missing descriptors
+  features/           descriptor databases, or pointers to them
+  sessions/           uploaded tables and their column decisions
+  runs/               manifests, results, artifacts, plots
+  saved_models/       kept models with full metadata
+  benchmarks/         published datasets and the reproduction plan
+  cache/              content-addressed step cache
 ```
 
-## Adding to it
-
-A new split strategy, preprocessing recipe, selection method or model family is
-one entry in the relevant registry dict plus a branch in its function. The
-interface reads the registries and redraws itself, so nothing in the front end
-needs touching.
+A new split, recipe, selector, model family or encoder is one entry in the
+relevant registry dict plus a branch in its function; the interface reads the
+registries and redraws itself.
 
 ## Notes and limits
 
-- Everything runs on this machine. Cluster submission is deliberately not
-  implemented; the time estimator is where it would plug in.
-- RDKit is optional but strongly recommended — without it, ligands are matched
-  as raw text rather than as canonical structures, and scaffold splitting stops
-  working. The interface says so in its header when RDKit is missing.
-- The front end fetches React from a CDN, so the very first page load needs
-  internet. After that it is cached by the browser.
-- Model families are chosen for datasets of tens to a few hundred ligands.
-  With fewer than ~20 ligands, expect *borderline* and *fail* verdicts, and
-  treat any model as a hypothesis rather than a predictor.
+- Everything runs on this machine. Cluster submission is not implemented.
+- RDKit is required for structures. Without it, molecules are matched as text
+  and the scaffold split, enantiomer folding and drawings stop working; the
+  header says so.
+- The front end fetches React, Babel and Bokeh from CDNs, so the first page
+  load needs internet.
+- A model fitted on a **reaction** representation (several inputs, or a
+  fingerprint) cannot yet be screened: screening candidates are the descriptor
+  libraries' molecules. A molecule-keyed model screens as before.
+- ROBERT is not invoked; the y-randomisation and COBRA tests are this project's
+  own implementations of published procedures.
+- Model families are chosen for datasets of tens of molecules. With fewer than
+  ~20, expect *borderline* and *fail* verdicts and treat any model as a
+  hypothesis.
+
+## References and acknowledgements
+
+This tool is a layer around other people's work. If you publish anything made
+with it, cite the components you exercised. [REFERENCES.md](REFERENCES.md) has
+the full list with where each is used in the code; these are the ones that
+shaped the app.
+
+**The chemistry and the data it was built for**
+
+- **BUNNY** - Gutiérrez-Valencia, N. E.; Schleinitz, J.; Wild, T. H.; et al.
+  *ACS Catal.* **2026**, [10.1021/acscatal.6c02585](https://doi.org/10.1021/acscatal.6c02585);
+  descriptor files on Zenodo, [10.5281/zenodo.19224101](https://doi.org/10.5281/zenodo.19224101)
+  (CC-BY-4.0). The libraries, the ΔΔG‡ conventions, the N1/N2 assignment, the
+  descriptor naming axes that give swap groups, the y-equidistant split and the
+  evaluation protocol of its SI.
+- **Open Reaction Database** - Kearnes, S. M.; Maser, M. R.; Wleklinski, M.;
+  et al. *J. Am. Chem. Soc.* **2021**, *143*, 18820,
+  [10.1021/jacs.1c09820](https://doi.org/10.1021/jacs.1c09820); schema and data
+  at [open-reaction-database.org](https://open-reaction-database.org)
+  (`ord-schema`, Apache-2.0). Imported by `ord_import.py`.
+- **MolSSI Descriptor Libraries** - [descriptor-libraries.molssi.org](https://descriptor-libraries.molssi.org),
+  the C-CAS collection of published descriptor libraries (kraken, amines,
+  acids, alkyl bromides, and thirteen more), downloadable from the Descriptors step. Each library
+  carries its own citation on its page; cite the one you use.
+
+**The modelling protocols followed**
+
+- **ROBERT** - Dalmau, D.; Alegre-Requena, J. V. *ROBERT: Bridging the Gap
+  between Machine Learning and Chemistry.* *WIREs Comput. Mol. Sci.* **2024**,
+  *14*, e1733, [10.1002/wcms.1733](https://doi.org/10.1002/wcms.1733); code and
+  docs at [robert.readthedocs.io](https://robert.readthedocs.io). Its
+  CURATE → GENERATE → VERIFY protocol - nested selection, y-shuffling, the
+  scoring of a model against chance - is what this app's own engine follows, and
+  its published benchmarks are the targets in `data/benchmarks/`.
+- **Sigman group modelling code** - [SigmanGroup/python-modeling](https://github.com/SigmanGroup/python-modeling)
+  (bidirectional stepwise MLR, `mlr_utils.py`, by LeSueur, Peters, Kingston,
+  Gensch and others), [SigmanGroup/BNNY](https://github.com/SigmanGroup/BNNY)
+  (the notebooks behind BUNNY's published models) and
+  [SigmanGroup/Multi-Threshold-Analysis-Public](https://github.com/SigmanGroup/Multi-Threshold-Analysis-Public).
+  `sparse_mlr.py` reimplements their stepwise protocol - leave-one-out Q² as the
+  criterion, a beam over candidate models, an intra-model R² limit of 0.5 -
+  independently: **no code was copied**, because `python-modeling` carries no
+  licence file.
+- **COBRA** - Cao, Z.; Poater, A.; Cavallo, L.; et al. *COBRA web application
+  to benchmark linear regression models for catalyst optimization with few-entry
+  datasets.* *Cell Rep. Phys. Sci.* **2024**, *5*, 102348,
+  [10.1016/j.xcrp.2024.102348](https://doi.org/10.1016/j.xcrp.2024.102348);
+  code at [AOCD-lab/cobra](https://github.com/AOCD-lab/cobra) (MIT). `cobra.py`
+  follows its five tests, reimplemented to run any estimator here and to group
+  by molecule.
+- **y-randomisation** - Rücker, C.; Rücker, G.; Meringer, M. *J. Chem. Inf.
+  Model.* **2007**, *47*, 2345.
+- **Kennard-Stone selection** - Kennard, R. W.; Stone, L. A. *Technometrics*
+  **1969**, *11*, 137.
+- **Bemis-Murcko scaffolds** - Bemis, G. W.; Murcko, M. A. *J. Med. Chem.*
+  **1996**, *39*, 2887, via RDKit; the scaffold split.
+
+**Reaction fingerprints**
+
+- **DRFP** - Probst, D.; Schwaller, P.; Reymond, J.-L. *Digital Discovery*
+  **2022**, *1*, 91, [10.1039/D1DD00006C](https://doi.org/10.1039/D1DD00006C)
+  (MIT, `pip install drfp`).
+- **rxnfp** - Schwaller, P.; Probst, D.; Vaucher, A. C.; et al. *Nat. Mach.
+  Intell.* **2021**, *3*, 144,
+  [10.1038/s42256-020-00284-w](https://doi.org/10.1038/s42256-020-00284-w).
+
+**Benchmark sources** - Dalmau, Sigman & Alegre-Requena, *Chem. Sci.* **2025**,
+*16*, 8555; Haas, Kalyani & Sigman, *Sci. Adv.* **2025**, *11*, eadt3013;
+Dalmau, García-Abellán & Alegre-Requena, *ACS Catal.* **2026**, *16*, 1; and the
+primary datasets they curate, listed in `data/benchmarks/sources.csv`.
+
+**Software** - scikit-learn (Pedregosa et al., *JMLR* 2011), RDKit
+([rdkit.org](https://www.rdkit.org)), NumPy, pandas, SciPy, matplotlib, Bokeh,
+FastAPI, React. Full citations in [REFERENCES.md](REFERENCES.md).
