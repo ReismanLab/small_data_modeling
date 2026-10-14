@@ -133,6 +133,7 @@ class FeatureSet:
         self.meta_path = self.root / "metadata.json"
         self.meta: dict = {}
         self.meta_error: str | None = None
+        self.meta_missing = False
         if self.source_error:
             self.meta_error = self.source_error
         elif not self.reachable:
@@ -146,7 +147,10 @@ class FeatureSet:
             except Exception as exc:
                 self.meta_error = f"metadata.json is not valid JSON: {exc}"
         else:
-            self.meta_error = "metadata.json is missing"
+            # Optional, not required: a bare table is a usable database. What is
+            # lost is provenance, which `metadata_problems` reports as a warning
+            # rather than refusing the file (see `_infer_meta`).
+            self.meta_missing = True
 
         self.data_path: Path | None = None
         if self.reachable and self.layout == "single-file":
@@ -158,8 +162,39 @@ class FeatureSet:
                          and p.name != "metadata.json"]
                 self.data_path = found[0] if found else None
 
+        if self.meta_missing and self.data_path is not None:
+            self._infer_meta()
         self.metadata_problems = check_metadata(self.meta)
+        if self.meta_missing:
+            self.metadata_problems.insert(0, "no metadata.json")
         self.load_report: dict = {}
+
+    def _infer_meta(self) -> None:
+        """Stand in for a missing metadata.json by reading the table itself.
+
+        Identity cannot be left to the default: a name-keyed file read as SMILES
+        reports every ligand unreadable. So the ligand column is the first
+        recognised SMILES header, else the first text column, and the mode is
+        `smiles` only if its values parse as structures. Nothing is written to
+        disk - the file's own hash already carries the provenance - and the
+        guess is stated in `meta["inferred"]` so it is visible, not silent.
+        """
+        try:
+            df = _read(self.data_path)
+        except Exception:
+            return      # `df` will raise the real reason when it is needed
+        df.columns = [str(c).strip() for c in df.columns]
+        col = next((c for c in ID_COLUMNS if c in df.columns), None)
+        if col is None:
+            col = next((c for c in df.columns
+                        if not pd.api.types.is_numeric_dtype(df[c])), None)
+        if col is None:
+            return
+        kind = "smiles" if chem.smiles_fraction(df[col].dropna().head(50)) > 0.8 \
+            else "name"
+        self.meta = {"ligand_column": col, "identity_kind": kind,
+                     "inferred": f"no metadata.json; ligand column '{col}' read as "
+                                 f"{kind}, every other numeric column as a descriptor"}
 
     @property
     def usable(self) -> bool:

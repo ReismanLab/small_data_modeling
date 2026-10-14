@@ -6158,5 +6158,26 @@ def test_every_projection_route_ranks_candidates_by_the_outcomes_objective():
         assert re.search(r"objective=ingest\.objective_for\(", call), call[:200]
 
 
+def test_a_library_without_metadata_json_is_usable_and_flagged():
+    """metadata.json used to be the only thing that said which column identifies
+    a ligand, so a bare table with `Compound_Name` would have been read as SMILES
+    and every ligand reported unreadable. Without one, the column and identity are
+    inferred from the file, the set is usable, and the missing provenance is a
+    warning (`metadata_ok` False), never a load error.
+    """
+    import tempfile
+    from backend import features
+    for col, vals, kind in (("SMILES", ["CCO", "c1ccncc1", "CCN"], "smiles"),
+                            ("Compound_Name", ["L1", "L2", "L3"], "name")):
+        d = Path(tempfile.mkdtemp())
+        pd.DataFrame({col: vals, "a": [1., 2, 3], "b": [4., 5, 6]}).to_csv(
+            d / "table.csv", index=False)
+        fs = features.FeatureSet(d)
+        s = fs.summary()
+        assert s["usable"] and s["metadata_error"] is None, s
+        assert fs.identity_kind == kind and s["n_descriptors"] == 2
+        assert not s["metadata_ok"] and "no metadata.json" in s["metadata_problems"]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

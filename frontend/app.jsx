@@ -1221,7 +1221,7 @@ function ConnectStore({ onDone, setError }) {
 
   return (
     <div className="card" style={{ background: "#fbfcfe" }}>
-      <Info title="Connect a database"><p className="hint">Point at the folder holding <code>metadata.json</code>.
+      <Info title="Connect a database"><p className="hint">Point at the folder holding the descriptor table. A <code>metadata.json</code> is optional: without one the ligand column is detected and the database is flagged as lacking provenance.
         It can sit in Box, SharePoint, Drive or on a network share — anywhere this
         Mac can see it. Nothing is copied: the app reads it in place, so when the
         folder syncs, the app sees the new data.</p></Info>
