@@ -6187,8 +6187,8 @@ def test_connecting_a_single_file_reads_that_file_and_not_its_folder():
     import tempfile
     from backend import features
     d = Path(tempfile.mkdtemp())
-    pd.DataFrame({"SMILES": ["CCO", "CCN"], "a": [1., 2]}).to_csv(d / "mine.csv", index=False)
-    pd.DataFrame({"SMILES": ["C"], "z": [9.]}).to_csv(d / "aaa_other.csv", index=False)
+    pd.DataFrame({"SMILES": ["CCO", "CCN"], "a": [1., 2]}).to_csv(d / "mine.csv", index=False, encoding="utf-8")
+    pd.DataFrame({"SMILES": ["C"], "z": [9.]}).to_csv(d / "aaa_other.csv", index=False, encoding="utf-8")
     old = features.FEATURES_DIR
     features.FEATURES_DIR = Path(tempfile.mkdtemp())
     try:
