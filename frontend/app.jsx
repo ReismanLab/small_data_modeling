@@ -1221,7 +1221,7 @@ function ConnectStore({ onDone, setError }) {
 
   return (
     <div className="card" style={{ background: "#fbfcfe" }}>
-      <Info title="Connect a database"><p className="hint">Point at the folder holding the descriptor table. A <code>metadata.json</code> is optional: without one the ligand column is detected and the database is flagged as lacking provenance.
+      <Info title="Connect a database"><p className="hint">Point at a descriptor table (.csv, .xlsx, .parquet) or at a folder holding one. A <code>metadata.json</code> is optional: without one the ligand column is detected and the database is flagged as lacking provenance.
         It can sit in Box, SharePoint, Drive or on a network share — anywhere this
         Mac can see it. Nothing is copied: the app reads it in place, so when the
         folder syncs, the app sees the new data.</p></Info>
@@ -1232,7 +1232,7 @@ function ConnectStore({ onDone, setError }) {
             onChange={e => setKey(e.target.value)} />
         </div>
         <div style={{ flex: 1, minWidth: 320 }}>
-          <label className="field">Folder path</label>
+          <label className="field">File or folder path</label>
           <input type="text" value={path} style={{ width: "100%" }}
             placeholder="/Users/you/Library/CloudStorage/Box-Box/ligand_descriptors/NiH2"
             onChange={e => setPath(e.target.value)} />

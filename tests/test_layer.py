@@ -6179,5 +6179,25 @@ def test_a_library_without_metadata_json_is_usable_and_flagged():
         assert not s["metadata_ok"] and "no metadata.json" in s["metadata_problems"]
 
 
+def test_connecting_a_single_file_reads_that_file_and_not_its_folder():
+    """Connect refused a file path ("is a file, point at the folder"). It now pins
+    the one file, so a neighbouring table in the same folder (Downloads) is never
+    picked up in its place.
+    """
+    import tempfile
+    from backend import features
+    d = Path(tempfile.mkdtemp())
+    pd.DataFrame({"SMILES": ["CCO", "CCN"], "a": [1., 2]}).to_csv(d / "mine.csv", index=False)
+    pd.DataFrame({"SMILES": ["C"], "z": [9.]}).to_csv(d / "aaa_other.csv", index=False)
+    old = features.FEATURES_DIR
+    features.FEATURES_DIR = Path(tempfile.mkdtemp())
+    try:
+        features.connect("one", str(d / "mine.csv"))
+        s = features.FeatureSet(features.FEATURES_DIR / "one").summary()
+    finally:
+        features.FEATURES_DIR = old
+    assert s["usable"] and s["n_ligands"] == 2 and s["n_descriptors"] == 1, s
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -153,7 +153,14 @@ class FeatureSet:
             self.meta_missing = True
 
         self.data_path: Path | None = None
-        if self.reachable and self.layout == "single-file":
+        pinned = (self.source or {}).get("file")
+        if self.reachable and self.layout == "single-file" and pinned:
+            # Connected as one file: never scan its folder, which may be Downloads.
+            self.data_path = self.root / pinned
+            if not self.data_path.exists():
+                self.data_path = None
+                self.meta_error = f"{self.root / pinned} no longer exists."
+        elif self.reachable and self.layout == "single-file":
             self.data_path = next(
                 (self.root / n for n in DATA_FILENAMES if (self.root / n).exists()), None)
             if self.data_path is None:
@@ -1012,9 +1019,13 @@ def connect(key: str, path: str, note: str = "") -> dict:
         raise ValueError(f"{target} does not exist. If it is in Box, SharePoint or "
                          f"Drive, make sure the folder is downloaded locally and "
                          f"paste the path the sync client shows in Finder.")
+    pinned = None
     if not target.is_dir():
-        raise ValueError(f"{target} is a file. Point at the folder that holds "
-                         f"metadata.json.")
+        # A single table is enough; the folder is only where it lives.
+        if target.suffix not in (".csv", ".tsv", ".parquet", ".xlsx"):
+            raise ValueError(f"{target} is not a descriptor table. It reads "
+                             f".xlsx, .csv, .tsv and .parquet files, or a folder.")
+        pinned, target = target.name, target.parent
 
     d = FEATURES_DIR / name
     local = (d / "metadata.json").exists() or any(
@@ -1028,6 +1039,7 @@ def connect(key: str, path: str, note: str = "") -> dict:
     d.mkdir(parents=True, exist_ok=True)
     (d / "source.json").write_text(json.dumps({
         "path": str(target), "note": note, "connected_utc": utc_now(),
+        **({"file": pinned} if pinned else {}),
     }, indent=2))
 
     fs = FeatureSet(d)
