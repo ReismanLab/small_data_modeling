@@ -1258,6 +1258,24 @@ function ConnectStore({ onDone, setError }) {
   );
 }
 
+/* Take a descriptor database off the list. Connected ones lose only their
+   pointer; local ones are moved to data/features/_removed/, not deleted. */
+function RemoveSet({ fs, onDone, setError }) {
+  const [busy, setBusy] = useState(false);
+  const go = async (e) => {
+    e.stopPropagation();
+    const what = fs.external
+      ? `Remove "${fs.label}" from the list? The files at ${fs.location} are not touched.`
+      : `Remove "${fs.label}" from the list? Its folder is moved to data/features/_removed/, not deleted.`;
+    if (!window.confirm(what)) return;
+    setBusy(true); setError(null);
+    try { await post(`/api/features/${fs.key}/remove`, {}); onDone(); }
+    catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+  return <button className="ghost" style={{ marginTop: 10 }} onClick={go} disabled={busy}>
+    {busy ? "Removing..." : "Remove"}</button>;
+}
+
 /* Appending new descriptor rows to an append-only database. */
 function AddBatch({ fs, onDone, setError }) {
   const [open, setOpen] = useState(false);
@@ -1789,6 +1807,8 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
                 somehow, and that is exactly when the set is not yet usable */}
             <AddBatch fs={fs} setError={setError}
               onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
+            <RemoveSet fs={fs} setError={setError}
+              onDone={() => { setChosen(chosen.filter(k => k !== fs.key)); setCov(null); loadSets(); }} />
             {!fs.usable && fs.layout === "append-only-batches" &&
               <div className="muted" style={{ marginTop: 6 }}>
                 Connected, but empty so far — add a first batch of descriptors.</div>}

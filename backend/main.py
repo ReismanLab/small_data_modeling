@@ -608,6 +608,12 @@ def disconnect_features(key: str):
     return ok(features.disconnect(key))
 
 
+@app.post("/api/features/{key}/remove")
+def remove_features(key: str):
+    """Take a descriptor database off the list (local ones are set aside, not deleted)."""
+    return ok(features.remove(key))
+
+
 @app.get("/api/features/{key}/verify")
 def verify_features(key: str):
     """Re-hash every batch. Slow, and meant to be: run it when in doubt."""

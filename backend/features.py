@@ -1048,10 +1048,34 @@ def connect(key: str, path: str, note: str = "") -> dict:
 
 def disconnect(key: str) -> dict:
     """Forget an external database. The data itself is untouched."""
-    src = get_set(key).dir / "source.json"
+    fs = get_set(key)
+    src = fs.dir / "source.json"
     existed = src.exists()
     src.unlink(missing_ok=True)
+    # A connected entry is only a pointer; once it is gone the folder is an
+    # empty shell that would still be listed as an unusable database.
+    if existed and not any(fs.dir.iterdir()):
+        fs.dir.rmdir()
     return {"key": key, "removed_pointer": existed}
+
+
+def remove(key: str) -> dict:
+    """Take a database off the list.
+
+    A connected one loses its pointer (the data lives elsewhere and is not
+    touched). A local one is moved to data/features/_removed/, not deleted: runs
+    and saved models name it, and a library that took minutes to download or
+    that nobody else has should be one `mv` from coming back. The leading
+    underscore is what `list_sets` already skips.
+    """
+    fs = get_set(key)
+    if (fs.dir / "source.json").exists():
+        return {**disconnect(key), "moved_to": None}
+    trash = FEATURES_DIR / "_removed"
+    trash.mkdir(exist_ok=True)
+    dest = trash / f"{fs.dir.name}-{utc_now()[:19].replace(':', '').replace('-', '')}"
+    shutil.move(str(fs.dir), str(dest))
+    return {"key": key, "removed_pointer": False, "moved_to": str(dest)}
 
 
 def add_descriptors(key: str, table: pd.DataFrame, note: str = "",
