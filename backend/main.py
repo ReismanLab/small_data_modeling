@@ -1081,7 +1081,11 @@ def estimate(session_id: str, body: dict):
     # names, so the estimate screen said "30 ligands used" for 17 molecules.
     n_mol = int(sub["ligand_smiles"].nunique())
     dropped_mol = len({lg for lg in (record.get("dropped_ligands") or [])})
+    absent = record.get("absent_ligands") or []
     return ok({**est,
+               # Set aside under the drop-descriptors policy: request these.
+               "absent_molecules": absent,
+               "n_molecules_absent": len(absent),
                "n_molecules_used": n_mol,
                "n_rows_used": int(len(y)),
                "n_molecules_dropped": dropped_mol if dropping else 0,

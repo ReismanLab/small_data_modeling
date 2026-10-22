@@ -1322,16 +1322,17 @@ def matrix_from_table(table: pd.DataFrame, descriptor_columns: list[str],
     # columns first, so the ligands that step rescues are then complete and kept.
     desc = [c for c in X.columns if c != "ligand_smiles"]
     dropped_columns: list[str] = []
+    absent_ligands: list[str] = []
     if keep_columns is not None:
         want = [c for c in keep_columns if c in desc]
         dropped_columns = [c for c in desc if c not in set(want)]
         X = X[["ligand_smiles"] + want]
         desc = want
     elif drop_incomplete_columns:
-        gap = [c for c in desc if X[c].isna().any()]
-        dropped_columns = gap
-        X = X.drop(columns=gap)
-        desc = [c for c in desc if c not in set(gap)]
+        # One source, so "absent" is a row blank in every chosen column.
+        X, absent_ligands, dropped_columns = _drop_absent_then_gappy_columns(
+            X, [desc])
+        desc = [c for c in X.columns if c != "ligand_smiles"]
 
     incomplete = (X[desc].isna().any(axis=1) if desc
                   else pd.Series(False, index=X.index))
@@ -1364,12 +1365,17 @@ def matrix_from_table(table: pd.DataFrame, descriptor_columns: list[str],
                             if drop_incomplete else []),
         "drop_incomplete": drop_incomplete,
         "drop_incomplete_columns": bool(drop_incomplete_columns),
+        # Molecules with no row in a database, set aside before the gappy
+        # columns were chosen: the list to request calculations for.
+        "absent_ligands": absent_ligands,
+        "n_absent_ligands": len(absent_ligands),
         "dropped_columns": dropped_columns,
         "n_dropped_columns": len(dropped_columns),
         "columns_pinned_to_saved_model": keep_columns is not None,
         "gap_policy": ("the columns the saved model was fitted on"
                        if keep_columns is not None else
-                       "descriptors with a gap were dropped"
+                       "molecules absent from the database were dropped, then "
+                       "the descriptors with a gap among the rest"
                        if drop_incomplete_columns else
                        "ligands with a gap were dropped" if drop_incomplete else
                        "everything kept; gaps filled per fold with the training "
@@ -1624,16 +1630,18 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
     # The same three-way gap policy as the other builders, in the same order:
     # columns first, so the rows that step rescues are then complete and kept.
     dropped_columns: list[str] = []
+    absent_ligands: list[str] = []
     if keep_columns is not None:
         want = [c for c in keep_columns if c in desc]
         dropped_columns = [c for c in desc if c not in set(want)]
         X = X[["ligand_smiles"] + want]
         desc = want
     elif drop_incomplete_columns:
-        gap = [c for c in desc if X[c].isna().any()]
-        dropped_columns = gap
-        X = X.drop(columns=gap)
-        desc = [c for c in desc if c not in set(gap)]
+        # Per encoder block: a row blank across one database's block is absent
+        # from that database, even if its other columns are filled.
+        X, absent_ligands, dropped_columns = _drop_absent_then_gappy_columns(
+            X, [list(b.columns) for b in blocks])
+        desc = [c for c in X.columns if c != "ligand_smiles"]
 
     incomplete = (X[desc].isna().any(axis=1) if desc
                   else pd.Series(False, index=X.index))
@@ -1665,12 +1673,17 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
                             if drop_incomplete else []),
         "drop_incomplete": drop_incomplete,
         "drop_incomplete_columns": bool(drop_incomplete_columns),
+        # Molecules with no row in a database, set aside before the gappy
+        # columns were chosen: the list to request calculations for.
+        "absent_ligands": absent_ligands,
+        "n_absent_ligands": len(absent_ligands),
         "dropped_columns": dropped_columns,
         "n_dropped_columns": len(dropped_columns),
         "columns_pinned_to_saved_model": keep_columns is not None,
         "gap_policy": ("the columns the saved model was fitted on"
                        if keep_columns is not None else
-                       "descriptors with a gap were dropped"
+                       "molecules absent from the database were dropped, then "
+                       "the descriptors with a gap among the rest"
                        if drop_incomplete_columns else
                        "ligands with a gap were dropped" if drop_incomplete else
                        "everything kept; gaps filled per fold with the training "
@@ -1694,6 +1707,46 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
         "sets": [f.get("feature_set") for f in library_fingerprints],
     })
     return X, record
+
+
+def _drop_absent_then_gappy_columns(X: pd.DataFrame, blocks: list[list[str]]
+                                    ) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """The "drop the descriptors with a gap" policy, absent molecules first.
+
+    A molecule with no row in a database is blank in *every* one of that
+    database's columns, so one absent molecule gave every column a gap and the
+    policy dropped all of them. Absent molecules are therefore set aside first -
+    they need calculating, not a column trade - and named so the calculations can
+    be requested; only then are the columns with a gap among the rest dropped.
+    This is what the Coverage step already counts (`n_molecules_if_dropping_columns`
+    excludes the absent ones), so the run now does what the interface promised.
+
+    `blocks` is the column list of each source; a row entirely blank within any
+    one block is absent from that source. Returns (X, absent molecules, dropped
+    columns), with X keeping its positional index.
+    """
+    absent = pd.Series(False, index=X.index)
+    for cols in blocks:
+        if cols:
+            absent |= X[cols].isna().all(axis=1)
+    absent_ligands = sorted({lg for lg in X.loc[absent, "ligand_smiles"]
+                             if lg is not None})
+    X = X[~absent]
+    if X.empty:
+        raise ValueError(
+            "Every molecule is absent from at least one of the chosen descriptor "
+            "databases, so there is nothing left to model. Check the Coverage step "
+            "for which databases cover your molecules, or request the calculations.")
+    desc = [c for c in X.columns if c != "ligand_smiles"]
+    gappy = [c for c in desc if X[c].isna().any()]
+    X = X.drop(columns=gappy)
+    if len(X.columns) <= 1:
+        raise ValueError(
+            f"Even after setting aside the {len(absent_ligands)} molecule(s) absent "
+            f"from the database, every one of the {len(gappy)} descriptors is blank "
+            f"for at least one remaining molecule. Drop the incomplete molecules "
+            f"instead, or request the calculations.")
+    return X, absent_ligands, gappy
 
 
 def build_matrix(ligands: list[str], set_keys: list[str],
@@ -1739,23 +1792,15 @@ def build_matrix(ligands: list[str], set_keys: list[str],
 
     # Columns first, so a ligand rescued by dropping a column counts as complete.
     dropped_columns: list[str] = []
+    absent_ligands: list[str] = []
     if keep_columns is not None:
         want = [c for c in keep_columns if c in X.columns]
         dropped_columns = [c for c in X.columns
                            if c != "ligand_smiles" and c not in set(keep_columns)]
         X = X[["ligand_smiles"] + want]
     elif drop_incomplete_columns:
-        gaps = X.drop(columns=["ligand_smiles"]).isna().any(axis=0)
-        dropped_columns = [c for c in gaps.index if bool(gaps[c])]
-        if dropped_columns:
-            X = X.drop(columns=dropped_columns)
-        if len(X.columns) <= 1:
-            raise ValueError(
-                f"Dropping every descriptor with a gap would leave nothing: all "
-                f"{len(dropped_columns)} of them are blank for at least one "
-                f"ligand. That usually means a ligand is absent from the database "
-                f"entirely rather than missing a few columns - drop those ligands "
-                f"instead, or request the calculations.")
+        X, absent_ligands, dropped_columns = _drop_absent_then_gappy_columns(
+            X, [list(b.columns) for b in blocks])
 
     incomplete = X.drop(columns=["ligand_smiles"]).isna().any(axis=1)
     record = {
@@ -1779,12 +1824,17 @@ def build_matrix(ligands: list[str], set_keys: list[str],
         "dropped_ligands": X.loc[incomplete, "ligand_smiles"].tolist() if drop_incomplete else [],
         "drop_incomplete": drop_incomplete,
         "drop_incomplete_columns": bool(drop_incomplete_columns),
+        # Molecules with no row in a database, set aside before the gappy
+        # columns were chosen: the list to request calculations for.
+        "absent_ligands": absent_ligands,
+        "n_absent_ligands": len(absent_ligands),
         "dropped_columns": dropped_columns,
         "n_dropped_columns": len(dropped_columns),
         "columns_pinned_to_saved_model": keep_columns is not None,
         "gap_policy": ("the columns the saved model was fitted on"
                        if keep_columns is not None else
-                       "descriptors with a gap were dropped"
+                       "molecules absent from the database were dropped, then "
+                       "the descriptors with a gap among the rest"
                        if drop_incomplete_columns else
                        "ligands with a gap were dropped" if drop_incomplete else
                        "everything kept; gaps filled per fold with the training "

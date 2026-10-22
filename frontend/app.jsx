@@ -3042,6 +3042,11 @@ function StepRun({ session, spec, featureSets, drop, dropCols, setError,
           </dl>
           <p className="muted">{est.note}</p>
         </details>
+        {est.n_molecules_absent > 0 && <div className="issue warning">
+          <b>{est.n_molecules_absent} molecule(s) are not in the database and are
+            left out</b>
+          <div className="fix">Request calculations for these, then re-run to
+            include them: {est.absent_molecules.join(", ")}</div></div>}
         {est.n_molecules_dropped > 0 && <p className="muted">
           {est.n_molecules_dropped} molecule(s) left out for missing descriptors.</p>}
         {est.n_molecules_imputed > 0 && <p className="muted">

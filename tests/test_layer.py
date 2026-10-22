@@ -2979,7 +2979,40 @@ def test_dropping_incomplete_descriptors_keeps_every_ligand():
                for c in rec_c["dropped_columns"])
     # and no gap survives, so nothing is median-filled
     assert not by_column.drop(columns=["ligand_smiles"]).isna().any().any()
-    assert "descriptors with a gap were dropped" in rec_c["gap_policy"]
+    assert "the descriptors with a gap among the rest" in rec_c["gap_policy"]
+
+
+def test_an_absent_molecule_is_set_aside_before_the_gappy_columns_are_chosen():
+    """A molecule with no row in the database is blank in every column, so one of
+    them gave every column a gap and "drop the descriptors with a gap" refused with
+    "would leave nothing" - on a real 2411-descriptor run. Absent molecules are now
+    dropped first and named (so the calculations can be requested), and only the
+    gaps among the rest decide which columns go."""
+    from backend import features, stereo
+    from backend import chem
+    if not chem.rdkit_available():
+        return
+    fs = features.get_set("bunny_nih2")
+    keys = list(fs.df["_key"])[:10]
+    absent = "CCCCCCCCCCCCCCCCCCCCN"            # not a ligand in any library
+    ligs = [stereo.mirror_smiles(keys[0]) or keys[0]] + keys[1:] + [absent]
+
+    X, rec = features.build_matrix(ligs, ["bunny_nih2"], drop_incomplete=False,
+                                   drop_incomplete_columns=True)
+    assert rec["absent_ligands"] == [chem.canonical_smiles(absent)], rec["absent_ligands"]
+    assert len(X) == len(ligs) - 1
+    # only the handed columns go, as they would without the absent molecule
+    assert rec["n_dropped_columns"] == len(fs.handed_columns())
+    assert not X.drop(columns=["ligand_smiles"]).isna().any().any()
+
+    # the uploaded-table builder follows the same rule
+    import pandas as pd
+    t = pd.DataFrame({"ligand_smiles": ["a", "b", "c"],
+                      "d1": [1.0, 2.0, None], "d2": [1.0, None, None],
+                      "d3": [3.0, 4.0, None]})
+    Xt, rt = features.matrix_from_table(t, ["d1", "d2", "d3"], False, True)
+    assert rt["absent_ligands"] == ["c"] and len(Xt) == 2
+    assert rt["dropped_columns"] == ["file::d2"], rt["dropped_columns"]
 
 
 def test_the_column_discard_is_part_of_the_cache_key():
