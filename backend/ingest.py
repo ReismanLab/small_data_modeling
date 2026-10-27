@@ -1126,7 +1126,14 @@ def build_clean_table(df: pd.DataFrame, mapping: dict,
             "computed from your ee column with the full-precision gas constant. "
             "See ingest.DERIVED_OUTCOMES.")
 
-    out["source_row"] = [i + 2 for i in range(len(df))]
+    # The row number in the uploaded sheet, so a message can name it. Taken
+    # from the index rather than the position, because rows the chemist
+    # removed on the Structures gallery are dropped before this point and a
+    # positional count would then renumber every row after the first gap.
+    if pd.api.types.is_integer_dtype(pd.Index(df.index)):
+        out["source_row"] = [int(i) + 2 for i in df.index]
+    else:
+        out["source_row"] = [i + 2 for i in range(len(df))]
     out = pd.DataFrame(out, index=df.index)
     dropped = out["ligand_smiles"].isna()
     report["identity_kind"] = id_kind

@@ -1,0 +1,566 @@
+"""The structure behind a condensed descriptor.
+
+`%Vbur_atom_C1_radius_3.5_min` is one number taken from a conformer ensemble.
+The schematic says what buried volume is and the 2D picture says which atom it
+was measured on; neither shows the geometry that actually produced the number,
+which for a steric descriptor is the thing a chemist wants to look at.
+
+Each condensation needs a different answer, and only one of them is a single
+structure in any honest sense:
+
+    low_E   the lowest-SCF-energy conformer. Exact.
+    min/max the conformer with the smallest/largest value OF THIS COLUMN. Exact,
+            but different columns of the same molecule win on different
+            conformers, so it has to be looked up per descriptor.
+    Boltz   a weighted average over the whole ensemble. **No conformer is the
+            Boltzmann value.** The lowest-energy one is shown as a placeholder,
+            labelled, with the weight it carries and how many conformers are
+            needed to reach 90% - so a 12% placeholder cannot be mistaken for
+            the structure the number came from.
+    avg     the same, unweighted; also a placeholder.
+
+What this needs from the library is a `conformers` block naming the calculation
+tree and two tables; see `data/features/README.md`. Nothing is copied: the
+geometries are read from where they were computed, so the descriptor file's own
+hash still carries the provenance.
+"""
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+from pathlib import Path
+
+import pandas as pd
+
+from . import sites
+
+BLOCK = "conformers"
+
+# ORCA's own Boltzmann constant in Hartree/K, matching the aggregation that
+# produced the `_boltz` columns. A second value here would make our weights
+# disagree with theirs in the last digits for no reason.
+KB_HARTREE_PER_K = 3.166811563e-6
+HARTREE_KCAL = 627.5094740631
+
+# Below this Boltzmann weight a conformer is, for practical purposes, not
+# populated. Used only to annotate a min/max, never to hide one.
+UNPOPULATED = 0.01
+
+DEFAULTS = {
+    "numbering_table": None, "per_conformer_table": None,
+    "path_column": "path", "geometry_column": "xyz_name",
+    "key_column": "inchi", "library_key_column": "inchikey",
+    "energy_column": "SCF_energy", "temperature_k": 298.15,
+    "atom_index_base": 1, "site_columns": None,
+}
+
+
+def source(fs) -> tuple[dict | None, str | None]:
+    """(the conformers block, where it came from). Overlay first.
+
+    Deliberately not `sites._blocks`: that narrows the library's metadata to its
+    `descriptor_sites` sub-block, and the conformer tree is a property of the
+    whole database rather than of its sites. It is read from the top level of
+    `sites.json` or of `metadata.json`.
+    """
+    import json
+    candidates = []
+    path = sites.overlay_path(fs)
+    if path.exists():
+        try:
+            candidates.append((json.loads(path.read_text(encoding="utf-8")),
+                               f"{fs.key}/{sites.OVERLAY}"))
+        except Exception:                            # noqa: BLE001
+            pass
+    candidates.append((fs.meta or {}, "metadata.json"))
+    for block, label in candidates:
+        cfg = block.get(BLOCK)
+        if cfg:
+            out = dict(DEFAULTS)
+            out.update(cfg)
+            return out, f"{label} {BLOCK}"
+    return None, None
+
+
+def missing_source_note(library: str) -> str:
+    """Deliberately a warning, not a refusal. Everything else about the
+    descriptor works; the only thing missing is the 3D view."""
+    return (f"No conformer geometries are connected for '{library}', so the 3D "
+            f"structure behind a value cannot be shown. Everything else on this "
+            f"descriptor still works. Connect them on the Descriptors step, "
+            f"under the database's own card.")
+
+
+@lru_cache(maxsize=8)
+def _read(path: str, mtime: float) -> pd.DataFrame:
+    """Cached on the file's mtime, so an edited table is re-read."""
+    return pd.read_csv(path, encoding="utf-8", low_memory=False)
+
+
+def _table(cfg: dict, which: str) -> pd.DataFrame | None:
+    name = cfg.get(which)
+    if not name:
+        return None
+    path = Path(cfg.get("root") or ".").expanduser() / str(name)
+    if not path.exists():
+        return None
+    return _read(str(path), path.stat().st_mtime)
+
+
+def weights(energies) -> list[float]:
+    """Boltzmann weights from energies in Hartree, as the aggregation computed them."""
+    e = [float(x) for x in energies]
+    if not e:
+        return []
+    lo = min(e)
+    kt = KB_HARTREE_PER_K * 298.15
+    w = [math.exp(-(x - lo) / kt) for x in e]
+    total = sum(w)
+    return [x / total for x in w] if total else [float("nan")] * len(w)
+
+
+def available(fs) -> dict:
+    """What this library can show, without looking up any one molecule."""
+    cfg, where = source(fs)
+    if not cfg:
+        return {"ok": False, "reason": missing_source_note(fs.key)}
+    num = _table(cfg, "numbering_table")
+    per = _table(cfg, "per_conformer_table")
+    if num is None:
+        return {"ok": False, "reason": (
+            f"The conformer block of '{fs.key}' names a numbering table that is "
+            f"not there ({cfg.get('root')}/{cfg.get('numbering_table')}).")}
+    return {
+        "ok": True, "source": where,
+        "n_conformers": int(len(num)),
+        "n_molecules": int(num[cfg["key_column"]].nunique()),
+        "has_per_conformer_values": per is not None,
+        "per_conformer_note": None if per is not None else (
+            "Only the lowest-energy conformer can be shown: this library has no "
+            "per-conformer descriptor table, so which conformer gave a _min or "
+            "_max value is not recorded anywhere. Re-run the extract stage of "
+            "orca_descriptors to produce one - the numbering stage is already "
+            "done - and name it as per_conformer_table."),
+    }
+
+
+def for_descriptor(fs, key_value: str, column: str,
+                   condensation: str | None, site: str | None = None) -> dict:
+    """The conformer behind one condensed value of one molecule.
+
+    `column` is the descriptor name with its condensation suffix removed - the
+    per-conformer table stores exactly those un-suffixed names.
+    """
+    out = {"status": "unavailable", "reason": None, "basis": None,
+           "conformer": None, "xyz": None, "energy_hartree": None,
+           "relative_energy_kcal": None, "weight": None, "n_conformers": 0,
+           "n_for_90_percent": None, "site_atom": None, "is_placeholder": False,
+           "population_note": None}
+    cfg, _ = source(fs)
+    if not cfg:
+        out["reason"] = missing_source_note(fs.key)
+        return out
+    num = _table(cfg, "numbering_table")
+    if num is None:
+        out["reason"] = available(fs)["reason"]
+        return out
+
+    g = num[num[cfg["key_column"]].astype(str) == str(key_value)]
+    if g.empty:
+        out.update(status="not_found", reason=(
+            f"No conformers are recorded for '{key_value}' in this library's "
+            f"numbering table."))
+        return out
+    e = pd.to_numeric(g[cfg["energy_column"]], errors="coerce")
+    g, e = g[e.notna()], e[e.notna()]
+    if g.empty:
+        out.update(status="not_found",
+                   reason="Every conformer of this molecule has no SCF energy.")
+        return out
+    out["n_conformers"] = int(len(g))
+    w = weights(e.tolist())
+    order = sorted(range(len(w)), key=lambda i: -w[i])
+    cum, n90 = 0.0, len(w)
+    for n, i in enumerate(order, 1):
+        cum += w[i]
+        if cum >= 0.9:
+            n90 = n
+            break
+    out["n_for_90_percent"] = n90
+
+    pos = None
+    cond = (condensation or "").lower()
+    if cond in ("min", "max"):
+        per = _table(cfg, "per_conformer_table")
+        if per is None:
+            out.update(status="no_per_conformer_table",
+                       reason=available(fs)["per_conformer_note"])
+            return out
+        sub = per[per[cfg["key_column"]].astype(str) == str(key_value)]
+        if column not in per.columns or sub.empty:
+            out.update(status="no_per_conformer_table", reason=(
+                f"'{column}' is not a column of this library's per-conformer "
+                f"table, so which conformer gave its {cond} is not recorded."))
+            return out
+        v = pd.to_numeric(sub[column], errors="coerce")
+        if v.notna().sum() == 0:
+            out.update(status="not_found", reason=(
+                f"No conformer of this molecule has a value for '{column}'."))
+            return out
+        want = sub.loc[v.idxmin() if cond == "min" else v.idxmax(),
+                       cfg["path_column"]]
+        hit = g[g[cfg["path_column"]].astype(str).str.rstrip("/")
+                == str(want).rstrip("/")]
+        if hit.empty:
+            out.update(status="not_found", reason=(
+                "The conformer that gave this value is in the per-conformer "
+                "table but not in the numbering table, so its geometry cannot "
+                "be located."))
+            return out
+        pos = g.index.get_loc(hit.index[0])
+        out["basis"] = f"the conformer with the {cond} value of this descriptor"
+    else:
+        pos = int(e.reset_index(drop=True).idxmin())
+        if cond in ("boltz", "avg"):
+            out["is_placeholder"] = True
+            out["basis"] = (
+                "the lowest-energy conformer, shown as a placeholder: a "
+                f"{'Boltzmann-weighted' if cond == 'boltz' else 'mean'} value is "
+                "an average over the whole ensemble and no single conformer "
+                "carries it")
+        else:
+            out["basis"] = "the lowest-energy conformer"
+
+    row = g.iloc[pos]
+    rel = (float(e.iloc[pos]) - float(e.min())) * HARTREE_KCAL
+    # A min or max is the extreme over the ensemble, and the extreme is often
+    # reached in a conformer nothing populates - measured on a real 41-conformer
+    # ligand, %Vbur_C1_3.5_min came from one 5.35 kcal/mol up carrying 0.0% of
+    # the weight. That is not a bug in the descriptor, but it changes how the
+    # picture should be read, so it is said rather than left to be noticed.
+    if cond in ("min", "max") and w[pos] < UNPOPULATED:
+        out["population_note"] = (
+            f"This conformer carries under {UNPOPULATED:.0%} of the Boltzmann "
+            f"population and sits {rel:.1f} kcal/mol above the lowest-energy "
+            f"one. The {cond} is a real extreme over the ensemble, but it is "
+            f"not a structure the reaction spends time in.")
+    out.update(status="ok", weight=float(w[pos]),
+               energy_hartree=float(e.iloc[pos]),
+               relative_energy_kcal=rel,
+               conformer=str(row[cfg["path_column"]]).rstrip("/").split("/")[-1])
+
+    base = Path(cfg.get("root") or ".").expanduser()
+    geo = base / str(row[cfg["path_column"]]).strip("/") / (
+        f"{row[cfg['geometry_column']]}.xyz")
+    if not geo.exists():
+        out.update(status="no_geometry", xyz=None, reason=(
+            f"The conformer is recorded but its geometry file is not there "
+            f"({geo})."))
+        return out
+    out["xyz"] = geo.read_text(encoding="utf-8")
+
+    # The numbering table gives the site atom per conformer, which is exact -
+    # it is what the descriptor was computed against, not a SMARTS guess.
+    if site and site in g.columns:
+        try:
+            out["site_atom"] = int(row[site]) - int(cfg["atom_index_base"])
+        except (TypeError, ValueError):
+            out["site_atom"] = None
+    return out
+
+
+@lru_cache(maxsize=16)
+def _key_index(lib_key: str, fingerprint: str) -> dict[str, str]:
+    """canonical SMILES -> the library's own molecule key (an InChIKey here).
+
+    Cached on the library's fingerprint, which already covers the file and the
+    RDKit version, so a reconnected or edited database is re-indexed.
+    """
+    from . import chem, features
+    fs = features.get_set(lib_key)
+    cfg, _ = source(fs)
+    col = (cfg or {}).get("library_key_column")
+    lig = fs.meta.get("ligand_column")
+    df = fs.df
+    if not col or col not in df.columns or lig not in df.columns:
+        return {}
+    out: dict[str, str] = {}
+    for raw, key in zip(df[lig], df[col]):
+        c = chem.canonical_smiles(str(raw))
+        if c and c not in out:
+            out[c] = str(key)
+    return out
+
+
+def molecule_key(fs, smiles: str) -> str | None:
+    """The key the conformer tables use for this molecule, or None.
+
+    The run's tables are keyed on canonical SMILES and the calculation tree on
+    InChIKey; the descriptor library carries both, so it is the only thing that
+    can join them. Never guessed - a wrong join would show someone else's
+    geometry.
+    """
+    from . import chem
+    c = chem.canonical_smiles(str(smiles))
+    return _key_index(fs.key, str(fs.fingerprint())).get(c) if c else None
+
+
+# --------------------------------------------------------------------------- #
+# finding the tables, so the block does not have to be hand-written
+# --------------------------------------------------------------------------- #
+# Header shapes. A numbering table is one row per conformer with an energy and
+# a geometry filename; a per-conformer table is the same rows carrying the
+# un-suffixed descriptor values. Both are recognised from the header alone, so
+# a folder of 130 tables costs 130 cheap reads rather than 130 full ones.
+_PATH_COLUMNS = ("path", "conf_path", "conformer_path")
+_GEOMETRY_COLUMNS = ("xyz_name", "geometry", "xyz")
+_ENERGY_COLUMNS = ("SCF_energy", "scf_energy", "energy", "E")
+_KEY_COLUMNS = ("inchi", "inchikey", "InChIKey", "inchi_key", "molecule", "name")
+MAX_FILES_SCANNED = 500
+
+# Folders whose tables are never the real thing. A scan of one real tree picked
+# `tests/reference/library_per_conformer_condensed_json.csv` - a fixture, 78% of
+# the library by chance - and would have decided which conformer gave a `_min`
+# from it. Skipped by name rather than by coverage, because a fixture is often
+# derived from the real data and so overlaps it well.
+SKIP_PARTS = {"tests", "test", "reference", "fixtures", "examples", ".git",
+              "__pycache__", "node_modules", "_removed"}
+
+# How much of the library a table must cover before it is filled in by itself.
+# Below this it is still listed as a candidate, for a person to choose.
+MIN_AUTO_COVERAGE = 0.9
+
+# And how many of the library's own descriptors a per-conformer table must
+# carry. Coverage of the MOLECULES is not enough: the question a `_min` asks is
+# "which conformer gave THIS column", so a table without the column cannot
+# answer it however many molecules it names.
+MIN_DESCRIPTOR_OVERLAP = 0.5
+
+
+def _first(cols, names):
+    lower = {str(c).strip().lower(): c for c in cols}
+    for n in names:
+        if n in cols:
+            return n
+        if str(n).lower() in lower:
+            return lower[str(n).lower()]
+    return None
+
+
+def _classify(path: Path) -> dict | None:
+    """What kind of table this is, from its header. None if neither kind."""
+    try:
+        cols = list(pd.read_csv(path, nrows=0, encoding="utf-8").columns)
+    except Exception:                                # noqa: BLE001
+        return None
+    p = _first(cols, _PATH_COLUMNS)
+    e = _first(cols, _ENERGY_COLUMNS)
+    k = _first(cols, _KEY_COLUMNS)
+    if not (p and e and k):
+        return None
+    g = _first(cols, _GEOMETRY_COLUMNS)
+    # Everything that is not bookkeeping is a candidate descriptor column.
+    book = {p, e, k, g} | {c for c in cols if str(c).lower() in
+                           ("smiles", "smiles_noh", "ligand_type", "ligand_class",
+                            "numbering_backend", "numbering_status",
+                            "numbering_notes", "orca_job_status",
+                            "n_conformer_folders")}
+    n_desc = len([c for c in cols if c not in book])
+    return {"file": path.name, "path": str(path), "n_columns": len(cols),
+            "n_descriptor_columns": n_desc,
+            "path_column": p, "energy_column": e, "key_column": k,
+            "geometry_column": g,
+            "kind": "per_conformer" if n_desc >= 50 else
+                    ("numbering" if g else None)}
+
+
+def _keys(path: str, column: str, limit: int = 20000) -> set[str]:
+    try:
+        s = pd.read_csv(path, usecols=[column], nrows=limit, encoding="utf-8")
+    except Exception:                                # noqa: BLE001
+        return set()
+    return {str(v) for v in s[column].dropna().unique()}
+
+
+def library_keys(fs) -> tuple[str | None, set[str]]:
+    """(the library's own key column, its values). The join side we control."""
+    try:
+        df = fs.df
+    except Exception:                                # noqa: BLE001
+        return None, set()
+    col = _first(df.columns, _KEY_COLUMNS)
+    if col is None:
+        return None, set()
+    return str(col), {str(v) for v in df[col].dropna().unique()}
+
+
+def discover(fs, root: str) -> dict:
+    """Look in `root` for the tables that locate this library's geometries.
+
+    Reports what it found and how much of THIS library each candidate covers,
+    rather than picking the first plausible file: a calculation folder holds
+    tables for several libraries (130 of them in one real tree), and a table
+    that covers 2 of 49 molecules is the wrong one even though its header is
+    right.
+    """
+    base = Path(str(root)).expanduser()
+    out = {"root": str(base), "ok": False, "reason": None,
+           "numbering": None, "per_conformer": None, "candidates": [],
+           "per_conformer_note": None, "partial_note": None,
+           "library_key_column": None, "n_library_molecules": 0,
+           "n_files_scanned": 0, "truncated": False}
+    if not base.is_dir():
+        out["reason"] = f"{base} is not a folder this computer can see."
+        return out
+
+    lib_col, lib_keys = library_keys(fs)
+    out["library_key_column"] = lib_col
+    out["n_library_molecules"] = len(lib_keys)
+    if not lib_keys:
+        out["reason"] = (
+            f"'{fs.key}' has no column of molecule identifiers (looked for "
+            f"{', '.join(_KEY_COLUMNS[:3])}), so a conformer table cannot be "
+            f"matched to it.")
+        return out
+
+    stems = _library_stems(fs)
+    files = []
+    for p in sorted(base.rglob("*.csv")):
+        if SKIP_PARTS & {part.lower() for part in p.relative_to(base).parts}:
+            continue
+        files.append(p)
+        if len(files) >= MAX_FILES_SCANNED:
+            out["truncated"] = True
+            break
+    out["n_files_scanned"] = len(files)
+
+    for p in files:
+        info = _classify(p)
+        if not info or not info["kind"]:
+            continue
+        shared = _keys(info["path"], info["key_column"]) & lib_keys
+        info["n_molecules_matched"] = len(shared)
+        info["coverage"] = len(shared) / len(lib_keys)
+        info["descriptor_overlap"] = None
+        if info["kind"] == "per_conformer" and stems:
+            try:
+                cols = set(pd.read_csv(info["path"], nrows=0,
+                                       encoding="utf-8").columns)
+            except Exception:                        # noqa: BLE001
+                cols = set()
+            info["descriptor_overlap"] = len(cols & stems) / len(stems)
+        out["candidates"].append(info)
+
+    # The numbering table is accepted on any overlap at all and its coverage is
+    # reported: a tree where only some molecules have been run is a real and
+    # usable state, and rejecting it would say "none found" about a table that
+    # is right there. The per-conformer table is held to both thresholds,
+    # because it is what decides which conformer a `_min` came from.
+    def _best(kind):
+        hits = [c for c in out["candidates"] if c["kind"] == kind]
+        return max(hits, key=lambda c: (c["coverage"], c["n_columns"])) if hits else None
+
+    best_num = _best("numbering")
+    if best_num and best_num["n_molecules_matched"]:
+        out["numbering"] = best_num
+    per = _best("per_conformer")
+    if (per and per["coverage"] >= MIN_AUTO_COVERAGE
+            and (per["descriptor_overlap"] or 0) >= MIN_DESCRIPTOR_OVERLAP):
+        out["per_conformer"] = per
+
+    if out["per_conformer"] is None:
+        near = [c for c in out["candidates"] if c["kind"] == "per_conformer"]
+        out["per_conformer_note"] = (
+            "No per-conformer descriptor table matched this database, so a "
+            "_min or _max value cannot be traced to its conformer - the "
+            "aggregation that wrote those columns did not record which one won."
+            + (f" The closest was {near[0]['file']}, covering "
+               f"{near[0]['n_molecules_matched']} of {len(lib_keys)} molecules "
+               f"and {int(100 * (near[0]['descriptor_overlap'] or 0))}% of this "
+               f"database's descriptors." if near else ""))
+    out["candidates"].sort(key=lambda c: -c["coverage"])
+
+    if out["numbering"] is None:
+        out["reason"] = (
+            f"The tables under {base} describe other molecules: none of "
+            f"'{fs.key}'s {len(lib_keys)} identifiers appears in them."
+            if best_num else
+            f"No conformer numbering table was found under {base}. One is a CSV "
+            f"with one row per conformer carrying a folder path, a geometry "
+            f"filename and an energy - orca_descriptors writes it as "
+            f"*_atom_numbering_results.csv.")
+        return out
+    if out["numbering"]["coverage"] < 1.0:
+        out["partial_note"] = (
+            f"{out['numbering']['n_molecules_matched']} of {len(lib_keys)} "
+            f"molecules in this database have conformers in that table; the "
+            f"rest will have no 3D structure to show.")
+    out["ok"] = True
+    return out
+
+
+def _library_stems(fs) -> set[str]:
+    """The library's descriptor names with their condensation suffix removed.
+
+    These are exactly the column names a per-conformer table carries, so the
+    overlap is the honest test of whether a table belongs to this database.
+    """
+    from . import names as _names
+    out = set()
+    try:
+        cols = list(fs.descriptor_columns)
+    except Exception:                                # noqa: BLE001
+        return out
+    for c in cols:
+        ax = _names.axes(str(c))
+        out.add(str(c).rsplit("_", 1)[0] if ax["condensation"] else str(c))
+    return out
+
+
+def config_from(discovered: dict, fs) -> dict:
+    """The `conformers` block implied by a scan, ready to be saved."""
+    num, per = discovered["numbering"], discovered.get("per_conformer")
+    root = Path(discovered["root"])
+    cfg = {
+        "root": str(root),
+        "numbering_table": str(Path(num["path"]).relative_to(root)),
+        "key_column": num["key_column"],
+        "library_key_column": discovered["library_key_column"],
+        "path_column": num["path_column"],
+        "geometry_column": num["geometry_column"],
+        "energy_column": num["energy_column"],
+        "atom_index_base": 1,
+    }
+    if per and per["n_molecules_matched"]:
+        cfg["per_conformer_table"] = str(Path(per["path"]).relative_to(root))
+    sites_block = ((fs.meta or {}).get("descriptor_sites") or {}).get("atoms")
+    if sites_block:
+        cfg["site_columns"] = list(sites_block)
+    return cfg
+
+
+def save(fs, cfg: dict | None) -> dict:
+    """Write (or clear) the block in the project-side overlay.
+
+    The overlay rather than the library's metadata.json, for the same reason the
+    site map lives there: a connected database is usually a folder this project
+    has no business writing into.
+    """
+    import json
+    path = sites.overlay_path(fs)
+    block = {}
+    if path.exists():
+        block = json.loads(path.read_text(encoding="utf-8"))
+    if cfg:
+        block[BLOCK] = cfg
+    else:
+        block.pop(BLOCK, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(block, indent=2) + "\n", encoding="utf-8")
+    _read.cache_clear()
+    return available(features_reload(fs))
+
+
+def features_reload(fs):
+    from . import features
+    return features.get_set(fs.key)

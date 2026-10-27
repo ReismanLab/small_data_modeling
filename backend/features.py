@@ -134,6 +134,7 @@ class FeatureSet:
         self.meta: dict = {}
         self.meta_error: str | None = None
         self.meta_missing = False
+        self.meta_source: str | None = None
         if self.source_error:
             self.meta_error = self.source_error
         elif not self.reachable:
@@ -144,6 +145,19 @@ class FeatureSet:
         elif self.meta_path.exists():
             try:
                 self.meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                self.meta_error = f"metadata.json is not valid JSON: {exc}"
+        elif (self.dir != self.root and (self.dir / "metadata.json").exists()):
+            # A project-side overlay. A connected database often lives in a
+            # folder this project must not write into - a shared drive, or the
+            # pipeline repository itself - so metadata generated here (see
+            # `orca_pipeline.install`) is kept beside the pointer instead. The
+            # source folder's own metadata.json is read above and always wins:
+            # this branch is only reached when it has none.
+            try:
+                self.meta = json.loads(
+                    (self.dir / "metadata.json").read_text(encoding="utf-8"))
+                self.meta_source = str(self.dir / "metadata.json")
             except Exception as exc:
                 self.meta_error = f"metadata.json is not valid JSON: {exc}"
         else:
@@ -291,6 +305,25 @@ class FeatureSet:
         """Data-quality problems worth putting in front of the user."""
         q = self.data_quality
         out = []
+        # Recorded at connect time by `orca_pipeline.install`: the structure
+        # column did not describe the molecule its own identifier names, so
+        # every lookup against an experimental sheet will miss and the only
+        # message would be "not in the database at all" - which points at the
+        # sheet rather than at the library.
+        bad = (self.meta or {}).get("structure_column_check") or {}
+        if bad and bad.get("ok") is False:
+            ex = (bad.get("examples") or [{}])[0]
+            out.append({
+                "severity": "error", "code": "STRUCTURE_IDENTIFIER_MISMATCH",
+                "message": bad.get("note") or (
+                    f"The structure column of '{self.key}' disagrees with its "
+                    f"own identifier column."),
+                "fix": (f"Regenerate this table with a pipeline version that "
+                        f"writes the structures correctly, or use a database "
+                        f"whose structures match. Example: the identifier says "
+                        f"{ex.get('recorded')} but the structure is "
+                        f"{ex.get('from_structure')}."),
+                "n": (bad.get("checked") or 0) - (bad.get("agree") or 0)})
         if q.get("error"):
             return [{"severity": "error", "code": "LOAD_FAILED",
                      "message": q["error"]}]

@@ -13,11 +13,11 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (cache, chem, depict, export, features, featurestore, ingest,
+from . import (alternatives, cache, chem, conformers, depict, descriptor_map, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
-               prefilter, runtime,
+               prefilter, runtime, schematics,
                sessions, store, thermo, validity, workflows,
-               identity, remote_libraries, ord_import)
+               identity, orca_pipeline, remote_libraries, ord_import)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable, utc_now
 
@@ -357,6 +357,18 @@ def get_session(session_id: str):
     return ok(sessions.get(session_id))
 
 
+@app.get("/api/recent-files")
+def recent_files(limit: int = 12):
+    """The files worked on before, for the data loader's "Recently used" tab."""
+    return ok(sessions.recent_files(limit))
+
+
+@app.post("/api/sessions/{session_id}/duplicate")
+def duplicate_session(session_id: str, body: dict | None = None):
+    """Start again on the file this session was created from."""
+    return ok(sessions.duplicate(session_id, (body or {}).get("project_name")))
+
+
 # --------------------------------------------------------------------------- #
 # 2. feature databases
 # --------------------------------------------------------------------------- #
@@ -399,14 +411,20 @@ def session_structures(session_id: str, width: int = 210, height: int = 165,
     col = column or (structure_columns[0] if structure_columns and key_kind != "smiles"
                      else mapping.get("ligand"))
 
+    raw = sessions.raw_table(session_id)
+    excluded = set(sessions.excluded_rows(session_id))
     if clean and not column and key_kind == "smiles":
         table = sessions.clean_table(session_id)
         ligands = table["ligand_smiles"].tolist()
         names = (_labels(table["ligand_name"])
                  if "ligand_name" in table.columns else [None] * len(ligands))
         source = "the confirmed table, one row per molecule"
+        # One drawn molecule can stand for several rows of the file, so removing
+        # it has to remove all of them - the rows are matched back by canonical
+        # SMILES, which is the same key the tidy table was built on.
+        rows = _rows_by_molecule(raw, col, ligands)
     elif col:
-        table = sessions.raw_table(session_id)
+        table = raw
         if col not in table.columns:
             raise HTTPException(400, (
                 f"'{col}' is not a column in this file, which has "
@@ -417,16 +435,57 @@ def session_structures(session_id: str, width: int = 210, height: int = 165,
         names = (_labels(table[name_col]) if name_col in table.columns
                  else [None] * len(ligands))
         source = f"column '{col}' of the file as uploaded, one row per experiment"
+        rows = [[i] for i in range(len(table))]
     else:
         raise HTTPException(400, (
             "No structure column is annotated yet, so there is nothing to draw. "
             "Mark the column of SMILES as a reaction input under 'What each "
             "column is'."))
 
-    return ok({**depict.gallery(ligands, names, width, height, limit),
+    gal = depict.gallery(ligands, names, width, height, limit)
+    # Each drawn structure carries the rows of the uploaded file it stands for,
+    # so the gallery can offer to remove it: the interface sends those row
+    # numbers straight back and never has to guess the mapping itself.
+    for i, it in enumerate(gal["items"]):
+        it["rows"] = rows[i] if i < len(rows) else []
+        it["excluded"] = bool(it["rows"]) and all(r in excluded for r in it["rows"])
+    return ok({**gal,
                "column": col, "source": source,
                "structure_columns": structure_columns,
+               "excluded_rows": sorted(excluded),
+               "n_rows_in_file": int(len(raw)),
                "confirmed_mapping": bool(clean)})
+
+
+def _rows_by_molecule(raw, col, ligands) -> list[list[int]]:
+    """For each drawn molecule, the rows of the uploaded file holding it.
+
+    Matched on the canonical SMILES rather than the text, for the reason every
+    other join here is: `c1ccncc1` and `C1=CC=CN=C1` are one pyridine and a text
+    comparison says otherwise - which would present as a molecule that cannot be
+    removed rather than as a broken lookup.
+    """
+    if not col or col not in getattr(raw, "columns", []):
+        return [[] for _ in ligands]
+    where: dict[str, list[int]] = {}
+    for i, v in enumerate(raw[col].tolist()):
+        key = chem.canonical_smiles(v) if isinstance(v, str) else None
+        if key is not None:
+            where.setdefault(key, []).append(i)
+    return [where.get(chem.canonical_smiles(s) or "", []) for s in ligands]
+
+
+@app.post("/api/sessions/{session_id}/excluded-rows")
+def set_excluded_rows(session_id: str, body: dict):
+    """Remove rows of the uploaded file from the run, or put them back.
+
+    The whole list is sent each time rather than a delta, so what the interface
+    shows ticked and what the session holds cannot drift apart.
+    """
+    try:
+        return ok(sessions.set_excluded_rows(session_id, body.get("rows") or []))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/sessions/{session_id}/group-columns")
@@ -589,6 +648,39 @@ def remote_feature_drift():
 # matches in declaration order, so with the parameterised route first,
 # `/api/features/remote` resolves as key="remote" and returns
 # "Unknown feature database 'remote'" - which is what happened.
+@app.get("/api/features/pipelines")
+def feature_pipelines():
+    """The descriptor-pipeline repositories this app has been pointed at."""
+    return ok({"roots": orca_pipeline.roots()})
+
+
+@app.post("/api/features/pipelines/scan")
+def scan_feature_pipeline(body: dict):
+    """Every library an orca_descriptors repository describes.
+
+    One path instead of three per library: the repo's own specs/*.yaml say
+    where each library's table, numbering and geometries are. See
+    `orca_pipeline.scan`."""
+    found = orca_pipeline.scan(str(body.get("path") or ""))
+    if found["ok"] and body.get("remember", True):
+        orca_pipeline.remember(found["root"])
+    return ok(found)
+
+
+@app.post("/api/features/pipelines/forget")
+def forget_feature_pipeline(body: dict):
+    return ok({"roots": orca_pipeline.forget(str(body.get("path") or ""))})
+
+
+@app.post("/api/features/pipelines/install")
+def install_from_pipeline(body: dict):
+    """Connect one library of a pipeline repository: table, generated metadata
+    and geometries together. Nothing is written into the repository."""
+    return ok(orca_pipeline.install(
+        str(body.get("path") or ""), str(body.get("name") or ""),
+        body.get("key") or None))
+
+
 @app.get("/api/features/{key}")
 def feature_detail(key: str):
     fs = features.get_set(key)
@@ -601,6 +693,37 @@ def feature_detail(key: str):
 def connect_features(body: dict):
     """Point a database name at a folder elsewhere on this machine."""
     return ok(features.connect(body["key"], body["path"], body.get("note", "")))
+
+
+@app.get("/api/features/{key}/structures")
+def feature_structures(key: str):
+    """Whether this database's conformer geometries are connected, and what
+    they cover. Absent is a warning, not an error: only the 3D view is lost."""
+    return ok(conformers.available(features.get_set(key)))
+
+
+@app.post("/api/features/{key}/structures/scan")
+def feature_structures_scan(key: str, body: dict):
+    """Look in a folder for the tables that locate this database's geometries.
+
+    Matched against THIS database rather than taken on header shape alone: a
+    calculation folder holds tables for several libraries. See
+    `conformers.discover`."""
+    fs = features.get_set(key)
+    found = conformers.discover(fs, str(body.get("path") or ""))
+    if found["ok"]:
+        found["config"] = conformers.config_from(found, fs)
+    return ok(found)
+
+
+@app.post("/api/features/{key}/structures")
+def set_feature_structures(key: str, body: dict):
+    """Save (or, with an empty config, forget) where the geometries are."""
+    fs = features.get_set(key)
+    cfg = body.get("config")
+    if cfg is not None and not isinstance(cfg, dict):
+        raise HTTPException(400, "config must be an object, or null to forget it")
+    return ok(conformers.save(fs, cfg or None))
 
 
 @app.post("/api/features/{key}/disconnect")
@@ -1192,6 +1315,52 @@ def run_descriptor(run_id: str, name: str):
         RUNS_DIR / _safe_id("run", run_id), name))
 
 
+@app.get("/api/runs/{run_id}/descriptor-map")
+def run_descriptor_map(run_id: str, name: str, candidate_id: str | None = None):
+    """One descriptor drawn: a schematic of the quantity, the molecules' common
+    core, and every train and hold-out molecule with the site marked.
+    See `descriptor_map.descriptor_map`."""
+    return ok(descriptor_map.descriptor_map(
+        RUNS_DIR / _safe_id("run", run_id), name, candidate_id))
+
+
+@app.get("/api/schematics/{name}")
+def schematic(name: str):
+    """One descriptor-family schematic as SVG. Served as a file and shown in an
+    `<img>`, so a vendored third-party SVG cannot execute script on our page."""
+    return Response(schematics.read(name), media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/runs/{run_id}/conformer")
+def run_conformer(run_id: str, name: str, smiles: str):
+    """The 3D structure behind one condensed descriptor value of one molecule.
+
+    `_lowE` and `_min`/`_max` name a real conformer; a `_boltz` or `_avg` value
+    is an ensemble average and no conformer carries it, so the lowest-energy one
+    comes back marked as a placeholder with the weight it holds. See
+    `conformers.for_descriptor`."""
+    from . import names as _names
+    _safe_id("run", run_id)                 # the id is checked even though the
+    col = str(name).split("::")[-1]         # geometry does not live in the run
+    ax = _names.axes(col)
+    set_key = str(name).partition("::")[0]
+    lib = set_key.split(".", 1)[1] if "." in set_key else set_key
+    fs = features.get_set(lib)
+    key = conformers.molecule_key(fs, smiles)
+    if not key:
+        return ok({"status": "not_found", "reason": (
+            f"'{lib}' has no row for this structure, so its conformers cannot "
+            f"be located.")})
+    stem = col
+    if ax["condensation"]:
+        stem = col.rsplit("_", 1)[0]
+    out = conformers.for_descriptor(fs, key, stem, ax["condensation"], ax["site"])
+    out["descriptor"] = name
+    out["molecule_key"] = key
+    return ok(out)
+
+
 @app.get("/api/runs/{run_id}/table")
 def run_table(run_id: str, which: str = "modelling_table"):
     if which not in ("modelling_table", "descriptor_matrix"):
@@ -1257,6 +1426,107 @@ def model_collinearity(run_id: str, candidate_id: str):
     """
     return ok(collinearity.for_model(_safe_id("run id", run_id),
                                      _safe_id("model id", candidate_id)))
+
+
+@app.get("/api/runs/{run_id}/alternatives")
+def model_alternatives(run_id: str, candidate_id: str, descriptor: str = "",
+                       min_r: float = alternatives.DEFAULT_MIN_R,
+                       max_candidates: int = alternatives.DEFAULT_MAX_CANDIDATES,
+                       score: bool = True):
+    """What else could have stood in each of this model's descriptors' place.
+
+    The descriptors correlated with the ones the model chose - the near-duplicates
+    preprocessing pruned above all - and, for each, the model you would have if
+    you swapped it in, scored on the same folds as the leaderboard. Read-only:
+    nothing is written back and no swap is adopted, because picking the best of
+    twenty scored swaps is a search and its maximum is biased upward.
+    """
+    if not (0.0 <= min_r <= 1.0):
+        raise HTTPException(400, (
+            f"min_r must be between 0 and 1; {min_r} is not a correlation. "
+            f"Below about 0.8 a swap is a different descriptor rather than "
+            f"another reading of the same one."))
+    if not (1 <= max_candidates <= 100):
+        raise HTTPException(400, (
+            f"max_candidates must be between 1 and 100; each one costs a full "
+            f"cross-validation, which is seconds with a random forest."))
+    try:
+        return ok(alternatives.for_model(
+            _safe_id("run id", run_id), _safe_id("model id", candidate_id),
+            descriptor or None, float(min_r), int(max_candidates), bool(score)))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc).strip('"'))
+
+
+def _replacements(body: dict) -> dict[str, str]:
+    """The {descriptor out: descriptor in} map, checked for shape.
+
+    Accepts the mapping directly or as a list of {out, in} pairs, because the
+    interface builds it one row at a time and a JSON object with descriptor
+    names as keys is awkward to assemble there.
+    """
+    raw = body.get("replacements")
+    if isinstance(raw, list):
+        try:
+            raw = {str(d["out"]): str(d["in"]) for d in raw}
+        except (KeyError, TypeError) as exc:
+            raise HTTPException(400, (
+                "Each replacement must be an object with an 'out' descriptor "
+                "and an 'in' one.")) from exc
+    if not isinstance(raw, dict) or not raw:
+        raise HTTPException(400, (
+            "No replacement was given. Send 'replacements' as a mapping from "
+            "each descriptor being replaced to the one replacing it."))
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+@app.post("/api/runs/{run_id}/alternatives/combination")
+def alternatives_combination(run_id: str, body: dict):
+    """Score the model with several descriptors replaced at once, writing nothing.
+
+    The one-at-a-time table cannot answer "are these two better together": two
+    swaps that each look neutral can be worth having jointly, and two that each
+    look like gains can be measuring the same thing twice. This fits the
+    combination, on the leaderboard's own folds, and reports it beside each
+    swap's value alone.
+    """
+    try:
+        return ok(alternatives.combination(
+            _safe_id("run id", run_id),
+            _safe_id("model id", body.get("candidate_id", "")),
+            _replacements(body)))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc).strip('"'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/runs/{run_id}/alternatives/adopt")
+def alternatives_adopt(run_id: str, body: dict):
+    """Add the swapped model to this run, re-fitted and re-tested as its own model.
+
+    Not a promotion of the preview's number: the model is cross-validated on the
+    run's protocol, given its own permutation test with the descriptors held
+    fixed, assessed and reranked. What cannot be undone is that the combination
+    was chosen by reading cross-validated scores, so the new model carries an
+    `adopted_swap` record saying so.
+    """
+    n_perm = body.get("n_permutations")
+    if n_perm is not None and not (0 < int(n_perm) <= 10000):
+        raise HTTPException(400, (
+            f"n_permutations must be between 1 and 10000; {n_perm} is not a "
+            f"null distribution."))
+    try:
+        return ok(pipeline.adopt_descriptor_swap(
+            _safe_id("run id", run_id),
+            _safe_id("model id", body.get("candidate_id", "")),
+            _replacements(body),
+            None if n_perm is None else int(n_perm),
+            body.get("n_combinations_scored")))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc).strip('"'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/runs/{run_id}/save-model")

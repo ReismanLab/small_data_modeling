@@ -181,6 +181,12 @@ details { margin-top: 8px; }
   background: #fff; text-align: center;
 }
 .sgrid figure.unreadable { border-color: var(--red); background: var(--red-soft); }
+/* The gallery doubles as a checklist on the data step. The whole card is the
+   hit area - a 13px checkbox is not a target a chemist should have to find. */
+.sgrid figure.pickable { cursor: pointer; position: relative; }
+.sgrid figure.picked { border-color: var(--blue); background: var(--blue-soft); box-shadow: 0 0 0 2px var(--blue) inset; }
+.sgrid figure.removed { opacity: 0.45; }
+.sgrid figure input.pick { position: absolute; top: 6px; left: 6px; margin: 0; }
 .sgrid figure img { width: 100%; height: auto; display: block; }
 .sgrid figcaption {
   font-size: 11px; color: var(--muted); margin-top: 4px;

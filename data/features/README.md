@@ -153,6 +153,131 @@ model by swapping a chosen descriptor for its siblings. Descriptors you do not
 list still work — they land in a bucket called `ungrouped` and are never
 swapped, since nothing declares them comparable.
 
+## Which atom is `N1`? — `descriptor_sites.atom_map`
+
+A descriptor name carries a site token (`%Vbur_atom_C1_…`, `nao_C2_…`), and the
+results page can draw that site on every molecule — but only if the database
+says which atom it is. It cannot be inferred: BUNNY's rule is "N2 is the
+sterically bulkier position by buried-volume hemispheres", a property of a 3D
+structure, and the database ships descriptors rather than geometries. Guessing
+would put a red dot on an atom and make it look like a fact.
+
+So add a SMARTS per site:
+
+```json
+"descriptor_sites": {
+  "atoms": ["N1", "N2", "C1", "C2", "Ni"],
+  "atom_map": {
+    "N1": {"smarts": "[n;$(n1ccccc1)]", "atom": 0,
+           "note": "The pyridine nitrogen."},
+    "Ni": {"smarts": "[Ni]", "atom": 0,
+           "note": "The metal of the complex the descriptors were computed on; the
+                    stored structure is the free ligand, so it has no such atom."}
+  },
+  "atom_map_by_ligand_class": { "pyox": { "N1": {"smarts": "...", "atom": 0} } }
+}
+```
+
+`atom` is the 0-based index **within the SMARTS** whose match is the site; it
+defaults to 0. `note` is shown when the SMARTS matches nothing, which is how a
+metal or hydride site says why rather than looking like a failure. A SMARTS that
+matches several atoms is reported as ambiguous and every match is marked —
+picking the first would assert the convention the map exists to record.
+
+Check one before you write it, against the database's own structures:
+
+```
+python descriptors.py sites NiH2_pyox --try "N1=[n;\$(n1ccccc1)]"
+python descriptors.py sites NiH2_pyox
+```
+
+If the database lives in a folder this project must not write into, put the same
+block in `data/features/<key>/sites.json` instead. That file wins over the
+database's own `metadata.json`, and the results page names which one it used.
+Without either, the structures are still drawn — just with nothing marked, and
+with a line saying which database has not recorded it.
+
+## A whole calculation pipeline at once
+
+A library produced by the `orca_descriptors` pipeline is a table, a numbering
+table, a tree of geometries and a metadata block — four things to wire up by
+hand, per library. Its `specs/*.yaml` already say all of it, so on the
+Descriptors step **Connect a descriptor pipeline** takes one path (the folder
+holding `specs/`, `desc_utils/` and `DATA/`), lists every library in it, and
+connects one complete: descriptors, provenance, site labels and structures.
+
+Nothing is copied and nothing is written into the repository. The table is read
+where it sits; the generated `metadata.json` is kept in this project's own
+`data/features/<key>/`, which is read **only when the source folder has none of
+its own** — if the pipeline ever writes one, it wins.
+
+What is generated comes from the spec and nothing else:
+
+| from the spec | |
+|---|---|
+| `name`, `data.root`, `geometry_file` | what it is and where the geometries are |
+| `atoms` | the descriptor sites |
+| `aggregate.stats`, `temperature_K`, `group_by` | the conformer condensations |
+| `output` filename templates | which table is which |
+
+**The level of theory and who ran it are left blank**, because the spec does not
+record them and a guessed provenance is worse than an empty field the interface
+already flags as a gap. Fill them in before the numbers go into a paper.
+
+A table whose spec has been moved or renamed is still listed — its atoms come
+from its numbering table instead — and says so, since reporting "nothing found"
+about a file sitting in the folder would be wrong. Two specs declaring one
+`name` are flagged rather than silently writing to one database.
+
+## The 3D structure behind a value — `conformers`
+
+A condensed descriptor is one number taken from a conformer ensemble, and the
+results page can show the geometry it came from. Point the database at the
+calculation tree; nothing is copied, so the descriptor file's own hash still
+carries the provenance:
+
+```json
+"conformers": {
+  "root": "/path/to/orca_descriptors_prod",
+  "numbering_table": "20260923_<name>_atom_numbering_results.csv",
+  "per_conformer_table": "20260923_<name>_combined_descriptors.csv",
+  "key_column": "inchi", "library_key_column": "inchikey",
+  "path_column": "path", "geometry_column": "xyz_name",
+  "energy_column": "SCF_energy", "atom_index_base": 1
+}
+```
+
+Top level of `metadata.json`, or of `data/features/<key>/sites.json` when the
+database lives in a folder this project must not write into.
+
+**You should not have to write this by hand.** On the Descriptors step, each
+database card has a **Structures** section: give it the calculation folder and
+it finds the tables itself, matching each candidate against *this* database —
+a calculation folder usually holds tables for several libraries, and one real
+tree offered a table covering 0 of 49 of them. It reports what it found before
+anything is saved, and tables under `tests/`, `reference/`, `fixtures/` and the
+like are skipped: a scan once chose a test fixture that happened to cover 78%
+of a library, and would have decided which conformer gave a `_min` from it.
+
+A database with no geometries is **not** a problem — most have none. The card
+says so as a warning, and only the 3D view is unavailable.
+
+**Each condensation needs a different answer and only one is a real structure.**
+
+| suffix | shown |
+|---|---|
+| `_lowE` | the lowest-energy conformer — exact |
+| `_min` / `_max` | the conformer with the smallest/largest value **of that column** — exact, and different columns of one molecule win on different conformers |
+| `_boltz`, `_avg` | the lowest-energy conformer as a **placeholder**, labelled as one, with the weight it carries and how many conformers reach 90% — an ensemble average is carried by no single structure |
+
+`numbering_table` alone is enough for `_lowE` and `_boltz`. `_min`/`_max` need
+`per_conformer_table`, because the aggregation that wrote the `_min` column used
+a plain `min()` and never recorded which conformer won; without that table the
+panel refuses and says so rather than showing the lowest-energy one instead.
+
+The numbering table also gives the site atom per conformer, so in 3D the marked
+atom is the one the descriptor was computed against — not a SMARTS match.
+
 ## Adding columns later
 
 Start computing a new descriptor and the batch that introduces it has a column

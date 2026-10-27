@@ -4079,7 +4079,14 @@ def test_the_remote_library_routes_are_declared_before_the_key_route():
     key_route = paths.index("/api/features/{key}")
     for literal in ("/api/features/remote",
                     "/api/features/remote/{key}/install",
-                    "/api/features/remote/drift"):
+                    "/api/features/remote/drift",
+                    # the same trap, walked into again when the pipeline routes
+                    # were added below the catch-all: GET /api/features/pipelines
+                    # came back "Unknown feature database 'pipelines'"
+                    "/api/features/pipelines",
+                    "/api/features/pipelines/scan",
+                    "/api/features/pipelines/install",
+                    "/api/features/pipelines/forget"):
         assert literal in paths, literal
         assert paths.index(literal) < key_route, (
             f"{literal} is declared after /api/features/{{key}}, which will "
@@ -6071,6 +6078,59 @@ def test_the_ddg_temperature_can_be_set_and_is_recorded():
     finally:
         restore()
 
+def test_removing_a_structure_removes_every_row_of_that_molecule():
+    """The gallery doubles as a checklist, and a drawn molecule is not a row.
+
+    Two spellings of one pyridine are one structure over two rows, so removing
+    it has to remove both - a row-wise removal would leave the other spelling in
+    the table, under the same canonical key, and the chemist would see the
+    molecule they just removed still there. Guards three things besides: the
+    tidy table is rebuilt (so the counts shown are the ones the run uses),
+    `source_row` keeps naming the row of the sheet rather than renumbering after
+    the gap, and removing everything is refused.
+    """
+    import json
+    import tempfile
+    from backend import chem, main, sessions
+
+    if not chem.rdkit_available():
+        return
+    smis = ["c1ccncc1", "C1=CC=CN=C1"] + [f"C{'C' * i}O" for i in range(1, 12)]
+    df = pd.DataFrame({"lig": smis, "ee": [10 + 5 * i for i in range(len(smis))]})
+    ann = {"lig": {"role": "input", "kind": "catalyst", "identity": "smiles"},
+           "ee": {"role": "label", "kind": "ee"}}
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp()); csv = d / "t.csv"
+        df.to_csv(csv, index=False, encoding="utf-8")
+        sid = sessions.create(csv, "t.csv")["session_id"]
+        st = sessions.set_mapping(sid, {"columns": ann}, "none")
+        assert st["clean"]["n_rows"] == len(smis)
+
+        gal = json.loads(main.session_structures(sid).body)
+        first = gal["items"][0]
+        assert first["rows"] == [0, 1], first["rows"]     # one molecule, two rows
+        assert gal["n_rows_in_file"] == len(smis)
+
+        st = sessions.set_excluded_rows(sid, first["rows"])
+        assert st["excluded_rows"] == [0, 1]
+        assert st["clean"]["n_rows"] == len(smis) - 2
+        rows = sessions.clean_table(sid)["source_row"].tolist()
+        assert rows[0] == 4, rows[:3]       # row 4 of the sheet, not renumbered
+
+        st = sessions.set_excluded_rows(sid, [])          # and reversible
+        assert st["clean"]["n_rows"] == len(smis)
+
+        for bad in (list(range(len(smis))), [len(smis)]):
+            try:
+                sessions.set_excluded_rows(sid, bad)
+                raise AssertionError(f"{bad} must be refused")
+            except ValueError as e:
+                assert "row" in str(e).lower(), str(e)
+    finally:
+        restore()
+
+
 def test_coverage_under_an_id_key_looks_up_the_structure_column():
     """A table keyed on a ligand id ("32", "34"...) with a SMILES input beside it.
     Coverage compared the ROW KEY with the library, so every id was unreadable,
@@ -6230,6 +6290,867 @@ def test_connecting_a_single_file_reads_that_file_and_not_its_folder():
     finally:
         features.FEATURES_DIR = old
     assert s["usable"] and s["n_ligands"] == 2 and s["n_descriptors"] == 1, s
+
+
+# --------------------------------------------------------------------------- #
+# the descriptor structure view: schematic, common core, per-molecule site
+# --------------------------------------------------------------------------- #
+def test_a_site_matching_several_atoms_is_ambiguous_and_marks_every_one():
+    """Taking the first match would silently assert the convention the site map
+    exists to carry - BUNNY's N1/N2 is a buried-volume rule, so a SMARTS that
+    cannot tell two nitrogens apart must say so, not pick one.
+    """
+    from backend import sites
+    smap = {"N1": {"smarts": "[n]", "atom": 0}, "C2": {"smarts": "[#6]", "atom": 0}}
+    one = sites.resolve("c1ccncc1", smap, "N1")
+    assert one["status"] == "resolved" and len(one["atoms"]) == 1
+    many = sites.resolve("c1ccncc1", smap, "C2")
+    assert many["status"] == "ambiguous" and len(many["atoms"]) == 5
+    assert "5 atoms" in many["reason"]
+
+
+def test_a_library_with_no_site_map_says_so_and_names_the_key_to_add():
+    """A library that has not recorded which atom N1 is must leave the structure
+    unmarked and name the fix - an unmarked guess reads as a fact about the data.
+    """
+    from backend import sites
+    r = sites.resolve("c1ccncc1", None, "N1", "some_library")
+    assert r["status"] == "unmapped" and r["atoms"] == []
+    assert "some_library" in r["reason"] and sites.MAP_KEY in r["reason"]
+    assert "descriptors.py sites" in r["reason"]
+
+
+def test_a_sites_overlay_wins_over_the_librarys_own_metadata():
+    """A connected library may live in a folder this project must not write into,
+    so the map has to be storable project-side; and the local one is the more
+    specific statement, so it must win rather than be shadowed.
+    """
+    import json
+    import tempfile
+    from backend import features, sites
+    d = Path(tempfile.mkdtemp()) / "lib"
+    d.mkdir()
+    (d / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES",
+        "descriptor_sites": {"atom_map": {"N1": {"smarts": "[N]", "atom": 0}}}}),
+        encoding="utf-8")
+    pd.DataFrame({"SMILES": ["c1ccncc1"], "a": [1.0]}).to_csv(
+        d / "table.csv", index=False, encoding="utf-8")
+    fs = features.FeatureSet(d)
+    m, src = sites.site_map(fs)
+    assert m["N1"]["smarts"] == "[N]" and "metadata.json" in src
+    (d / sites.OVERLAY).write_text(json.dumps(
+        {"atom_map": {"N1": {"smarts": "[n]", "atom": 0}}}), encoding="utf-8")
+    m, src = sites.site_map(features.FeatureSet(d))
+    assert m["N1"]["smarts"] == "[n]" and sites.OVERLAY in src
+
+
+def test_a_common_core_lists_the_molecules_it_does_not_match():
+    """An MCS quietly computed over the molecules that happen to match describes
+    a different set from the one the model was fitted on.
+    """
+    from backend import depict
+    if not depict.RDKIT:
+        return
+    shared = ["c1ccc(-c2ccccn2)nc1", "Cc1cccc(-c2ccccn2)n1",
+              "CC(C)(C)[C@H]1COC(c2ccccn2)=N1", "FC(F)(F)c1ccc(-c2ccccn2)nc1"]
+    core = depict.common_core(shared)
+    assert core["smarts"] and core["n_atoms"] >= 6
+    assert core["n_molecules"] == 4 and core["n_matched"] == 4
+    assert core["unmatched"] == [] and not core["note"]
+    # an unreadable structure is listed, not dropped: the gallery still shows it
+    with_bad = depict.common_core(shared + ["not a smiles"])
+    assert with_bad["unmatched"] == ["not a smiles"]
+    # nothing in common says so, rather than offering a one-atom "core"
+    none = depict.common_core(shared + ["CCCCCCO"])
+    assert none["smarts"] is None and "no substructure in common" in none["note"]
+
+
+def test_every_descriptor_family_in_a_connected_library_has_a_schematic_or_is_listed():
+    """A new library must not silently get blank pictures: a stem is either
+    illustrated or deliberately recorded as one we do not illustrate.
+    """
+    from backend import features, names, schematics
+    seen = unknown = 0
+    for fs in features.list_sets():
+        try:
+            cols = list(fs.descriptor_columns)[:400]
+        except Exception:
+            continue
+        for c in cols:
+            seen += 1
+            if schematics.for_name(c) is None:
+                stem = names.axes(c)["stem"].lower()
+                if not any(u in stem for u in schematics.UNILLUSTRATED):
+                    unknown += 1
+    if seen:
+        assert unknown / seen < 0.5, (
+            f"{unknown} of {seen} descriptors have neither a schematic nor an "
+            f"entry in schematics.UNILLUSTRATED")
+
+
+def test_names_axes_reads_a_lowercase_condensation_and_a_hydride_site():
+    """The ORCA-derived pyox library writes `_boltz` and `_lowE` and uses H1/H2
+    sites. Matching is exact, so without the aliases `axes` returned None for
+    every one of its columns and its swap groups were silently empty.
+    """
+    from backend import names
+    a = names.axes("%Vbur_atom_C1_radius_2.0_boltz")
+    assert a["condensation"] == "Boltz" and a["site"] == "C1" and a["radius"] == "2.0"
+    assert names.axes("nao_H1_Val-1s_occupancy_lowE")["condensation"] == "low_E"
+    assert names.axes("nao_H1_Val-1s_occupancy_lowE")["site"] == "H1"
+    # the canonical spelling still parses, and groups with the lowercase one
+    assert names.axes("HOMO_Boltz")["condensation"] == "Boltz"
+
+
+def test_a_descriptor_map_covers_every_train_and_hold_out_molecule_once():
+    """The gallery is the model's own split. A molecule drawn twice, or a hold-out
+    molecule drawn as training, would misreport what the model was fitted on.
+    """
+    from backend import descriptor_map, interactive
+    run = next((d for d in sorted(Path("data/runs").glob("run-*"), reverse=True)
+                if (d / "results.json").exists()
+                and (d / "artifacts" / "descriptor_matrix.csv").exists()), None)
+    if run is None:
+        return
+    import json as _json
+    results = _json.loads((run / "results.json").read_text(encoding="utf-8"))
+    models = results["models"]
+    models = list(models.values()) if isinstance(models, dict) else models
+    model = sorted(models, key=lambda m: m.get("rank", 1e9))[0]
+    name = model["features"][0]
+    out = descriptor_map.descriptor_map(run, name)
+    if out.get("molecules") is None or not out["molecules"]:
+        return
+    smiles = [m["smiles"] for m in out["molecules"]]
+    assert len(set(smiles)) == len(smiles), "a molecule is drawn twice"
+    train, test = interactive._ligands_for(run, model)
+    assert out["n_test_molecules"] == len({s for s in test if s})
+    assert out["n_train_molecules"] == len({s for s in train if s} - {s for s in test if s})
+    assert {m["split"] for m in out["molecules"]} <= {"train", "hold-out"}
+    for m in out["molecules"]:
+        assert m["svg"].startswith("<?xml") or m["svg"].startswith("<svg")
+    # an unknown descriptor refuses rather than drawing an empty gallery
+    try:
+        descriptor_map.descriptor_map(run, "not_a_descriptor")
+        raise AssertionError("an unknown descriptor should refuse")
+    except ValueError:
+        pass
+
+
+def test_the_descriptor_map_and_schematic_routes_reach_their_own_functions():
+    """A helper inserted above a decorated route silently becomes the endpoint -
+    that happened once to the coverage route, and the test below the decorator
+    kept passing because it called the function directly.
+    """
+    from backend import main
+    by_path = {r.path: r.endpoint.__name__ for r in main.app.routes
+               if hasattr(r, "endpoint")}
+    assert by_path["/api/runs/{run_id}/descriptor-map"] == "run_descriptor_map"
+    assert by_path["/api/schematics/{name}"] == "schematic"
+
+
+def test_a_schematic_is_served_only_from_its_own_folder():
+    """The name arrives from the browser and becomes a path."""
+    from backend import schematics
+    assert schematics.read("buried_volume.svg")[:4] == b"<svg"
+    for bad in ("../names.py", "/etc/passwd", "ATTRIBUTION.md", "nope.svg"):
+        try:
+            schematics.read(bad)
+            raise AssertionError(f"{bad} should be refused")
+        except KeyError:
+            pass
+
+
+def test_the_recent_files_list_is_one_entry_per_file_not_per_session():
+    """Re-uploading one spreadsheet must not fill the list with the same file.
+
+    `list_sessions` already records that one file fragments across re-uploads -
+    four sessions sharing one sha256_16 - so a "recently used" list keyed on
+    the session would offer the same spreadsheet four times and bury the file
+    the chemist is looking for. Also guards the `stored` flag: the interface
+    offers "start again" on it, and without it the refusal arrives after the
+    click.
+    """
+    import tempfile
+    import time
+    import pandas as pd
+    from backend import sessions
+
+    restore, _d = _temp_sessions()
+    try:
+        d = Path(tempfile.mkdtemp())
+        a, b = d / "a.csv", d / "b.csv"
+        pd.DataFrame({"lig": ["CCO", "CCC"], "ee": [40, 50]}).to_csv(
+            a, index=False, encoding="utf-8")
+        pd.DataFrame({"lig": ["CCN"], "ee": [10]}).to_csv(
+            b, index=False, encoding="utf-8")
+        first = sessions.create(a, "a.csv")
+        # `created_utc` has one-second granularity, so the three sessions need
+        # distinct seconds for "newest first" to be a real assertion here.
+        time.sleep(1.1)
+        again = sessions.create(a, "a.csv")  # the same file again
+        time.sleep(1.1)
+        sessions.create(b, "b.csv")
+
+        recent = sessions.recent_files()
+        assert len(recent) == 2, [r["file"] for r in recent]
+        by_file = {r["file"]: r for r in recent}
+        assert by_file["a.csv"]["n_sessions"] == 2
+        assert by_file["b.csv"]["n_sessions"] == 1
+        assert all(r["stored"] for r in recent)
+        # newest first, and the newest session of a file is the one offered
+        assert recent[0]["file"] == "b.csv", [r["file"] for r in recent]
+        assert by_file["a.csv"]["session_id"] == again["session_id"]
+
+        # `duplicate` re-reads the stored copy the same way, into a session with
+        # no mapping - starting over is usually about changing the mapping.
+        dup = sessions.duplicate(first["session_id"])
+        assert dup["session_id"] != first["session_id"]
+        assert dup["file"]["n_rows"] == first["file"]["n_rows"]
+        assert dup["file"]["header_row"] == first["file"]["header_row"]
+        assert "clean" not in dup
+
+        # a file whose stored copy is gone is listed, flagged, and refused
+        Path(first["file"]["stored_at"]).unlink()
+        assert by_file["a.csv"]["session_id"] != first["session_id"]
+        try:
+            sessions.duplicate(first["session_id"])
+            raise AssertionError("a missing upload must be refused")
+        except FileNotFoundError as e:
+            assert "Upload the file again" in str(e)
+    finally:
+        restore()
+
+
+def test_a_boltzmann_value_is_shown_as_a_placeholder_and_says_so():
+    """A `_boltz` descriptor is a weighted average over the ensemble and NO
+    conformer carries it. Showing the lowest-energy one unlabelled would present
+    a structure as the one the number came from.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    d = Path(tempfile.mkdtemp())
+    lib = d / "lib"
+    (lib / "DATA" / "M" / "conf_1").mkdir(parents=True)
+    (lib / "DATA" / "M" / "conf_2").mkdir(parents=True)
+    for n, e in (("conf_1", -10.0), ("conf_2", -9.98)):
+        (lib / "DATA" / "M" / n / "g.xyz").write_text(
+            "1\nE\nH 0.0 0.0 0.0\n", encoding="utf-8")
+    pd.DataFrame({"path": ["DATA/M/conf_1/", "DATA/M/conf_2/"],
+                  "xyz_name": ["g", "g"], "inchi": ["K", "K"],
+                  "SCF_energy": [-10.0, -9.98], "C2": [1, 1]}).to_csv(
+        lib / "num.csv", index=False, encoding="utf-8")
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES",
+        "descriptor_sites": {},
+        "conformers": {"root": str(lib), "numbering_table": "num.csv",
+                       "key_column": "inchi"}}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "x_boltz": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+    fs = features.FeatureSet(lib)
+
+    boltz = conformers.for_descriptor(fs, "K", "x", "Boltz", site="C2")
+    assert boltz["status"] == "ok" and boltz["is_placeholder"] is True
+    assert "no single conformer carries it" in boltz["basis"]
+    assert boltz["conformer"] == "conf_1" and boltz["xyz"]
+    assert boltz["site_atom"] == 0           # 1-based in the table, 0-based out
+
+    low = conformers.for_descriptor(fs, "K", "x", "low_E")
+    assert low["is_placeholder"] is False and low["conformer"] == "conf_1"
+
+    # min/max names a real conformer, and without the table that records which
+    # one it refuses rather than substituting the lowest-energy one
+    mn = conformers.for_descriptor(fs, "K", "x", "min")
+    assert mn["status"] == "no_per_conformer_table" and mn["xyz"] is None
+    assert "extract" in mn["reason"] and "_min" in mn["reason"]
+
+    # with the table, min names the conformer holding this column's smallest
+    # value - which is often one nothing populates, and that is said
+    pd.DataFrame({"path": ["DATA/M/conf_1/", "DATA/M/conf_2/"],
+                  "inchi": ["K", "K"], "x": [5.0, 1.0]}).to_csv(
+        lib / "per.csv", index=False, encoding="utf-8")
+    meta = json.loads((lib / "metadata.json").read_text(encoding="utf-8"))
+    meta["conformers"]["per_conformer_table"] = "per.csv"
+    (lib / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    fs2 = features.FeatureSet(lib)
+    mn = conformers.for_descriptor(fs2, "K", "x", "min")
+    assert mn["status"] == "ok" and mn["conformer"] == "conf_2"
+    assert mn["is_placeholder"] is False
+    # conf_2 is the higher-energy one, so the population caveat fires
+    assert mn["population_note"] and "not a structure the reaction spends time in" \
+        in mn["population_note"]
+    mx = conformers.for_descriptor(fs2, "K", "x", "max")
+    assert mx["conformer"] == "conf_1" and mx["population_note"] is None
+
+
+def test_boltzmann_weights_match_the_aggregation_that_made_the_column():
+    """Our weights must be the ones that produced the `_boltz` values, or the
+    percentage shown beside a placeholder describes a different ensemble.
+    """
+    import math
+    from backend import conformers
+    w = conformers.weights([-10.0, -10.0])
+    assert abs(sum(w) - 1.0) < 1e-12 and abs(w[0] - 0.5) < 1e-12
+    e = [-10.0, -9.9990]
+    w = conformers.weights(e)
+    kt = conformers.KB_HARTREE_PER_K * 298.15
+    expect = math.exp(-(e[1] - e[0]) / kt)
+    assert abs(w[1] / w[0] - expect) < 1e-9
+    assert conformers.weights([]) == []
+
+
+def test_the_conformer_route_reaches_its_own_function():
+    from backend import main
+    by_path = {r.path: r.endpoint.__name__ for r in main.app.routes
+               if hasattr(r, "endpoint")}
+    assert by_path["/api/runs/{run_id}/conformer"] == "run_conformer"
+
+
+def test_discovery_never_picks_a_test_fixture_as_the_conformer_table():
+    """A scan of the real calculation tree chose
+    `tests/reference/library_per_conformer_condensed_json.csv` - a fixture that
+    happened to cover 78% of the library - and would have decided which
+    conformer gave a `_min` from it. Coverage alone cannot catch that, because a
+    fixture is usually derived from the real data.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    rows = {"path": ["DATA/M/conf_1/"], "xyz_name": ["g"], "inchi": ["K"],
+            "SCF_energy": [-1.0]}
+    desc = {**rows, **{f"d{i}": [float(i)] for i in range(60)}}
+    (root / "tests" / "reference").mkdir(parents=True)
+    pd.DataFrame(desc).to_csv(root / "tests" / "reference" / "fixture.csv",
+                              index=False, encoding="utf-8")
+    pd.DataFrame(rows).to_csv(root / "num.csv", index=False, encoding="utf-8")
+
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES"}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"],
+                  **{f"d{i}_min": [1.0] for i in range(60)}}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+    fs = features.FeatureSet(lib)
+
+    found = conformers.discover(fs, str(root))
+    assert found["ok"] and found["numbering"]["file"] == "num.csv"
+    assert found["per_conformer"] is None, "a fixture was taken for real data"
+    assert "cannot be traced" in found["per_conformer_note"]
+    assert not any("fixture.csv" == c["file"] for c in found["candidates"])
+
+
+def test_a_table_for_another_library_is_not_used_for_this_one():
+    """A calculation folder holds tables for several libraries, all with the
+    same header shape. Choosing on the header alone would silently show another
+    library's geometries.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    pd.DataFrame({"path": ["DATA/O/conf_1/"], "xyz_name": ["g"],
+                  "inchi": ["OTHER"], "SCF_energy": [-1.0]}).to_csv(
+        root / "other.csv", index=False, encoding="utf-8")
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES"}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "x_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+    found = conformers.discover(features.FeatureSet(lib), str(root))
+    assert not found["ok"] and "other molecules" in found["reason"]
+
+
+def test_a_database_without_geometries_warns_rather_than_failing():
+    """Geometries are optional - most databases are a table and nothing else.
+    Their absence must read as "the 3D view is unavailable", not as an error.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES"}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "x_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+    st = conformers.available(features.FeatureSet(lib))
+    assert st["ok"] is False
+    assert "Everything else on this descriptor still works" in st["reason"]
+    for word in ("error", "failed", "invalid"):
+        assert word not in st["reason"].lower()
+
+
+def test_the_structures_routes_reach_their_own_functions():
+    from backend import main
+    pairs = {(r.path, m) for r in main.app.routes if hasattr(r, "endpoint")
+             for m in (r.methods or [])}
+    assert ("/api/features/{key}/structures", "GET") in pairs
+    assert ("/api/features/{key}/structures", "POST") in pairs
+    assert ("/api/features/{key}/structures/scan", "POST") in pairs
+
+
+def _fake_pipeline(tmp: Path) -> Path:
+    """A minimal orca_descriptors repository: one spec, its table, its tree."""
+    (tmp / "specs").mkdir(parents=True)
+    (tmp / "specs" / "lib.yaml").write_text(
+        "name: L1\n"
+        "data:\n  root: DATA/L1\n  geometry_file: optimization.xyz\n"
+        "atoms:\n  N1: N\n  C2: C\n"
+        "numbering:\n  backend: smarts\n  index_base: 1\n"
+        "aggregate:\n  group_by: inchi\n  energy_column: SCF_energy\n"
+        "  temperature_K: 298.15\n  stats: [min, max, lowE, boltz]\n",
+        encoding="utf-8")
+    (tmp / "DATA" / "L1" / "K" / "conf_1").mkdir(parents=True)
+    (tmp / "DATA" / "L1" / "K" / "conf_1" / "optimization.xyz").write_text(
+        "1\nE\nH 0 0 0\n", encoding="utf-8")
+    pd.DataFrame({"inchi": ["K"], "smiles": ["CCO"], "n_conformers": [1],
+                  "x_min": [1.0], "x_boltz": [1.1]}).to_csv(
+        tmp / "20260101_L1_descriptors.csv", index=False, encoding="utf-8")
+    pd.DataFrame({"path": ["DATA/L1/K/conf_1/"], "xyz_name": ["optimization"],
+                  "inchi": ["K"], "SCF_energy": [-1.0], "N1": [1], "C2": [1]}).to_csv(
+        tmp / "20260101_L1_atom_numbering_results.csv", index=False,
+        encoding="utf-8")
+    return tmp
+
+
+def test_a_pipeline_repository_lists_its_libraries_from_its_own_specs():
+    """One path instead of three per library. A spec with no table yet is
+    listed and said to have none, rather than hidden: "it is not in the list"
+    reads as "the pipeline cannot produce it".
+    """
+    import tempfile
+    from backend import orca_pipeline
+    tmp = _fake_pipeline(Path(tempfile.mkdtemp()))
+    (tmp / "specs" / "later.yaml").write_text(
+        "name: L2\ndata:\n  root: DATA/L2\natoms:\n  N1: N\n"
+        "aggregate:\n  stats: [min]\n", encoding="utf-8")
+
+    found = orca_pipeline.scan(str(tmp))
+    assert found["ok"]
+    by = {l["name"]: l for l in found["libraries"]}
+    assert by["L1"]["has_descriptors"] and by["L1"]["has_geometries"]
+    assert by["L1"]["atoms"] == ["N1", "C2"] and by["L1"]["date"] == "20260101"
+    assert by["L2"]["has_descriptors"] is False and "aggregated table" in by["L2"]["note"]
+
+    # a folder that is not one of these repositories says so, naming what it wants
+    other = orca_pipeline.scan(str(tmp / "DATA"))
+    assert not other["ok"] and "specs/" in other["reason"]
+
+
+def test_installing_a_pipeline_library_brings_metadata_and_geometries_together():
+    """The point of the one-path connect: a library arrives usable, with its
+    provenance and its structures, without a hand-written metadata block.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features, orca_pipeline
+    tmp = _fake_pipeline(Path(tempfile.mkdtemp()))
+    old = features.FEATURES_DIR
+    features.FEATURES_DIR = orca_pipeline.FEATURES_DIR = Path(tempfile.mkdtemp())
+    try:
+        out = orca_pipeline.install(str(tmp), "L1", "lib1")
+        assert out["usable"] and out["geometries_connected"]
+        fs = features.get_set("lib1")
+        # the generated metadata is OURS, kept here, never written into the repo
+        assert not (tmp / "metadata.json").exists()
+        assert fs.meta_source and "lib1" in fs.meta_source
+        assert fs.meta["descriptor_sites"]["atoms"] == ["N1", "C2"]
+        assert "boltz" in fs.meta["conformer_condensations"]
+        # the blanks are blank on purpose, and reported as gaps
+        assert fs.meta["computation"]["level_of_theory"] == ""
+        assert any("level_of_theory" in p for p in fs.metadata_problems)
+        # bookkeeping is not offered as a descriptor
+        assert "n_conformers" not in list(fs.descriptor_columns)
+        # and the geometries came with it
+        st = conformers.available(fs)
+        assert st["ok"] and st["n_conformers"] == 1
+    finally:
+        features.FEATURES_DIR = orca_pipeline.FEATURES_DIR = old
+
+
+def test_a_sources_own_metadata_beats_the_generated_overlay():
+    """The overlay exists only because a connected folder may be unwritable. If
+    the pipeline ever writes its own metadata.json, that is the authority.
+    """
+    import json
+    import tempfile
+    from backend import features
+    src = Path(tempfile.mkdtemp()) / "src"
+    src.mkdir()
+    (src / "metadata.json").write_text(json.dumps({
+        "name": "theirs", "label": "theirs", "version": "9",
+        "computation": {}, "provenance": {}, "ligand_column": "SMILES"}),
+        encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "a": [1.0]}).to_csv(
+        src / "t.csv", index=False, encoding="utf-8")
+    d = Path(tempfile.mkdtemp()) / "key"
+    d.mkdir()
+    (d / "source.json").write_text(json.dumps({"path": str(src), "file": "t.csv"}),
+                                   encoding="utf-8")
+    (d / "metadata.json").write_text(json.dumps({
+        "name": "ours", "label": "ours", "version": "1",
+        "computation": {}, "provenance": {}, "ligand_column": "SMILES"}),
+        encoding="utf-8")
+    fs = features.FeatureSet(d)
+    assert fs.meta["label"] == "theirs" and fs.meta_source is None
+
+
+def test_two_specs_sharing_a_name_are_flagged_rather_than_merged():
+    """The real repository has a copy-paste: two specs declare one `name`, and
+    connecting both would silently write to a single database.
+    """
+    import tempfile
+    from backend import orca_pipeline
+    tmp = _fake_pipeline(Path(tempfile.mkdtemp()))
+    (tmp / "specs" / "copy.yaml").write_text(
+        "name: L1\ndata:\n  root: DATA/L1\natoms:\n  N1: N\n"
+        "aggregate:\n  stats: [min]\n", encoding="utf-8")
+    libs = orca_pipeline.scan(str(tmp))["libraries"]
+    dupes = [l for l in libs if l["name"] == "L1"]
+    assert len(dupes) == 2 and all(l["duplicate_name"] for l in dupes)
+    assert all("also declares the name" in l["note"] for l in dupes)
+
+
+def test_the_pipeline_routes_reach_their_own_functions():
+    from backend import main
+    by = {(r.path, m): r.endpoint.__name__ for r in main.app.routes
+          if hasattr(r, "endpoint") for m in (r.methods or [])}
+    paths = [getattr(r, "path", "") for r in main.app.routes]
+    assert paths.index("/api/features/pipelines") < paths.index("/api/features/{key}")
+    assert by[("/api/features/pipelines", "GET")] == "feature_pipelines"
+    assert by[("/api/features/pipelines/scan", "POST")] == "scan_feature_pipeline"
+    assert by[("/api/features/pipelines/install", "POST")] == "install_from_pipeline"
+
+
+def test_a_structure_column_that_is_not_the_recorded_molecule_is_caught_at_connect():
+    """A real table's `smiles` column held the DIHYDRO species - the free ligand
+    perceived from the complex geometry with the metal's open valences filled
+    with hydrogen - so C13H17F3N2O where its own `inchi` column said C13H15F3N2O.
+    Not a tautomer: a different compound. Every lookup missed, and the only
+    message was "not in the database at all", which points at the user's sheet
+    rather than at the library. The table carries the answer itself.
+    """
+    import json
+    import tempfile
+    from backend import chem, features, orca_pipeline
+    if not chem.rdkit_available():
+        return
+    good = "CC(C)(C)[C@H]1COC(c2ccc(C(F)(F)F)cn2)=N1"
+    bad = "CC(C)(C)[C@H]1COC(=C2C=CC(C(F)(F)F)=CN2)N1"       # two extra H
+    key = chem.inchikey(good)
+    assert key != chem.inchikey(bad), "the fixture must be a different molecule"
+
+    tmp = Path(tempfile.mkdtemp())
+    t = tmp / "t.csv"
+    pd.DataFrame({"inchi": [key], "smiles": [bad], "smiles_noH": [good],
+                  "x_min": [1.0]}).to_csv(t, index=False, encoding="utf-8")
+
+    one = orca_pipeline.check_structures(t, "smiles", "inchi")
+    assert one["ok"] is False and one["agreement"] == 0.0
+    assert one["examples"][0]["recorded"] == key
+    assert "not the molecule the identifier names" in one["note"]
+
+    # and the column that DOES agree is the one chosen, not the first called
+    # "smiles"
+    best = orca_pipeline.best_structure_column(t, "inchi")
+    assert best["column"] == "smiles_noH" and best["ok"] is True
+
+    # with no column agreeing, the best is still used and the mismatch recorded
+    pd.DataFrame({"inchi": [key], "smiles": [bad], "x_min": [1.0]}).to_csv(
+        t, index=False, encoding="utf-8")
+    worst = orca_pipeline.best_structure_column(t, "inchi")
+    assert worst["column"] == "smiles" and worst["ok"] is False
+
+    # which reaches the card as an error, not as silent zero coverage
+    d = Path(tempfile.mkdtemp()) / "lib"
+    d.mkdir()
+    (d / "source.json").write_text(json.dumps({"path": str(tmp), "file": "t.csv"}),
+                                   encoding="utf-8")
+    (d / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "smiles", "structure_column_check": worst}),
+        encoding="utf-8")
+    codes = [q["code"] for q in features.FeatureSet(d).quality_issues()]
+    assert "STRUCTURE_IDENTIFIER_MISMATCH" in codes
+
+
+def test_a_per_conformer_table_is_not_offered_as_a_library():
+    """`*_combined_descriptors.csv` is the per-conformer table OF a library.
+    Taken as one it appeared as "<name>_combined" and offered 349 conformers as
+    349 molecules.
+    """
+    import tempfile
+    from backend import orca_pipeline
+    tmp = _fake_pipeline(Path(tempfile.mkdtemp()))
+    pd.DataFrame({"inchi": ["K"], "smiles": ["CCO"], "x": [1.0]}).to_csv(
+        tmp / "20260101_L1_combined_descriptors.csv", index=False,
+        encoding="utf-8")
+    names = [l["name"] for l in orca_pipeline.scan(str(tmp))["libraries"]]
+    assert names == ["L1"], names
+
+
+def test_the_key_column_is_the_one_the_table_has_not_the_one_the_spec_wants():
+    """A real spec says `group_by: inchikey` where its own table's column is
+    `inchi`; trusting the spec made the table unreadable rather than saying so.
+    """
+    import tempfile
+    from backend import orca_pipeline
+    tmp = _fake_pipeline(Path(tempfile.mkdtemp()))
+    (tmp / "specs" / "lib.yaml").write_text(
+        (tmp / "specs" / "lib.yaml").read_text(encoding="utf-8")
+        .replace("group_by: inchi", "group_by: inchikey"), encoding="utf-8")
+    lib = orca_pipeline.scan(str(tmp))["libraries"][0]
+    assert lib["key_column"] == "inchi"
+
+
+# --------------------------------------------------------------------------- #
+# alternative descriptors for a finished model
+# --------------------------------------------------------------------------- #
+def _alt_pool():
+    """A pool where x0's correlates are of three deliberately different kinds."""
+    rng = np.random.default_rng(0)
+    x0 = rng.normal(size=40)
+    return pd.DataFrame({
+        "lib::x0": x0,
+        "lib::twin": x0 + rng.normal(scale=0.05, size=40),   # pruned for x0
+        "lib::other_twin": x0 + rng.normal(scale=0.05, size=40),  # pruned, for z
+        "lib::kept_corr": x0 + rng.normal(scale=0.2, size=40),    # survived
+        "lib::unrelated": rng.normal(size=40),
+        "lib::flat": np.ones(40),
+        "onehot.solvent::thf": np.r_[np.ones(20), np.zeros(20)],
+        "onehot.solvent::tol": np.r_[np.zeros(20), np.ones(20)],
+    })
+
+
+def test_an_alternative_is_a_pruned_twin_only_when_it_was_pruned_for_that_one():
+    """Both flags are a chain of custody and they are not the same claim.
+
+    A descriptor pruned as *another* descriptor's twin is still correlated with
+    this one and still worth offering - but calling it "pruned as its twin" would
+    assert that this run discarded it on this descriptor's behalf, which it did
+    not. Conflating the two was the easy mistake here.
+    """
+    from backend import alternatives
+    pool = _alt_pool()
+    twin_of = {"lib::twin": "lib::x0", "lib::other_twin": "lib::z"}
+    d = alternatives.candidates(pool, ["lib::x0"], twin_of, min_r=0.8)[0]
+    by = {c["label"]: c for c in d["candidates"]}
+    assert by["twin"]["pruned_twin"] and not by["twin"]["pruned_twin_of_another"]
+    assert not by["other_twin"]["pruned_twin"]
+    assert by["other_twin"]["pruned_twin_of_another"]
+    assert not by["kept_corr"]["pruned_twin"]
+    assert not by["kept_corr"]["pruned_twin_of_another"]
+    assert d["n_pruned_twins"] == 1
+    # the pruned twin is offered first, before a more weakly correlated survivor
+    assert d["candidates"][0]["label"] == "twin"
+
+
+def test_a_one_hot_sibling_is_never_offered_as_an_alternative_descriptor():
+    """At two levels the siblings sit at r = -1, so they would top the list.
+
+    Swapping `solvent=THF` for `solvent=toluene` is a sign flip, not another
+    reading of the same property - the same reason refinement refuses to swap
+    inside a non-swappable block. Without the block they are the most correlated
+    thing in the pool and would be the first suggestion a chemist sees.
+    """
+    from backend import alternatives
+    pool = _alt_pool()
+    blocked = {"onehot.solvent::thf", "onehot.solvent::tol"}
+    unguarded = alternatives.candidates(pool, ["onehot.solvent::thf"], min_r=0.8)[0]
+    assert any(c["label"] == "tol" for c in unguarded["candidates"])
+    d = alternatives.candidates(pool, ["onehot.solvent::thf"], blocked=blocked,
+                                min_r=0.8)[0]
+    assert d["candidates"] == []
+
+
+def test_alternatives_leave_out_the_models_own_descriptors_and_constant_columns():
+    """Two things that are not alternatives and would read as measurements.
+
+    A descriptor already in the model cannot replace another of its own, and a
+    constant column has no correlation rather than a correlation of zero - so
+    reporting it at 0.0 would put a number where there is no measurement.
+    """
+    from backend import alternatives
+    pool = _alt_pool()
+    d = alternatives.candidates(pool, ["lib::x0", "lib::kept_corr"],
+                                min_r=0.5)[0]
+    labels = [c["label"] for c in d["candidates"]]
+    assert "kept_corr" not in labels, "a descriptor in the model was offered"
+    assert "x0" not in labels
+    assert "flat" not in labels
+
+
+def test_the_alternatives_cap_reports_what_it_left_out():
+    """A truncated list presented as the whole one is a claim about a sample."""
+    from backend import alternatives
+    pool = _alt_pool()
+    d = alternatives.candidates(pool, ["lib::x0"], min_r=0.5, max_candidates=1)[0]
+    assert len(d["candidates"]) == 1
+    assert d["n_correlated"] >= 3 and d["n_omitted"] == d["n_correlated"] - 1
+    assert "not shown" in d["omitted_note"]
+
+
+def test_the_alternatives_route_is_a_read_only_get_on_its_own_function():
+    """It must not write results.json, and it must not land on a helper.
+
+    Both on-demand paths next to it *do* write the run back and re-rank it; this
+    one deliberately does not, because scoring twenty swaps and keeping the best
+    is a search. The route-order trap caught this project twice, so the endpoint
+    identity is asserted rather than the path alone.
+    """
+    import inspect
+    from backend import alternatives, main
+    route = next(r for r in main.app.routes
+                 if getattr(r, "path", "") == "/api/runs/{run_id}/alternatives")
+    assert route.endpoint is main.model_alternatives
+    assert route.methods == {"GET"}
+    src = inspect.getsource(alternatives)
+    assert "write_text" not in src and "rerank" not in src
+
+
+# --------------------------------------------------------------------------- #
+# replacing several descriptors at once, and adopting the result
+# --------------------------------------------------------------------------- #
+def _alt_ctx():
+    """The two fields `_resolve_replacements` reads, without a run on disk."""
+    pool = _alt_pool()
+    # both descriptors are columns of the pool, as a real model's always are -
+    # `scoring_context` refuses to go on otherwise
+    return {"features": ["lib::x0", "lib::kept_corr"], "pool": pool}
+
+
+def test_a_combination_of_replacements_is_refused_before_it_can_build_a_bad_model():
+    """Four ways a set of swaps is not a model, each named rather than raised
+    three frames down inside pandas.
+
+    The one that is not obvious is the last: replacing x0 with a descriptor the
+    model already uses leaves the same column in twice. The fit would succeed -
+    a duplicated column is collinear, not invalid - and silently describe a
+    model with one fewer degree of freedom than its descriptor count claims.
+    """
+    from backend import alternatives
+    ctx = _alt_ctx()
+
+    def refused(reps):
+        try:
+            alternatives._resolve_replacements(ctx, reps)
+        except (KeyError, ValueError) as exc:
+            return str(exc)
+        raise AssertionError(f"{reps} was accepted")
+
+    assert "not one of this model" in refused({"lib::nope": "lib::twin"})
+    assert "descriptor pool" in refused({"lib::x0": "lib::nope"})
+    assert "No replacement" in refused({})
+    assert "already one of this model" in refused({"lib::x0": "lib::kept_corr"})
+    # the same incoming descriptor for two outgoing ones is the same failure
+    # reached another way, and must not slip through as "both are valid"
+    assert "same descriptor in twice" in refused(
+        {"lib::x0": "lib::twin", "lib::kept_corr": "lib::twin"})
+
+    ok = alternatives._resolve_replacements(ctx, {"lib::kept_corr": "lib::twin"})
+    assert ok == [{"out": "lib::kept_corr", "in": "lib::twin",
+                   "out_label": "kept_corr", "in_label": "twin"}]
+
+
+def test_one_scoring_context_serves_the_table_the_combination_and_the_adoption():
+    """Three callers must agree to the last decimal, so there is one definition.
+
+    The one-at-a-time table, the combination preview and the model that gets
+    added to the leaderboard are all "this model with different descriptors".
+    If any of them built its own folds, seed or row slice, the preview would
+    promise a number the adopted model then did not reproduce - and the
+    difference would look like a finding rather than a second code path.
+    """
+    import inspect
+    from backend import alternatives, pipeline
+    src = inspect.getsource(alternatives)
+    # exactly one place fits anything
+    assert src.count("modeling.evaluate(") == 1, (
+        "a second evaluate() in alternatives.py is a second protocol")
+    for fn in ("def combination(", "def for_model("):
+        body = src[src.index(fn):]
+        body = body[:body.index("\ndef ", 1)] if "\ndef " in body[1:] else body
+        assert "scoring_context(" in body, f"{fn} must use the shared context"
+    adopt = inspect.getsource(pipeline.adopt_descriptor_swap)
+    assert "alternatives.scoring_context(" in adopt
+    assert 'ctx["folds"]' in adopt and 'ctx["seed"]' in adopt, (
+        "the adopted model must be scored on the run's own protocol")
+
+
+def test_an_adopted_models_null_holds_its_descriptors_fixed():
+    """It never ran its workflow's selector, so the null must not run one either.
+
+    An adopted model's descriptors were given by hand. Redoing forward-BIC (or
+    whatever the parent workflow used) on every shuffled outcome measures a
+    search this model never performed: the null then has freedom the observed
+    model did not, which inflates it and makes the p-value conservative in a way
+    nothing on the card would reveal. Both the adoption and any later re-test
+    must take the `manual` branch, and this was wrong in `validate_on_demand`
+    first time round.
+    """
+    import inspect
+    from backend import pipeline
+    adopt = inspect.getsource(pipeline.adopt_descriptor_swap)
+    i = adopt.index("y_randomisation(")
+    assert '"manual"' in adopt[i:i + 300], (
+        "adoption must give the null the fixed feature list")
+    assert "selection_redone_each_cycle" in adopt
+
+    later = inspect.getsource(pipeline.validate_on_demand)
+    assert 'model.get("adopted_swap")' in later, (
+        "re-testing an adopted model must not redo the parent's selection")
+    j = later.index('model.get("adopted_swap")')
+    assert '"manual"' in later[j:j + 200]
+
+
+def test_an_adopted_model_declares_that_its_score_is_post_selection():
+    """Re-fitting it honestly does not make the choosing disappear.
+
+    The combination was picked by reading cross-validated scores, so the new
+    model's own CV figure carries the same winner's curse `refinement.cv_r2_after`
+    does. Adding it to the leaderboard with nothing said would present a searched
+    maximum as an estimate - which is the whole reason `alternatives.py` adopts
+    nothing by itself.
+    """
+    import inspect
+    from backend import pipeline
+    src = inspect.getsource(pipeline.adopt_descriptor_swap)
+    assert '"cv_r2_is_optimised": True' in src, (
+        "the leaderboard must mark an adopted model's score as an optimum")
+    assert '"adopted_swap"' in src and "caveat" in src
+    # and the interface must say it rather than reusing the refinement wording,
+    # which describes a swap search that ran during the run
+    app = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
+    assert "chosen by hand after the run" in app
+    assert "model.cv_r2_is_optimised && !model.adopted_swap" in app, (
+        "an adopted model must not be described as having been refined")
+
+
+def test_the_adopt_route_is_a_post_on_its_own_function():
+    """The route-order trap, which has caught this project twice. The listing
+    route is a GET on the same prefix, so a path-only assertion would pass with
+    the adoption landing on the read-only endpoint."""
+    from backend import main
+    by = {(r.path, tuple(sorted(r.methods))): r.endpoint
+          for r in main.app.routes if "alternatives" in getattr(r, "path", "")}
+    assert by[("/api/runs/{run_id}/alternatives", ("GET",))] is main.model_alternatives
+    assert by[("/api/runs/{run_id}/alternatives/combination",
+               ("POST",))] is main.alternatives_combination
+    assert by[("/api/runs/{run_id}/alternatives/adopt",
+               ("POST",))] is main.alternatives_adopt
+    for (path, _m), ep in by.items():
+        assert not ep.__name__.startswith("_"), f"{path} lands on a helper"
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from backend import features, featurestore, ingest  # noqa: E402
+from backend import chem, features, featurestore, ingest, sites  # noqa: E402
 
 
 def cmd_init(a) -> None:
@@ -157,6 +157,60 @@ def cmd_status(a) -> None:
                 print(f"    {p}")
 
 
+def cmd_sites(a) -> None:
+    """Check a library's site map against its own structures.
+
+    The map says which atom `N1`, `C2` or `Ni` is, and nothing else can: it is
+    the one thing the descriptor files do not carry. This reports how it fares
+    over every structure in the library before it is trusted to draw anything.
+    """
+    fs = features.get_set(a.key)
+    smap, source = sites.site_map(fs)
+    if a.try_:
+        smap = dict(smap or {})
+        for spec in a.try_:
+            site, _, smarts = str(spec).partition("=")
+            if not smarts:
+                raise SystemExit(f"--try expects SITE=SMARTS, got '{spec}'")
+            smap[site.strip()] = {"smarts": smarts, "atom": a.atom}
+        source = "--try (not saved)"
+        if a.write:
+            path = sites.overlay_path(fs)
+            block = {}
+            if path.exists():
+                block = json.loads(path.read_text(encoding="utf-8"))
+            block.setdefault("_note", "Site map for this installation. Read before "
+                                      "the library's own metadata.json.")
+            block.setdefault(sites.MAP_KEY, {}).update(
+                {k: v for k, v in smap.items()})
+            path.write_text(json.dumps(block, indent=2) + "\n", encoding="utf-8")
+            source = f"{path} (just written)"
+    if not smap:
+        print(sites.missing_map_note(a.key))
+        declared = ((fs.meta or {}).get("descriptor_sites") or {}).get("atoms") or []
+        if declared:
+            print("\n  sites its descriptors use: " + ", ".join(map(str, declared)))
+        return
+
+    col = fs.meta.get("ligand_column")
+    df = fs.df
+    if col not in df.columns:
+        raise SystemExit(f"'{col}' is not a column of {a.key}; nothing to check against.")
+    smiles = [chem.canonical_smiles(str(v)) or str(v)
+              for v in df[col].dropna().head(a.limit)]
+    print(f"{a.key}: site map from {source}, checked on {len(smiles)} structures\n")
+    for site in sorted(smap):
+        rep = sites.coverage(smap, site, smiles, a.key)
+        c = rep["counts"]
+        print(f"  {site:<4} resolved {c['resolved']:>5}   ambiguous {c['ambiguous']:>5}"
+              f"   no match {c['absent']:>5}   unreadable {c['unreadable']:>5}")
+        for status, examples in rep["examples"].items():
+            for ex in examples:
+                print(f"         {status}: {ex}")
+    print("\n  resolved on every structure is what a site needs before its "
+          "descriptors can be drawn.")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -192,6 +246,19 @@ def main() -> None:
     s.add_argument("--verify", action="store_true",
                    help="re-hash every batch (slow)")
     s.set_defaults(func=cmd_status)
+
+    si = sub.add_parser("sites", help="check a library's site map against its structures")
+    si.add_argument("key")
+    si.add_argument("--try", dest="try_", action="append", metavar="SITE=SMARTS",
+                    help="dry-run a candidate SMARTS before writing it "
+                         "(repeatable); nothing is saved")
+    si.add_argument("--atom", type=int, default=0,
+                    help="index within the --try SMARTS that is the site (default 0)")
+    si.add_argument("--write", action="store_true",
+                    help="save the --try entries to data/features/<key>/sites.json")
+    si.add_argument("--limit", type=int, default=2000,
+                    help="how many of the library's structures to check")
+    si.set_defaults(func=cmd_sites)
 
     args = p.parse_args()
     args.func(args)

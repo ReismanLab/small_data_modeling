@@ -21,8 +21,8 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import (cache, cobra, features, identity, ingest, modeling, prefilter, refine,
-               validity, workflows)
+from . import (alternatives, cache, cobra, features, identity, ingest, modeling,
+               prefilter, refine, validity, workflows)
 from .paths import RUNS_DIR
 from .provenance import (Manifest, content_hash, frame_hash, new_id,
                          to_jsonable, utc_now)
@@ -1274,6 +1274,164 @@ def cobra_on_demand(run_id: str, candidate_id: str, cycles: int | None = None,
     return battery
 
 
+def adopt_descriptor_swap(run_id: str, candidate_id: str,
+                          replacements: dict[str, str],
+                          n_permutations: int | None = None,
+                          n_combinations_scored: int | None = None) -> dict:
+    """Re-run one kept model with several descriptors replaced, as a model of
+    its own, and add it to the run's leaderboard.
+
+    This is the escape hatch `alternatives.py` points at. That module scores
+    swaps and deliberately adopts none of them, because reading the best of
+    twenty scored swaps is a search and its maximum is biased upward. Its own
+    advice is that **a swap worth adopting should be re-run as a model in its
+    own right and judged on the hold-out and the permutation test** - which is
+    what this does, rather than copying the exploratory score onto the board.
+
+    What makes the new row a real model and not a promoted table cell:
+
+    * it is cross-validated on the run's own folds, repeats and seed, with the
+      descriptors fixed (`prepare=None`) - the protocol a refined model is
+      scored under, so the number sits beside the others meaningfully;
+    * it gets its own y-randomisation, run with the `manual` selector, so the
+      null holds the feature set fixed and measures *this model* rather than a
+      search that did not happen;
+    * it is assessed by `validity.assess` and reranked with everything else.
+
+    What it cannot undo, and therefore records instead: the descriptors were
+    chosen by looking at cross-validated scores, so **this model's own CV figure
+    is post-selection** in exactly the way `refinement.cv_r2_after` is. The
+    permutation test above is the right test for a fixed hypothesis and is not a
+    test of the choosing. `adopted_swap` carries that on the model, the card
+    states it, and `cv_r2_is_optimised` makes the leaderboard mark it.
+    """
+    ctx = alternatives.scoring_context(run_id, candidate_id)
+    pairs = alternatives._resolve_replacements(ctx, replacements)
+    results, model, wf = ctx["results"], ctx["model"], ctx["workflow"]
+    feats = ctx["features"]
+    new_feats = [replacements.get(f, f) for f in feats]
+    spec = ctx["spec"]
+    tr, te = ctx["train_index"], ctx["test_index"]
+    pool, pool_tr = ctx["pool"], ctx["pool_tr"]
+
+    # The same descriptors, model and settings already on the board are the same
+    # model - adding it twice would put two identical rows in the table and make
+    # the second look like corroboration of the first.
+    twin = next((m for m in results["models"]
+                 if m["workflow_id"] == model["workflow_id"]
+                 and m["model"] == model["model"]
+                 and (m.get("hyperparameters") or {}) == (model.get("hyperparameters") or {})
+                 and list(m.get("features") or []) == new_feats), None)
+    if twin is not None:
+        raise ValueError(
+            f"This combination is already model #{twin.get('rank')} of this run "
+            f"({twin['candidate_id']}), with the same settings and the same "
+            f"descriptors. There is nothing to add.")
+
+    n_perm = int(n_permutations if n_permutations is not None
+                 else spec.get("n_permutations", 50))
+    run_dir = RUNS_DIR / run_id
+    man = Manifest.load(run_dir)
+
+    with man.step("adopt_descriptor_swap", parent_candidate=candidate_id,
+                  replacements=[{"out": d["out"], "in": d["in"]} for d in pairs],
+                  n_permutations=n_perm, requested_utc=utc_now()) as st:
+        st.inputs = {"parent_features": feats, "features": new_feats}
+        out = modeling.evaluate(
+            model["model"], model["hyperparameters"],
+            pool_tr[new_feats], ctx["ytr"],
+            pool.iloc[te][new_feats] if len(te) else None, ctx["yte"],
+            ctx["folds"], ctx["seed"], ctx["groups_cv"], None,
+            n_repeats=ctx["repeats"])
+
+        # `manual`: the descriptors are given, so selection returns them whatever
+        # the shuffled outcome is and the null measures the fixed model. Redoing
+        # a selection this model never performed would compare it with a search
+        # that did not happen, and quietly make the p-value mean something else.
+        rand = validity.y_randomisation(
+            model["model"], model["hyperparameters"], pool_tr, ctx["ytr"],
+            "manual", {"features": new_feats}, n_perm, ctx["folds"], ctx["seed"],
+            max_descriptors=spec.get("max_descriptors"),
+            groups=ctx["groups_cv"])
+        rand["ran_on"] = "demand"
+        rand["requested_utc"] = utc_now()
+        rand["selection_redone_each_cycle"] = False
+        rand["note"] = (
+            "The descriptors were fixed by hand, so the null holds them fixed "
+            "too and measures this model rather than a selection search. It "
+            "does not test the choosing: the combination was picked by reading "
+            "cross-validated scores, and no permutation test can give that back.")
+        st.outputs = {"cv_r2": out.get("cv_r2"), "test_r2": out.get("test_r2"),
+                      "p_value": rand.get("p_value")}
+
+    out.update({
+        "workflow_id": model["workflow_id"],
+        "workflow_label": model.get("workflow_label"),
+        "workflow_spec": model.get("workflow_spec"),
+        "from_cache": False,
+        "cache_key": None,
+        "candidate_id": content_hash({"adopted_from": candidate_id,
+                                      "features": new_feats,
+                                      "model": model["model"],
+                                      "hp": model.get("hyperparameters") or {}}),
+        # There was no swap search for this model - its descriptors arrived
+        # already chosen - so saying refinement was "disabled" would be the
+        # wrong reason for the right value.
+        "refinement": {"performed": False,
+                       "reason": "the descriptors were set by hand after the run"},
+        # The leaderboard's `*`: this CV figure is the value of a combination
+        # that was chosen by its cross-validated score, which is the same
+        # winner's curse the refined models carry.
+        "cv_r2_is_optimised": True,
+        "y_randomisation": rand,
+        "cobra": None,
+        "adopted_swap": {
+            "parent_candidate_id": candidate_id,
+            "parent_rank": model.get("rank"),
+            "parent_cv_r2": model.get("cv_r2"),
+            "parent_features": feats,
+            "replacements": pairs,
+            "n_replaced": len(pairs),
+            "n_combinations_scored": n_combinations_scored,
+            "adopted_utc": utc_now(),
+            "how": ("chosen by hand from the alternatives table after the run "
+                    "finished, then re-fitted and re-tested as a model of its own"),
+            "caveat": (
+                "This model's descriptors were picked by reading cross-validated "
+                "scores, so its own cross-validated figure is post-selection and "
+                "is biased upward in the way a refined model's is. The hold-out "
+                "is an independent check of it only if the hold-out column was "
+                "not what you chose by."),
+        },
+    })
+    out["validity"] = validity.assess(out, spec.get("thresholds") or {}, rand)
+
+    with _run_lock(run_id):
+        results = load_results(run_id)
+        results["models"].append(out)
+        models = rerank(results)
+        scope = results.setdefault("adopted_swaps", {})
+        scope["n_adopted"] = sum(1 for m in models if m.get("adopted_swap"))
+        scope["on_demand"] = "POST /api/runs/{run_id}/alternatives/adopt"
+        vscope = results.setdefault("validation_scope", {})
+        vscope.update({
+            "n_kept": len(models),
+            "n_tested": sum(1 for m in models if m.get("y_randomisation")),
+        })
+        (run_dir / "results.json").write_text(
+            json.dumps(to_jsonable(results), indent=2))
+        man.set("summary", {**(man.data.get("summary") or {}),
+                            "n_models": len(models),
+                            "best_cv_r2": models[0].get("cv_r2") if models else None,
+                            "best_verdict": (models[0]["validity"]["verdict"]
+                                             if models else None)})
+    return {"model": out, "rank": out["rank"],
+            "ranks": [{"candidate_id": m["candidate_id"], "rank": m["rank"],
+                       "verdict": (m.get("validity") or {}).get("verdict")}
+                      for m in models],
+            "n_models": len(models)}
+
+
 def validate_on_demand(run_id: str, candidate_id: str,
                        n_permutations: int | None = None) -> dict:
     """Run the y-randomisation test for one kept model after the run finished.
@@ -1304,10 +1462,19 @@ def validate_on_demand(run_id: str, candidate_id: str,
     cv = results.get("cross_validation") or {}
     folds = int(cv.get("folds") or 5)
     seed = int(spec.get("seed", 0))
-    sel_method = wf["spec"]["selection"]
-    sel_params = _match_selection_size(
-        sel_method, wf["spec"].get("selection_params", {}),
-        len(model["features"]))
+    # A model adopted from the alternatives table did not perform its
+    # workflow's selection - its descriptors were given. Redoing fBIC (or
+    # whatever the parent used) on each shuffle would measure a search this
+    # model never ran, and would hand back a different p-value from the one it
+    # was given when it was adopted.
+    if model.get("adopted_swap"):
+        sel_method = "manual"
+        sel_params = {"features": list(model["features"])}
+    else:
+        sel_method = wf["spec"]["selection"]
+        sel_params = _match_selection_size(
+            sel_method, wf["spec"].get("selection_params", {}),
+            len(model["features"]))
 
     run_dir = RUNS_DIR / run_id
     man = Manifest.load(run_dir)

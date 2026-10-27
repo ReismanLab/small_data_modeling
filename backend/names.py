@@ -50,7 +50,26 @@ SUBSTITUTIONS = [
 # Boltz/min/max/low_E, so a parser that knows only the complexes' four suffixes
 # silently fails to group any free-ligand descriptor.
 CONDENSATIONS = ("Boltz", "low_E", "LEC", "avg", "min", "max")
-SITES = ("N1", "N2", "C1", "C2", "Ni")
+
+# Spelling varies between libraries: BUNNY writes `_Boltz` and `_low_E`, the
+# ORCA-derived pyox library writes `_boltz` and `_lowE`. Matching is exact and
+# case-sensitive, so without these aliases `axes` returned condensation None for
+# every pyox column and its swap groups were silently empty. Each alias maps to
+# the canonical token, so two spellings of one condensation group together.
+CONDENSATION_ALIASES = {
+    "boltz": "Boltz", "Boltzmann": "Boltz", "boltzmann": "Boltz",
+    "lowE": "low_E", "low_e": "low_E", "lowe": "low_E",
+    "lec": "LEC", "Avg": "avg", "mean": "avg",
+}
+
+# Longest suffix first, so `low_e` is tested before `e` could ever match.
+_CONDENSATION_SUFFIXES = sorted(
+    [(t, t) for t in CONDENSATIONS] + list(CONDENSATION_ALIASES.items()),
+    key=lambda kv: -len(kv[0]))
+
+# H1/H2 are the hydride positions of the pyox NiH2 library; the rest is BUNNY's
+# donor-atom convention (SI §4.3.1).
+SITES = ("N1", "N2", "C1", "C2", "H1", "H2", "Ni")
 RADIUS_RE = re.compile(r"(?<![0-9])([0-9]\.[05])(?:A|Å)?(?![0-9])")
 
 
@@ -133,9 +152,9 @@ def axes(name: str) -> dict:
     stem = rest
 
     condensation = None
-    for token in CONDENSATIONS:                     # longest-first ordering
+    for token, canonical in _CONDENSATION_SUFFIXES:   # longest-first ordering
         if stem.endswith("_" + token):
-            condensation = token
+            condensation = canonical
             stem = stem[: -(len(token) + 1)]
             break
 

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 250" width="440" height="250" font-family="sans-serif">
+<rect width="440" height="250" fill="#fdfdfe"/>
+<text x="20" y="30" font-size="13" fill="#1d2733">Vibrational frequency</text>
+
+<g stroke="#7d8da3" stroke-width="3">
+ <line x1="140" y1="110" x2="220" y2="110"/><line x1="140" y1="180" x2="206" y2="156"/></g>
+<g fill="#c9d4e2" stroke="#7d8da3"><circle cx="140" cy="110" r="14"/><circle cx="220" cy="110" r="14"/>
+ <circle cx="140" cy="180" r="14"/><circle cx="206" cy="156" r="14"/><circle cx="74" cy="180" r="14"/></g>
+<g stroke="#d85436" stroke-width="2" fill="none">
+ <path d="M240 110 L276 110"/><path d="M270 104 L276 110 L270 116"/>
+ <path d="M120 110 L84 110"/><path d="M90 104 L84 110 L90 116"/></g>
+<path d="M232 170 A34 34 0 0 1 206 190" stroke="#d85436" stroke-width="2" fill="none"/>
+<path d="M210 184 L206 190 L213 192" stroke="#d85436" stroke-width="2" fill="none"/>
+<text x="300" y="114" font-size="11.5" fill="#8c2f18">stretch</text>
+<text x="246" y="194" font-size="11.5" fill="#8c2f18">bend</text>
+<text x="20" y="226" font-size="11.5" fill="#445060">A normal mode of the optimised structure. The descriptor is its frequency</text>
+<text x="20" y="241" font-size="11.5" fill="#445060">in cm&#8315;&#185;, or the intensity with which it absorbs.</text>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 250" width="440" height="250" font-family="sans-serif">
+<rect width="440" height="250" fill="#fdfdfe"/>
+<text x="20" y="30" font-size="13" fill="#1d2733">Fukui function (f&#8314;, f&#8315;, f&#8304;)</text>
+
+<g stroke="#7d8da3" fill="#c9d4e2">
+ <circle cx="110" cy="130" r="26"/><circle cx="230" cy="130" r="26"/><circle cx="350" cy="130" r="26"/></g>
+<circle cx="110" cy="130" r="26" fill="#4a6fa5" opacity="0.55"/>
+<circle cx="350" cy="130" r="26" fill="#d85436" opacity="0.45"/>
+<text x="110" y="84" font-size="11.5" text-anchor="middle" fill="#445060">N &#8722; 1 electrons</text>
+<text x="230" y="84" font-size="11.5" text-anchor="middle" fill="#445060">N electrons</text>
+<text x="350" y="84" font-size="11.5" text-anchor="middle" fill="#445060">N + 1 electrons</text>
+<text x="170" y="134" font-size="16" text-anchor="middle" fill="#8a929c">&#8592;</text>
+<text x="290" y="134" font-size="16" text-anchor="middle" fill="#8a929c">&#8594;</text>
+<text x="110" y="180" font-size="11.5" text-anchor="middle" fill="#2b4a74">f&#8315; electrophilic</text>
+<text x="350" y="180" font-size="11.5" text-anchor="middle" fill="#8c2f18">f&#8314; nucleophilic</text>
+<text x="20" y="226" font-size="11.5" fill="#445060">How much electron density one atom loses or gains when the molecule is</text>
+<text x="20" y="241" font-size="11.5" fill="#445060">oxidised or reduced. f&#8304; is the average of the two.</text>
+</svg>

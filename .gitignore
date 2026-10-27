@@ -57,3 +57,11 @@ data/benchmarks/raw/*
 # kept, because it is the description of what the script produces.
 data/benchmarks/tables/*
 !data/benchmarks/tables/INDEX.md
+
+# Databases moved aside by "remove from the list": still on disk so the removal
+# is reversible, but they are the publisher's or the pipeline's data and some
+# are tens of MB. Ignored outright rather than left to `git add .`.
+data/features/_removed/
+
+# The list of connected descriptor pipelines is absolute paths on one machine.
+data/pipelines.json

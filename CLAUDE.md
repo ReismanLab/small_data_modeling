@@ -640,6 +640,166 @@ sphere in `Buried_Sterimol_*`, and the first version said "buried volume" for
 both. A file column, a one-hot indicator or a fingerprint bit gets the honest
 short answer instead of a computation record it does not have.
 
+**A descriptor can also be drawn, and the site it is measured on cannot be
+inferred** (`sites.py`, `schematics.py`, `descriptor_map.py`,
+`GET /api/runs/{id}/descriptor-map`). The click on a descriptor now opens two
+tabs: **Distribution** (unchanged) and **Structures** — a schematic of the
+quantity, the maximum common substructure of the model's train and hold-out
+molecules, then every one of those molecules with the site marked, its value
+shown and the hold-out ones badged.
+
+- **The library has to say which atom `C2` is.** BUNNY's N1/N2 rule is
+  buried-volume hemispheres (SI §4.3.1), a property of a 3D structure, and the
+  libraries ship descriptors not geometries — so inference would mean guessing
+  between two chemically similar nitrogens and drawing the guess as a fact. The
+  map is a SMARTS per site under `descriptor_sites.atom_map`, or in
+  `data/features/<key>/sites.json` when the library is a pointer at a folder
+  this project must not write into; the overlay wins and `map_source` says
+  which was used. No map → `unmapped`, nothing marked, and the note names the
+  key and `descriptors.py sites <library>`, which checks a candidate SMARTS
+  against the library's own structures before it is written. Several matches →
+  `ambiguous`, **every** match marked, because taking the first would assert the
+  convention the map exists to carry. The pyox map is authored and resolves
+  N1/N2/C1/C2 on all 49 structures; **no BUNNY library has one**, since its own
+  convention is the one that cannot be recovered. `Ni`, `H1` and `H2` are
+  `absent` there and say why: the descriptors are on the L-Ni(H)₂ complex and
+  the stored structure is the free ligand.
+- **The common core is strict and is not relaxed.** `depict.common_core` is
+  `rdFMCS.FindMCS` over every molecule. rdFMCS's own `threshold` stops at the
+  first substructure meeting it rather than maximising — on four pyridines plus
+  one hexanol it returned a **single carbon** — so "shared by most of them" was
+  dropped and "these molecules have no substructure in common" is the answer
+  instead. A one-atom core drawn beside a gallery would read as a finding. The
+  core is also the depiction template (`GenerateDepictionMatching2DStructure`),
+  so the site sits in the same place on every card; unmatched and unreadable
+  structures are **listed**, and without a core each molecule is laid out on its
+  own and the panel says so.
+- **Two schematics are DescriPyTor's, MIT, vendored byte-for-byte**
+  (`backend/assets/schematics/ATTRIBUTION.md`). Only two: its figures are 3D —
+  the feature explorer takes `.xyz`/`.sdf`/Gaussian logs and draws with WebGL,
+  SMILES is not an input — so it covers Sterimol and an atomic-charge map and
+  nothing else we carry. Its charge map is **CM5 on its own molecule** while our
+  charge descriptors are NPA/NBO, so the caption says it is a picture of the
+  quantity and not of these numbers. The rest are ours. A family with no
+  schematic shows the prose alone rather than an unrelated picture. They are
+  served from `GET /api/schematics/{name}` into an `<img>`, which cannot execute
+  script, so a third-party SVG stays inert.
+- **`names.SITES` and `names.CONDENSATIONS` were BUNNY-only.** The pyox library
+  writes `_boltz`/`_lowE` and uses `H1`/`H2`; matching is exact and
+  case-sensitive, so `axes` returned `site: None` and `condensation: None` for
+  its columns and **its swap groups were silently empty**. Aliases map each
+  spelling to the canonical token, so two spellings of one condensation still
+  group together.
+- **A reaction key is refused up front.** Several input columns mean a row is
+  not one molecule, so there is no structure to mark and the gallery is skipped
+  with that reason, rather than drawing the first input column.
+
+**A descriptor table's structure column must describe the molecule its own
+identifier names, and one real table's did not.**
+`20260923_LNiH2_library_002_descriptors.csv` holds **C13H17F3N2O** in `smiles`
+where its own `inchi` column says **C13H15F3N2O** — the free ligand was
+perceived from the Ni complex geometry and the metal's open valences were
+filled with hydrogen, giving the dihydro species. **Not a tautomer: a different
+compound**, so formula filtering in `matching.diagnose` correctly found no
+candidate and reported "genuinely absent". Coverage against the experimental
+sheet was 0 of 21, and the only message a chemist got was "not in the database
+at all" — which points at their spreadsheet rather than at the library.
+
+The table carries the answer itself, so this is checkable and now is:
+`orca_pipeline.check_structures` recomputes the InChIKey from the structure
+column and compares it with the recorded one; `best_structure_column` picks the
+column that agrees (`smiles_noH` over `smiles` where that is the one) rather
+than the first called "smiles", and when **none** agrees the best is still used
+and the mismatch recorded, surfacing as a red `STRUCTURE_IDENTIFIER_MISMATCH` on
+the database card at connect time. Measured: 0.00 agreement for that table,
+0.983 for `aryl_alkynes`, 1.00 for the newer `20261021` table — the pipeline
+fixed it between the two dates. Two more found in the same pass: a
+`*_combined_descriptors.csv` was being offered as a library called
+`<name>_combined` (349 conformers as 349 molecules), and one spec's
+`group_by: inchikey` names a column its table calls `inchi`, so the key column
+is resolved against the table rather than taken from the spec.
+
+**A whole descriptor pipeline connects in one step** (`orca_pipeline.py`,
+`POST /api/features/pipelines/scan|install`, "Connect a descriptor pipeline" on
+the Descriptors step). One path to an `orca_descriptors` repository lists every
+library its `specs/*.yaml` declare and connects one with its table, generated
+metadata, site labels and geometries together.
+
+- **Nothing is written into the repository.** The generated `metadata.json`
+  lives in `data/features/<key>/` and `FeatureSet` reads it **only when the
+  source folder has none** — the pipeline's own always wins (`meta_source`
+  records which was used). This is the same argument as `sites.json`: a
+  connected database is usually a folder this project must not write to.
+- **The blanks are deliberate.** `computation.level_of_theory` and
+  `provenance.computed_by` are empty because the spec does not record them;
+  `metadata_problems` then flags them, which is better than a confident wrong
+  provenance. `BOOKKEEPING` keeps `n_conformers` and friends out of the
+  descriptor list — numeric columns that would otherwise look like properties.
+- **A table whose spec has gone is still a library**, listed with its atoms read
+  from its numbering table instead; "none found" about a file in the folder
+  would be wrong. Two specs declaring one `name` (a real copy-paste in the
+  repository) are flagged rather than silently writing to one database.
+- **The route-order trap caught us a second time.**
+  `GET /api/features/pipelines` was declared below `/api/features/{key}` and
+  came back `Unknown feature database 'pipelines'` — exactly the failure
+  `test_the_remote_library_routes_are_declared_before_the_key_route` was written
+  for. That test now covers the pipeline routes too. A route table keyed by
+  `(path, method)` does **not** catch this; only declaration order does.
+
+**The 3D geometry behind a condensed value can be shown, and three of the four
+condensations mean different things** (`conformers.py`,
+`GET /api/runs/{id}/conformer`, 3Dmol.js loaded on demand). A library gets a
+`conformers` block naming the calculation root and two tables; nothing is
+copied.
+
+- **`_lowE` is exact** (`idxmin` of `SCF_energy`). **`_min`/`_max` are exact but
+  need the per-conformer table**: `orca_descriptors`' `aggregate.py:135-137`
+  does a plain `v.min()`/`v.max()` and **never records which conformer won**,
+  and the winner differs per column — so without that table the panel refuses
+  and names the `extract` re-run, rather than substituting the lowest-energy
+  conformer. **`_boltz`/`_avg` have no structure at all**: the lowest-energy one
+  is shown as a *labelled placeholder* with the weight it carries and how many
+  conformers reach 90%, because a reader shown an unlabelled geometry beside a
+  Boltzmann number will read it as the structure the number came from.
+- **A min or max is usually reached in a conformer nothing populates, and that
+  is now said.** Measured on a real 41-conformer ligand of
+  `LNiH2_library_002`: `%Vbur_atom_C1_radius_3.5_min` comes from **conf_33,
+  5.35 kcal/mol above the lowest and carrying 0.0% of the Boltzmann weight**,
+  and `_max` from conf_31 at 8.11 kcal/mol - while `_lowE` and `_boltz` both sit
+  on conf_4 at 65.7%. The extreme is real, the structure is not one the reaction
+  spends time in, and `population_note` says so below `UNPOPULATED = 0.01`. Not
+  hidden and not filtered - annotated.
+- **The weights use ORCA's own `kB` in Hartree/K** (`KB_HARTREE_PER_K =
+  3.166811563e-6`), matching the aggregation that wrote the `_boltz` columns —
+  a second constant would make the percentage describe a different ensemble.
+- **The join is SMILES → the library's own row → InChIKey.** The run's tables
+  are keyed on canonical SMILES and the calculation tree on InChIKey; the
+  descriptor library carries both and is the only thing that can join them, so
+  it is never guessed — a wrong join shows someone else's geometry.
+- **The block is written by the interface, not by hand** (`conformers.discover`,
+  the Structures section on each database card of the Descriptors step). Point
+  it at the calculation folder and it classifies every CSV from its header, then
+  **matches each candidate against this database by identifier overlap** — a
+  calculation tree holds tables for several libraries, and the real one offered
+  a same-shaped table covering **0 of 49** molecules. Two guards earned by
+  measurement: `SKIP_PARTS` excludes `tests/`, `reference/`, `fixtures/` and the
+  like, because a scan chose `tests/reference/library_per_conformer_condensed_json.csv`
+  — a fixture covering 78% of the library, since a fixture is usually derived
+  from the real data and so overlaps it well; and a per-conformer table must
+  carry **this database's own descriptor stems** (`MIN_DESCRIPTOR_OVERLAP`),
+  since "which conformer gave THIS column" cannot be answered by a table without
+  the column however many molecules it names. The numbering table is accepted on
+  any overlap and its coverage reported — a half-run tree is a real state —
+  while the per-conformer one is held to both thresholds.
+- **No geometries is a warning, not a failure.** Most databases are a table and
+  nothing else; the card and the descriptor panel say only the 3D view is
+  unavailable, and a test asserts the wording carries no "error"/"failed".
+- **In 3D the site atom comes from the numbering table, 1-based**, which is what
+  the descriptor was actually computed against, so it is exact where the SMARTS
+  map is a convention. **3Dmol numbers an xyz model's atoms from 0**: the usual
+  `serial: i + 1` highlighted the atom *after* the site, found by reading the
+  atom list back out of a model built from a known xyz. Select on `index`.
+
 **Interface text lives behind an ⓘ** (`Info` in `app.jsx`). Card titles and
 controls stay; the paragraph of rationale each card had grown is one click away.
 Paragraphs that carry facts (counts, the results headline, "tested against
@@ -1021,6 +1181,84 @@ The percentages come from the boolean NaN matrix, not from `blank_columns` —
 ligand contributes to no column count and an overall figure derived from those
 counts under-reports badly. Absent and partial cells are reported apart because
 they need different remedies.
+
+**A finished model's descriptors can be asked what else could have stood in
+their place** (`alternatives.py`, `GET /api/runs/{id}/alternatives`, "Alternative
+descriptors" on the model card). For each descriptor the model chose, the pool
+columns correlated with it above `min_r` (0.8), and the model you would have with
+each one swapped in - scored on the same folds, repeats, seed and metric as the
+leaderboard, with the hold-out beside it. The near-duplicates preprocessing
+pruned never reach the model card although they are often the property a chemist
+can more easily measure, and `refine.py` searches this space during a run but
+greedily, keeping only what improved.
+
+- **The correlation is on the training rows of `Xp_aug`**, the same rows and
+  preprocessing as `collinearity.py` - not `artifacts/descriptor_matrix.csv`,
+  which is raw and holds the hold-out. The held-out outcome must not influence
+  which alternatives are offered.
+- **Two sources, flagged per row rather than conflated.** `pruned_twin` means
+  this run discarded it *for duplicating this descriptor* (the substitution
+  refinement makes, with a chain of custody); `pruned_twin_of_another` means it
+  was pruned on someone else's behalf; the rest survived pruning in their own
+  right and are offered because the question literally asks for correlated
+  descriptors, which is a superset. Calling the second kind "its twin" would
+  assert a custody this run does not have.
+- **A one-hot sibling is excluded**, from `descriptor_groups_swappable`, for the
+  reason refinement excludes it: at two levels the pair is r = -1, so the
+  siblings would *top* the list while the swap is a sign flip. A constant column
+  is left out too - it has no correlation rather than a correlation of 0.0.
+- **Nothing is written back and no swap is adopted.** Unlike `cobra_on_demand`
+  and `validate_on_demand` beside it, this takes no run lock and does not touch
+  `results.json` or `rerank`, because reading the best of twenty scored swaps is
+  a search and its maximum is biased upward exactly as `cv_r2_after` is. The same
+  `min_gain` refinement uses - the criterion's own standard error over fold
+  assignments - marks each row `delta_beyond_noise`, and a swap worth adopting
+  should be re-run as a model of its own.
+- Listing is free and scoring is one cross-validation per candidate, so they are
+  two clicks and `max_candidates` (10) caps the list and reports the omission.
+  Measured on a real 2-descriptor MVLR over a 693-descriptor pool: 285 columns
+  correlate with an angle descriptor at 0.8, 17 scored in 1.3 s, none better.
+
+**Several alternatives can be swapped at once, and the result becomes a model
+of its own** (`alternatives.combination`, `pipeline.adopt_descriptor_swap`,
+`POST /api/runs/{id}/alternatives/combination|adopt`). The one-at-a-time table
+cannot answer "are these two better together": measured on a real 2-descriptor
+MVLR, two swaps worth **-0.027** and **-0.047** of CV RMSE alone were worth
+**-0.056** together, not -0.074 - they overlap, and only fitting the combination
+shows it. Each swap's solo delta is reported beside the joint one for that
+reason.
+
+Adoption is the escape hatch `alternatives.py`'s own docstring points at - "a
+swap worth adopting should be re-run as a model in its own right" - so it
+**re-runs it** rather than promoting the preview's number: cross-validated on
+the run's folds, seed and repeats with the descriptors fixed, its own
+y-randomisation, `validity.assess`, `rerank`, written back under the run lock
+and appended to the manifest as `adopt_descriptor_swap`.
+
+- **One `scoring_context` serves all three callers** - the table, the preview
+  and the adoption. A second set of folds or row slices would not fail loudly;
+  it would make the preview promise a number the adopted model does not
+  reproduce, and the gap would read as a finding. `alternatives.py` contains
+  exactly one `modeling.evaluate(` call and a test asserts it.
+- **The null is `manual`, not the parent's selector.** An adopted model never
+  ran forward-BIC; redoing it on every shuffle gives the null freedom the
+  observed model did not have. This was wrong in `validate_on_demand` first
+  time: it reads `wf["spec"]["selection"]` off the *workflow*, so re-testing an
+  adopted model would silently have used a different null from the one it was
+  adopted with. Both paths branch on `adopted_swap` now.
+- **The choosing cannot be tested away, so it is recorded.** The combination was
+  picked by reading cross-validated scores, so the new model's CV figure is
+  post-selection exactly as `refinement.cv_r2_after` is: `cv_r2_is_optimised` is
+  set, and the card says "chosen by hand after the run" with the replacements
+  and the number of swaps scored - *not* the refinement wording, which describes
+  a search that ran during the run. The permutation test holds the descriptors
+  fixed, which is the right null for a model stated in advance and is **not** a
+  test of the choosing. And the preview warns that picking by the hold-out
+  column spends the hold-out.
+- **The same combination twice is refused** by name and rank: two identical rows
+  would make the second look like corroboration of the first.
+- `defaultModelName` labels an adopted model `manual`, because naming it `fBIC`
+  puts a claim about how it was built into a filename.
 
 **Collinearity inside a finished model is reported as numbers**
 (`collinearity.py`, `GET /api/runs/{id}/collinearity`). The signed-r heat map
@@ -1750,6 +1988,31 @@ column names are non-ASCII, some carry trailing whitespace, and each row has bot
 `experimental_smiles` and `computational_smiles` — reconciling those two is
 deliberately **not** an app step, it is done externally, so the ligand column is
 always named explicitly.
+
+**Rows can be removed from the structures gallery, and the unit is the molecule
+rather than the row** (`sessions.set_excluded_rows`, `main._rows_by_molecule`,
+`POST /api/sessions/{id}/excluded-rows`). The gallery is where a wrong ligand
+shows itself, so it is where it can be dropped; the alternative was editing the
+spreadsheet and uploading it again, which loses the session. Four things it does
+deliberately:
+
+- **The file is never touched.** The excluded rows are a session decision, kept
+  as 0-based positions in `raw.csv`, recorded in the history and reversible.
+  `sessions.modelling_table` is `raw_table` minus them and is what `set_mapping`
+  reads, so the tidy table, the validation issues and every count on screen are
+  about the rows being kept.
+- **`source_row` comes from the index, not the position.** It was
+  `[i + 2 for i in range(len(df))]`, which renumbers every row after a gap, so a
+  message about row 14 would have named row 12 of the sheet once row 9 was
+  removed.
+- **One drawn molecule can stand for several rows**, and they move together. On
+  the confirmed table the gallery is one row per molecule, so each item carries
+  the rows of the file it covers - matched on the canonical SMILES, for the same
+  reason every other join here is: a text comparison would present as a molecule
+  that cannot be removed. Removing one spelling of a pyridine and leaving the
+  other under the same key is exactly the failure.
+- **Removing everything is refused**, and a re-read clears the exclusion
+  entirely, since the row numbers then name different rows.
 
 **The header row is detected, not assumed** (`ingest.detect_header_row`). Most of
 the case-study sheets carry a numeric index row above the names, so a plain

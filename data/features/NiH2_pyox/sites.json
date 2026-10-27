@@ -1,0 +1,62 @@
+{
+  "_note": "Which atom each descriptor site is, for this installation of the library. Read before the library's own metadata.json, because the library lives in a folder this project must not write into. Authored with `python descriptors.py sites NiH2_pyox --try ...` and checked against all 49 of its structures; the N1/N2 assignment follows the documented PyOx exception (N1 aromatic, N2 aliphatic) and C1/C2 follow their nitrogens. Confirm it against the calculation that produced the descriptors before reading a highlight as a fact.",
+  "atom_map": {
+    "N1": {
+      "smarts": "[n;$(n1ccccc1)]",
+      "atom": 0,
+      "note": "The pyridine nitrogen. PyOx exception to the donor-atom convention: N1 is the aromatic nitrogen, N2 the aliphatic one."
+    },
+    "N2": {
+      "smarts": "[N;R;$([N]=C)]",
+      "atom": 0,
+      "note": "The oxazoline nitrogen."
+    },
+    "C1": {
+      "smarts": "[c;$(c(:n)-[#6]=[#7])]",
+      "atom": 0,
+      "note": "The pyridine carbon bonded to N1 and to the oxazoline carbon. C1 and C2 follow their nitrogens."
+    },
+    "C2": {
+      "smarts": "[#6;$([#6](=[#7])-c:n)]",
+      "atom": 0,
+      "note": "The oxazoline C=N carbon, bonded to N2."
+    },
+    "Ni": {
+      "smarts": "[Ni]",
+      "atom": 0,
+      "note": "The nickel of the L-Ni(H)2 complex the descriptors were computed on. The structure stored in this library is the free ligand, so it has no nickel atom to mark."
+    },
+    "H1": {
+      "smarts": "[NiH1]",
+      "atom": 0,
+      "note": "A hydride of the L-Ni(H)2 complex. The stored structure is the free ligand, so there is no hydride to mark."
+    },
+    "H2": {
+      "smarts": "[NiH1]",
+      "atom": 0,
+      "note": "The second hydride of the L-Ni(H)2 complex. The stored structure is the free ligand, so there is no hydride to mark."
+    }
+  },
+  "conformers": {
+    "_note": "Where the geometries behind each condensed value live. Nothing is copied: the xyz files are read from the calculation tree, so the descriptor file's own hash still carries the provenance.",
+    "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+    "numbering_table": "20260923_LNiH2_library_002_atom_numbering_results.csv",
+    "per_conformer_table": "20261027_LNiH2_library_002_combined_descriptors.csv",
+    "key_column": "inchi",
+    "library_key_column": "inchikey",
+    "path_column": "path",
+    "geometry_column": "xyz_name",
+    "energy_column": "SCF_energy",
+    "temperature_k": 298.15,
+    "atom_index_base": 1,
+    "site_columns": [
+      "H1",
+      "Ni",
+      "H2",
+      "N1",
+      "C1",
+      "C2",
+      "N2"
+    ]
+  }
+}

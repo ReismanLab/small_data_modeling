@@ -137,7 +137,7 @@ def reread(session_id: str, sheet: str | None = None,
     state["file"] = {**state["file"], **info}
     state.update(**read)
     for key in ("clean", "blocking_issues", "can_proceed", "mode",
-                "replicate_policy"):
+                "replicate_policy", "excluded_rows"):
         state.pop(key, None)
     (d / "clean.csv").unlink(missing_ok=True)
     state["history"].append({"utc": utc_now(), "action": "reread", "detail": {
@@ -168,6 +168,60 @@ def get(session_id: str) -> dict:
 
 def raw_table(session_id: str) -> pd.DataFrame:
     return pd.read_csv(_dir(session_id) / "raw.csv", encoding="utf-8")
+
+
+def excluded_rows(session_id: str) -> list[int]:
+    """The rows of the uploaded file the chemist has removed, 0-based."""
+    return list(get(session_id).get("excluded_rows") or [])
+
+
+def modelling_table(session_id: str) -> pd.DataFrame:
+    """The uploaded table with the removed rows dropped, original index kept.
+
+    The index is deliberately not reset: `source_row` is derived from it, so a
+    message about row 14 still names row 14 of the sheet after row 9 is removed.
+    """
+    df = raw_table(session_id)
+    drop = [i for i in excluded_rows(session_id) if 0 <= i < len(df)]
+    return df.drop(index=df.index[drop]) if drop else df
+
+
+def set_excluded_rows(session_id: str, rows) -> dict:
+    """Remove rows of the uploaded file from everything downstream.
+
+    A gallery of structures is where a wrong ligand shows itself, so it is also
+    where it should be possible to drop it. The file on disk is never touched -
+    the exclusion is a session decision, recorded in the history and reversible -
+    and the tidy table is rebuilt here rather than later, so the row count the
+    chemist is shown is the one the run will use.
+    """
+    d = _dir(session_id)
+    state = get(session_id)
+    n = len(raw_table(session_id))
+    clean_rows = sorted({int(r) for r in (rows or [])})
+    bad = [r for r in clean_rows if not (0 <= r < n)]
+    if bad:
+        raise ValueError(
+            f"Row {bad[0] + 1} is not in this file, which has {n} rows. The rows "
+            f"to remove are given as 0-based positions in the uploaded table.")
+    if len(clean_rows) >= n:
+        raise ValueError(
+            f"That would remove all {n} rows and leave nothing to model. Keep at "
+            f"least one row, or upload a different file.")
+    state["excluded_rows"] = clean_rows
+    _write(d, state)
+    state["history"].append({"utc": utc_now(), "action": "set_excluded_rows",
+                             "detail": {"n_excluded": len(clean_rows),
+                                        "rows": clean_rows[:50]}})
+    _write(d, state)
+    # A confirmed mapping names a tidy table built from the old row set, so it is
+    # rebuilt under the same choices rather than left to disagree with the file.
+    if state.get("mapping_source") == "user-confirmed":
+        return set_mapping(session_id, dict(state["mapping"]),
+                           state.get("replicate_policy", "mean"),
+                           state.get("identity_kind"),
+                           state.get("temperature_k"))
+    return get(session_id)
 
 
 def clean_table(session_id: str) -> pd.DataFrame:
@@ -239,7 +293,9 @@ def set_mapping(session_id: str, mapping: dict,
     """
     d = _dir(session_id)
     state = get(session_id)
-    df = raw_table(session_id)
+    # The removed rows are gone from here on: the tidy table, the validation
+    # issues and every count the interface shows are about the rows being kept.
+    df = modelling_table(session_id)
 
     # Merge on key presence, not on truthiness: sending ligand_name=None means
     # "there is no such column", and must be able to clear a wrong detection.
@@ -435,3 +491,72 @@ def list_sessions() -> list[dict]:
                 for fs in ((h.get("detail") or {}).get("feature_sets") or [])}),
         })
     return out
+
+
+def recent_files(limit: int = 12) -> list[dict]:
+    """The files worked on before, newest first, one entry per file.
+
+    Grouped on the file's own sha256 rather than on the session id or the
+    project name, for the reason `list_sessions` already records: one file
+    fragments across re-uploads (measured: four sessions sharing one
+    `sha256_16`, two of them under different project names), so a list keyed on
+    the session would offer the same spreadsheet four times. The newest session
+    of a file is the one offered to reopen; the others are counted.
+
+    `stored` says whether the uploaded copy is still on disk. Without it the
+    interface would offer "load it again" for a file it cannot read, and the
+    refusal would arrive after the click.
+    """
+    # By the creation time, not by the directory order `list_sessions` uses: the
+    # session id carries a random suffix, so two sessions made in the same
+    # second sort by that suffix and the most recent file is not first.
+    seen: dict[str, dict] = {}
+    for s in sorted(list_sessions(), key=lambda s: s.get("created_utc") or "",
+                    reverse=True):
+        sid = s["session_id"]
+        try:
+            full = get(sid)
+        except Exception:                         # noqa: BLE001 - a half-written session
+            continue
+        key = s.get("file_sha256_16") or sid
+        stored = Path((full.get("file") or {}).get("stored_at") or "")
+        entry = seen.get(key)
+        if entry is None:
+            if len(seen) >= max(0, int(limit)):
+                continue
+            seen[key] = {
+                "file_sha256_16": s.get("file_sha256_16"),
+                "file": s.get("file"),
+                "project_name": s.get("project_name"),
+                "session_id": sid,
+                "created_utc": s.get("created_utc"),
+                "n_rows": (full.get("file") or {}).get("n_rows"),
+                "n_columns": (full.get("file") or {}).get("n_columns"),
+                "sheet_used": (full.get("file") or {}).get("sheet_used"),
+                "confirmed": bool(full.get("clean")),
+                "outcomes": s.get("outcomes") or [],
+                "stored": stored.is_file(),
+                "n_sessions": 1,
+            }
+        else:
+            entry["n_sessions"] += 1
+    return list(seen.values())
+
+
+def duplicate(session_id: str, project_name: str | None = None) -> dict:
+    """A fresh session on the same file, read the same way.
+
+    Not a copy of the session: the mapping is deliberately left to be made
+    again, because the point of starting over is usually that something about
+    it should change. Reopening the old session keeps the mapping instead.
+    """
+    state = get(session_id)
+    stored = Path(state["file"]["stored_at"])
+    if not stored.is_file():
+        raise FileNotFoundError(
+            f"The uploaded copy of '{state['file']['original_name']}' is no "
+            f"longer on disk. Upload the file again.")
+    return create(stored, state["file"]["original_name"],
+                  state["file"].get("sheet_used"),
+                  state["file"].get("header_row"),
+                  project_name or state.get("project_name"))

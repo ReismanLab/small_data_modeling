@@ -117,21 +117,34 @@ function Structure({ smiles, width = 150, height = 115, highlight }) {
     width={width} height={height} src={`/api/depict?${q.toString()}`} />;
 }
 
-function StructureGrid({ items, note }) {
+/* `selected`/`onToggle` turn the gallery into a checklist. They are optional:
+   every other caller draws structures to be looked at, not chosen from. */
+function StructureGrid({ items, note, selected, onToggle }) {
   if (!items) return null;
+  const pick = !!onToggle;
   return (
     <>
       {note && <p className="muted">{note}</p>}
       <div className="sgrid">
-        {items.map((it, i) => (
-          <figure key={i} className={it.canonical ? "" : "unreadable"}>
-            <img src={`data:image/svg+xml;utf8,${encodeURIComponent(it.svg)}`}
-              alt={it.smiles} />
-            <figcaption title={it.smiles}>
-              {it.label || it.smiles}
-              {!it.canonical && <span className="tag fail">unreadable</span>}
-            </figcaption>
-          </figure>))}
+        {items.map((it, i) => {
+          const on = pick && !!(selected && selected.has(i));
+          const cls = [it.canonical ? "" : "unreadable",
+                       pick ? "pickable" : "", on ? "picked" : "",
+                       it.excluded ? "removed" : ""].filter(Boolean).join(" ");
+          return (
+            <figure key={i} className={cls}
+              onClick={pick ? () => onToggle(i) : undefined}>
+              {pick && <input type="checkbox" checked={on} readOnly
+                className="pick" aria-label={`select ${it.label || it.smiles}`} />}
+              <img src={`data:image/svg+xml;utf8,${encodeURIComponent(it.svg)}`}
+                alt={it.smiles} />
+              <figcaption title={it.smiles}>
+                {it.label || it.smiles}
+                {!it.canonical && <span className="tag fail">unreadable</span>}
+                {it.excluded && <span className="tag">removed</span>}
+              </figcaption>
+            </figure>);
+        })}
       </div>
     </>
   );
@@ -324,20 +337,29 @@ function Table({ columns, rows, limit = 12 }) {
 /* ---------------------------------------------------------- step 1: data --- */
 /* (a) The uploaded table, drawn. This is the cheapest check in the app: the
    ligand you meant to type is either on the screen or it is not. */
-function SessionStructures({ session, column, confirmedIsMolecule, setError }) {
+function SessionStructures({ session, setSession, column, confirmedIsMolecule,
+                            setError }) {
   const [gal, setGal] = useState(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  /* Which drawn structures are ticked, by position in the gallery. The rows of
+     the file they stand for come from the item itself, so one molecule drawn
+     once still removes all of its rows. */
+  const [sel, setSel] = useState(() => new Set());
+  const [saving, setSaving] = useState(false);
   const id = session && session.session_id;
   const hash = session && session.table_hash;
   const confirmed = !!(session && session.clean);
+  const excluded = (session && session.excluded_rows) || [];
 
   /* A new file, a re-read at a different header row, or a different ligand
      column all invalidate what is on screen. */
-  useEffect(() => { setGal(null); setOpen(false); }, [id, hash, column, confirmed]);
+  useEffect(() => {
+    setGal(null); setOpen(false); setSel(new Set());
+  }, [id, hash, column, confirmed]);
 
   const show = async () => {
-    setOpen(true); setBusy(true);
+    setOpen(true); setBusy(true); setSel(new Set());
     /* Before the mapping is confirmed there is no tidy table, so draw the column
        that is selected right now - which is exactly when a wrong header row or a
        wrong column shows itself. */
@@ -379,8 +401,77 @@ function SessionStructures({ session, column, confirmedIsMolecule, setError }) {
         </div>}
         {gal.truncated && <p className="muted">Showing the first {gal.n_shown} of
           {" "}{gal.n_total} structures.</p>}
-        <StructureGrid items={gal.items} />
+        <RemoveStructures gal={gal} sel={sel} setSel={setSel}
+          excluded={excluded} saving={saving}
+          apply={async (rows) => {
+            setSaving(true); setError(null);
+            try {
+              const st = await post(`/api/sessions/${id}/excluded-rows`, { rows });
+              if (setSession) setSession(st);
+              setSel(new Set());
+              /* Re-draw rather than patch: after a removal the confirmed table
+                 has been rebuilt, so what should be on screen is whatever the
+                 gallery says now. */
+              const q = (confirmed && confirmedIsMolecule) ? ""
+                : `&column=${encodeURIComponent(column || "")}`;
+              setGal(await api(`/api/sessions/${id}/structures?limit=400${q}`));
+            } catch (e) { setError(e.message); } finally { setSaving(false); }
+          }} />
+        <StructureGrid items={gal.items} selected={sel}
+          onToggle={i => setSel(prev => {
+            const next = new Set(prev);
+            next.has(i) ? next.delete(i) : next.add(i);
+            return next;
+          })} />
       </>}
+    </div>
+  );
+}
+
+/* Selecting structures to drop. The gallery is where a wrong ligand shows
+   itself, so it is also where it should be possible to remove it: a chemist who
+   has spotted a mis-drawn ligand would otherwise have to go back to Excel and
+   upload the file again. Nothing is deleted - the rows are set aside on the
+   session, counted, and can be put back. */
+function RemoveStructures({ gal, sel, setSel, excluded, saving, apply }) {
+  const items = gal.items || [];
+  const rowsOf = (i) => (items[i] && items[i].rows) || [];
+  const chosen = [...sel];
+  const rows = [...new Set(chosen.flatMap(rowsOf))];
+  const anyRemoved = (excluded || []).length > 0;
+  /* A molecule whose rows are already set aside: ticking it means "put it back"
+     rather than "remove it", so the two buttons are offered separately. */
+  const toRemove = rows.filter(r => !(excluded || []).includes(r));
+  const toRestore = rows.filter(r => (excluded || []).includes(r));
+  const all = () => setSel(new Set(items.map((_, i) => i)));
+  const none = () => setSel(new Set());
+  return (
+    <div className="row" style={{ marginTop: 10, gap: 10, alignItems: "center",
+                                  flexWrap: "wrap" }}>
+      <button className="ghost" onClick={all} disabled={saving}>Select all</button>
+      <button className="ghost" onClick={none}
+        disabled={saving || !sel.size}>Select none</button>
+      <button className="ghost" disabled={saving || !toRemove.length}
+        onClick={() => apply([...new Set([...(excluded || []), ...toRemove])])}>
+        {saving ? "Applying..." : `Remove ${toRemove.length} row(s)`}</button>
+      {!!toRestore.length && <button className="ghost" disabled={saving}
+        onClick={() => apply((excluded || []).filter(r => !toRestore.includes(r)))}>
+        Put {toRestore.length} row(s) back</button>}
+      {anyRemoved && <button className="ghost" disabled={saving}
+        onClick={() => apply([])}>Put all {excluded.length} back</button>}
+      <span className="muted" style={{ flex: 1 }}>
+        {sel.size ? `${sel.size} structure(s) selected, ${rows.length} row(s) of the file. ` : ""}
+        {anyRemoved ? `${excluded.length} of ${gal.n_rows_in_file} row(s) are set aside.`
+                    : "Click a structure to select it."}
+        <Info>
+          <p className="hint">Removing a structure sets its rows aside for this
+            project only - your file is not changed, the decision is recorded in
+            the session history, and the rows can be put back. One drawn molecule
+            can stand for several rows (replicates), and all of them move
+            together. The tidy table is rebuilt immediately, so the row and
+            molecule counts above are the ones the run will use.</p>
+        </Info>
+      </span>
     </div>
   );
 }
@@ -912,6 +1003,74 @@ function buildPlan(cols, ann, enc, mode, fp) {
   return plan;
 }
 
+/* The files worked on before. One entry per FILE, not per session: re-uploading
+   the same spreadsheet mints a new session each time, so a list keyed on the
+   session offers the same file four times over. "Open" reuses the newest
+   session of that file and keeps the column mapping made for it; "start again"
+   re-reads the stored copy into a fresh session, which is what you want when
+   the mapping itself is the thing to change. */
+function RecentFiles({ setSession, setError, projectName }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState(null);
+
+  useEffect(() => {
+    api("/api/recent-files").then(setRows).catch(e => setError(e.message));
+  }, []);
+
+  const open = async (r) => {
+    setBusy(r.session_id); setError(null);
+    try { setSession(await api(`/api/sessions/${r.session_id}`)); }
+    catch (e) { setError(e.message); } finally { setBusy(null); }
+  };
+  const again = async (r) => {
+    setBusy(r.session_id); setError(null);
+    try {
+      setSession(await post(`/api/sessions/${r.session_id}/duplicate`,
+        projectName && projectName.trim() ? { project_name: projectName.trim() } : {}));
+    } catch (e) { setError(e.message); } finally { setBusy(null); }
+  };
+
+  if (rows === null) return <p className="hint">Looking for earlier files...</p>;
+  if (!rows.length) return (
+    <p className="hint">Nothing here yet &mdash; the files you load will be listed
+      here so you can pick one up again without finding it on disk.</p>);
+
+  return (
+    <table className="grid">
+      <thead><tr>
+        <th>File</th><th>Project</th><th>Last opened</th><th>Size</th><th></th>
+      </tr></thead>
+      <tbody>
+        {rows.map(r => (
+          <tr key={r.session_id}>
+            <td>{r.file}
+              {r.sheet_used ? <span className="muted"> &mdash; sheet "{r.sheet_used}"</span> : null}</td>
+            <td>{r.project_name || <span className="muted">-</span>}
+              {r.n_sessions > 1
+                ? <span className="muted"> ({r.n_sessions} sessions)</span> : null}</td>
+            <td>{(r.created_utc || "").slice(0, 16).replace("T", " ")}</td>
+            <td>{r.n_rows ? `${r.n_rows} rows` : "-"}
+              {r.n_columns ? `, ${r.n_columns} columns` : ""}</td>
+            <td>
+              <button className="ghost" disabled={busy === r.session_id}
+                      onClick={() => open(r)}>
+                {r.confirmed ? "Open" : "Open (columns not set yet)"}
+              </button>{" "}
+              {/* Offered only when the uploaded copy is still on disk, so the
+                  refusal does not arrive after the click. */}
+              {r.stored
+                ? <button className="link" disabled={busy === r.session_id}
+                          onClick={() => again(r)}>start again</button>
+                : <span className="muted" title="The uploaded copy is no longer on disk.">
+                    file not kept</span>}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 function StepData({ session, setSession, setSessionStay, setError, catalog,
                     featureSets }) {
   const [over, setOver] = useState(false);
@@ -928,6 +1087,9 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
   const [fp, setFp] = useState({ backend: "drfp" });
   const [project, setProject] = useState("");
   const [renaming, setRenaming] = useState(false);
+  // Which way of getting a table in is on screen. Three ways fitted on one
+  // card badly; "recent" is where a chemist who has been here before starts.
+  const [source, setSource] = useState("upload");
   const fileRef = useRef();
 
   /* Re-reading the file at a different header row re-detects the columns, so the
@@ -985,7 +1147,26 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
           rename it at any time.</span>
       </div>
 
-      <Info title="Option 1: upload your data"
+      <div className="row" style={{ marginBottom: 14 }}>
+        {[["upload", "Upload a file"], ["recent", "Recently used"],
+          ["ord", "Open Reaction Database"]].map(([k, label]) => (
+          <button type="button" key={k} onClick={() => setSource(k)}
+                  className={`tag ${source === k ? "blue" : ""}`}>{label}</button>
+        ))}
+      </div>
+
+      {source === "recent" && <RecentFiles setSession={setSession}
+        setError={setError} projectName={project} />}
+
+      {source === "ord" &&
+        /* `setSessionStay`, not `setSession`: an ORD session arrives with its
+           mapping already set, so the auto-advance would skip the Data step and
+           the chemist would never see what each column means. */
+        <OrdImport setSession={setSessionStay || setSession} setError={setError}
+                   projectName={project} />}
+
+      {source === "upload" && <>
+      <Info title="Upload your data"
             lead="An Excel or CSV file with one row per reaction.">
         <p className="hint">On the next screen you say what each column is &mdash;
           the reaction's inputs (a ligand, a substrate, a solvent, a temperature),
@@ -1004,13 +1185,7 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
       </div>
       <input ref={fileRef} type="file" hidden accept=".xlsx,.xls,.csv,.tsv"
              onChange={e => e.target.files[0] && upload(e.target.files[0])} />
-
-      <h3 style={{ marginTop: 18 }}>Option 2: import from the Open Reaction Database (ORD)</h3>
-      {/* `setSessionStay`, not `setSession`: an ORD session arrives with its
-          mapping already set, so the auto-advance would skip the Data step and
-          the chemist would never see what each column means. */}
-      <OrdImport setSession={setSessionStay || setSession} setError={setError}
-                 projectName={project} />
+      </>}
     </div>
   );
 
@@ -1188,6 +1363,7 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
       </div>
 
       <SessionStructures session={session}
+                         setSession={setSessionStay || setSession}
                          column={structureCols[0] || null}
                          confirmedIsMolecule={sessionKeyKind(session) === "smiles"}
                          setError={setError} />
@@ -1254,6 +1430,228 @@ function ConnectStore({ onDone, setError }) {
           {busy ? "Checking…" : "Connect"}</button>
         <button className="ghost" onClick={() => setOpen(false)}>Cancel</button>
       </div>
+    </div>
+  );
+}
+
+/* Where this database's conformer geometries live, so the 3D structure behind a
+   condensed value can be shown.
+
+   Optional by design, and its absence is a warning rather than a failure: most
+   databases ship a table and no calculation tree at all, and every other part
+   of a descriptor works without one. Point it at the folder and the app finds
+   the tables itself - a calculation folder holds tables for several libraries,
+   so each candidate is matched against THIS database rather than taken on the
+   shape of its header. */
+function StructureStore({ fs, setError }) {
+  const [state, setState] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [path, setPath] = useState("");
+  const [found, setFound] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => { let dead = false;
+    api(`/api/features/${fs.key}/structures`)
+      .then(r => { if (!dead) setState(r); }).catch(() => {});
+    return () => { dead = true; }; }, [fs.key]);
+
+  const scan = async () => {
+    setBusy(true); setError(null); setFound(null);
+    try { setFound(await post(`/api/features/${fs.key}/structures/scan`, { path })); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const save = async (config) => {
+    setBusy(true); setError(null);
+    try {
+      setState(await post(`/api/features/${fs.key}/structures`, { config }));
+      setOpen(false); setFound(null);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!fs.usable) return null;
+  const on = state && state.ok;
+
+  return (
+    <div style={{ marginTop: 10, borderTop: "1px solid #eef1f6", paddingTop: 8 }}>
+      <div className="spread">
+        <b style={{ fontSize: 12 }}>Structures</b>
+        <button className="link" type="button" style={{ fontSize: 11 }}
+                onClick={(e) => { e.stopPropagation(); setOpen(!open); }}>
+          {on ? "change" : "connect"}</button>
+      </div>
+      {on
+        ? <div className="muted" style={{ fontSize: 11 }}>
+            {state.n_conformers} conformers over {state.n_molecules} molecules.
+            {state.has_per_conformer_values
+              ? " The conformer behind a min, max or lowest-energy value can be shown."
+              : " Lowest-energy conformers only."}
+            {state.per_conformer_note
+              ? <div style={{ marginTop: 2 }}>{state.per_conformer_note}</div> : null}
+          </div>
+        : <div className="muted" style={{ fontSize: 11 }}>
+            No geometries connected — the 3D structure behind a value will not be
+            available for this database's descriptors. Nothing else is affected.
+          </div>}
+
+      {open && <div className="card" style={{ marginTop: 8, background: "#fbfcfe" }}
+                    onClick={e => e.stopPropagation()}>
+        <Info title="Where the geometries are"><p className="hint">Point at the folder the calculations were run in. The app looks for the tables that say which conformer is which - one row per conformer with a folder path, a geometry filename and an energy - and checks how many of this database's molecules each one actually covers, because a calculation folder usually holds tables for several libraries. Nothing is copied: the xyz files are read where they are.</p></Info>
+        <label className="field">Calculation folder</label>
+        <input type="text" value={path} style={{ width: "100%" }}
+               placeholder="/Users/you/Desktop/orca_descriptors_prod"
+               onChange={e => setPath(e.target.value)} />
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="primary" onClick={scan} disabled={busy || !path}>
+            {busy ? "Looking…" : "Look for structures"}</button>
+          {on && <button className="ghost" onClick={() => save(null)} disabled={busy}>
+            Forget them</button>}
+          <button className="ghost" onClick={() => { setOpen(false); setFound(null); }}>
+            Cancel</button>
+        </div>
+
+        {found && <div style={{ marginTop: 10 }}>
+          {found.ok
+            ? <>
+                <p className="muted">
+                  Found <b>{found.numbering.file}</b>, covering{" "}
+                  {found.numbering.n_molecules_matched} of{" "}
+                  {found.n_library_molecules} molecules in this database.
+                  {found.per_conformer
+                    ? <> Per-conformer values from <b>{found.per_conformer.file}</b>,
+                        so min and max can be traced to a conformer.</>
+                    : <> {found.per_conformer_note}</>}
+                  {found.partial_note ? ` ${found.partial_note}` : ""}
+                </p>
+                <button className="primary" onClick={() => save(found.config)}
+                        disabled={busy}>Use these</button>
+              </>
+            : <p className="muted">{found.reason}</p>}
+          {(found.candidates || []).length > 1 &&
+            <details style={{ marginTop: 8 }}>
+              <summary className="muted">
+                {found.candidates.length} tables looked at</summary>
+              <table className="grid" style={{ marginTop: 6 }}><tbody>
+                {found.candidates.slice(0, 20).map(c =>
+                  <tr key={c.path}>
+                    <td className="wrap">{c.file}</td>
+                    <td>{c.kind === "numbering" ? "conformer list" : "per-conformer values"}</td>
+                    <td>{c.n_molecules_matched} of {found.n_library_molecules} molecules</td>
+                  </tr>)}
+              </tbody></table>
+            </details>}
+        </div>}
+      </div>}
+    </div>
+  );
+}
+
+/* A whole descriptor-calculation repository at once.
+
+   A library produced by the orca_descriptors pipeline is three files and a tree
+   of geometries, and connecting one by hand means three paths plus a metadata
+   block. The repository's own specs/*.yaml already say all of it, so one path
+   lists every library in it and connecting one brings the table, the
+   provenance, the site labels and the structures together.
+
+   Nothing is written into the repository: the table is read in place and the
+   generated metadata is kept in this project. */
+function ConnectPipeline({ onDone, setError }) {
+  const [open, setOpen] = useState(false);
+  const [path, setPath] = useState("");
+  const [roots, setRoots] = useState([]);
+  const [found, setFound] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [names, setNames] = useState({});
+
+  useEffect(() => { let dead = false;
+    api("/api/features/pipelines")
+      .then(r => { if (!dead) { setRoots(r.roots || []);
+                                if (!path && (r.roots || []).length) setPath(r.roots[0]); } })
+      .catch(() => {});
+    return () => { dead = true; }; }, []);
+
+  const look = async (p) => {
+    setBusy(true); setError(null); setFound(null);
+    try {
+      const r = await post("/api/features/pipelines/scan", { path: p || path });
+      setFound(r);
+      setRoots(await api("/api/features/pipelines").then(x => x.roots || []));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  const add = async (lib) => {
+    setBusy(true); setError(null);
+    try {
+      await post("/api/features/pipelines/install",
+                 { path: found.root, name: lib.name,
+                   key: names[lib.name] || lib.name });
+      onDone();
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!open) return (
+    <button className="ghost" onClick={() => setOpen(true)}>
+      Connect a descriptor pipeline</button>
+  );
+
+  return (
+    <div className="card" style={{ background: "#fbfcfe", width: "100%" }}>
+      <Info title="Connect a descriptor pipeline"><p className="hint">Point at an <code>orca_descriptors</code> repository — the folder holding <code>specs/</code>, <code>desc_utils/</code> and <code>DATA/</code>. Each spec in it describes one library: where its table is, how its conformers were condensed, which atoms are labelled and where the geometries sit. Connecting one brings all of that in, so you do not fill in a metadata block by hand. Nothing is copied and nothing is written into the repository; the table is read where it is, and the metadata generated from the spec is kept in this project. The level of theory is <b>left blank</b> — the spec does not record it, and a guessed provenance is worse than an empty field.</p></Info>
+      <label className="field">Repository folder</label>
+      <input type="text" value={path} style={{ width: "100%" }}
+             placeholder="/Users/you/Desktop/orca_descriptors_prod"
+             onChange={e => setPath(e.target.value)} />
+      {roots.length > 0 && <p className="muted" style={{ marginTop: 6 }}>
+        {roots.map(r => <button key={r} type="button" className="link"
+                                style={{ marginRight: 10 }}
+                                onClick={() => { setPath(r); look(r); }}>{r}</button>)}
+      </p>}
+      <div className="row" style={{ marginTop: 10 }}>
+        <button className="primary" onClick={() => look()} disabled={busy || !path}>
+          {busy ? "Reading…" : "List its libraries"}</button>
+        <button className="ghost" onClick={() => { setOpen(false); setFound(null); }}>
+          Cancel</button>
+      </div>
+
+      {found && !found.ok && <p className="muted" style={{ marginTop: 10 }}>
+        {found.reason}</p>}
+      {found && found.ok && <table className="grid" style={{ marginTop: 10 }}>
+        <thead><tr>
+          <th>library</th><th>descriptors</th><th>geometries</th>
+          <th>structures match</th><th>molecules</th><th>name it</th><th></th>
+        </tr></thead>
+        <tbody>
+          {found.libraries.map((lib, i) => <tr key={lib.spec + i}>
+            <td className="wrap">{lib.name}
+              <div className="muted" style={{ fontSize: 11 }}>{lib.spec}
+                {lib.date ? ` - ${lib.date}` : ""}</div>
+              {lib.note && <div className="muted" style={{ fontSize: 11 }}>{lib.note}</div>}
+            </td>
+            <td>{lib.has_descriptors
+              ? <span className="tag pass">yes</span>
+              : <span className="tag untested">not yet</span>}</td>
+            <td>{lib.has_geometries
+              ? <span className="tag pass">yes</span>
+              : <span className="tag untested">no 3D</span>}</td>
+            <td>{!lib.structures || lib.structures.ok === null
+              ? <span className="tag untested">not checked</span>
+              : lib.structures.ok
+                ? <span className="tag pass">yes</span>
+                : <span className="tag fail">no</span>}
+              {lib.structures && lib.structures.ok === false &&
+                <div className="muted" style={{ fontSize: 11 }}>
+                  {lib.structures.note}</div>}</td>
+            <td>{lib.n_molecules_on_disk === null ? "-" : lib.n_molecules_on_disk}</td>
+            <td><input type="text" style={{ width: 160 }}
+                       value={names[lib.name] !== undefined ? names[lib.name] : lib.name}
+                       onChange={e => setNames({ ...names, [lib.name]: e.target.value })} />
+            </td>
+            <td>{lib.has_descriptors &&
+              <button className="ghost" disabled={busy}
+                      onClick={() => add(lib)}>Connect</button>}</td>
+          </tr>)}
+        </tbody>
+      </table>}
     </div>
   );
 }
@@ -1805,6 +2203,7 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             </>}
             {/* also offered for an empty store: the first batch has to get in
                 somehow, and that is exactly when the set is not yet usable */}
+            <StructureStore fs={fs} setError={setError} />
             <AddBatch fs={fs} setError={setError}
               onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
             <RemoveSet fs={fs} setError={setError}
@@ -1821,6 +2220,8 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
           <ConnectStore setError={setError}
             onDone={() => { setCov(null); loadSets(); }} />
         </div>
+        <ConnectPipeline setError={setError}
+          onDone={() => { setCov(null); loadSets(); }} />
         <RemoteLibraries setError={setError}
           onInstalled={() => { setCov(null); loadSets(); }} />
         {/* This whole step is optional when the descriptors are columns of the
@@ -3539,6 +3940,292 @@ function CollinearityPanel({ runId, model }) {
   );
 }
 
+/* What else could have stood in each descriptor's place.
+
+   The question a chemist asks of a finished model, and the one the card could not
+   answer: the near-duplicates preprocessing pruned are invisible here although
+   they are often the easier property to measure. Listing them is free - it is a
+   correlation over the training rows - so that happens on open; scoring the swaps
+   costs one cross-validation each, so that is a second, counted click. */
+function AlternativesPanel({ runId, model, setError, onRefresh }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [minR, setMinR] = useState(0.8);
+  const [maxN, setMaxN] = useState(10);
+  // The combination: {descriptor being replaced -> the one replacing it}. The
+  // one-at-a-time table cannot say whether two swaps are worth having together,
+  // so the chemist builds the set and it is fitted as one model.
+  const [picks, setPicks] = useState({});
+  const [combo, setCombo] = useState(null);
+  const [adopted, setAdopted] = useState(null);
+
+  const load = (score) => {
+    setBusy(true); setErr(null);
+    api(`/api/runs/${runId}/alternatives?candidate_id=${model.candidate_id}`
+      + `&min_r=${minR}&max_candidates=${maxN}&score=${score ? "true" : "false"}`)
+      .then(d => setData(d))
+      .catch(e => setErr(e.message))
+      .then(() => setBusy(false));
+  };
+
+  useEffect(() => {
+    setData(null); setOpen(false); setErr(null);
+    setPicks({}); setCombo(null); setAdopted(null);
+  }, [runId, model.candidate_id]);
+
+  // A pick is only as good as the listing it came from: widening |r| or
+  // rescoring can remove the descriptor that was chosen, and a stale pick would
+  // be sent to a backend that correctly refuses it.
+  const choose = (out, into) => {
+    setCombo(null); setAdopted(null);
+    setPicks(p => {
+      const next = { ...p };
+      if (into) next[out] = into; else delete next[out];
+      return next;
+    });
+  };
+  const nPicked = Object.keys(picks).length;
+
+  const testCombo = () => {
+    setBusy(true); setErr(null); setAdopted(null);
+    post(`/api/runs/${runId}/alternatives/combination`,
+      { candidate_id: model.candidate_id, replacements: picks })
+      .then(d => setCombo(d))
+      .catch(e => setErr(e.message))
+      .then(() => setBusy(false));
+  };
+
+  const adopt = () => {
+    setBusy(true); setErr(null);
+    post(`/api/runs/${runId}/alternatives/adopt`,
+      { candidate_id: model.candidate_id, replacements: picks,
+        n_combinations_scored: (data && data.n_scored) || null })
+      .then(async d => { setAdopted(d); if (onRefresh) await onRefresh(); })
+      .catch(e => setErr(e.message))
+      .then(() => setBusy(false));
+  };
+
+  if (!open) return (
+    <>
+      <h3>Alternative descriptors</h3>
+      <button type="button" onClick={() => { setOpen(true); load(false); }}>
+        Find descriptors correlated with these</button>
+      <p className="hint">The near-duplicates this run pruned, and anything else
+        measuring much the same thing - with the model you would have if you
+        swapped one in.</p>
+    </>
+  );
+
+  const short = (c) => c.split("::").pop();
+  const metric = (data && data.metric) || "rmse";
+  const lower = data ? data.lower_is_better : true;
+
+  return (
+    <>
+      <Info title="Alternative descriptors" level="h3"
+        lead={data ? `${data.n_candidates_total} alternative(s) for `
+          + `${data.descriptors.length} descriptor(s), correlated at |r| >= `
+          + `${data.min_r} over ${data.n_train_rows} training rows.` : null}>
+        <p>Preprocessing keeps one of each pair of near-duplicate descriptors and
+          discards the other, so the discarded one never reaches the model card -
+          although it measures the same property and is often the one you can
+          measure or compute more easily. This lists them, plus any other
+          descriptor in the run's pool correlated with one the model chose, and
+          scores the model you would have with each put in its place.</p>
+        <p>Correlation is measured on the training rows of the matrix this model
+          was fitted on, so the held-out outcome has no influence on what is
+          offered. Marked rows are <b>pruned twins</b>: descriptors this run threw
+          away specifically because they duplicated the one they would replace.
+          The rest survived pruning in their own right.</p>
+        <p><b>Nothing here is adopted.</b> Scoring twenty swaps and reading the
+          best one is a search, and its maximum is biased upward in exactly the
+          way <i>refinement</i>'s optimised score is. A swap worth having should be
+          re-run as a model of its own and judged on the hold-out and the
+          permutation test.</p>
+      </Info>
+
+      <div className="row" style={{ gap: 12, alignItems: "flex-end" }}>
+        <label>|r| at least
+          <input type="number" min="0" max="1" step="0.05" value={minR}
+            onChange={e => setMinR(e.target.value)} style={{ width: 80 }} /></label>
+        <label>at most, per descriptor
+          <input type="number" min="1" max="100" step="1" value={maxN}
+            onChange={e => setMaxN(e.target.value)} style={{ width: 80 }} /></label>
+        <button type="button" disabled={busy} onClick={() => load(false)}>
+          {busy ? "Working…" : "List"}</button>
+        <button type="button" disabled={busy || !data || !data.n_candidates_total}
+          onClick={() => load(true)}>
+          {data && data.n_candidates_total
+            ? `Score these ${data.n_candidates_total} swap(s)` : "Score"}</button>
+      </div>
+
+      {err && <div className="issue warning"><b>{err}</b></div>}
+      {busy && <p className="muted">Working&hellip;</p>}
+      {data && data.note && <p className="hint">{data.note}</p>}
+
+      {data && data.scored && <div className="metrics">
+        <div className="metric"><b>{num(data.current[`cv_${metric}`], 3)}</b>
+          <span>cross-validated {metric.toUpperCase()} as it stands</span></div>
+        <div className="metric"><b>{data.n_better_beyond_noise}</b>
+          <span title={data.min_gain_reason}>swap(s) better by more than the
+            criterion&rsquo;s own noise ({num(data.min_gain_required, 3)})</span></div>
+        <div className="metric"><b>{data.n_better} of {data.n_scored}</b>
+          <span>better at all</span></div>
+      </div>}
+
+      {data && data.descriptors.map(d => (
+        <div key={d.descriptor} style={{ marginTop: 12 }}>
+          <h4>In place of {short(d.descriptor)}</h4>
+          <p className="hint">{d.n_correlated} descriptor(s) correlate at |r| &ge;{" "}
+            {data.min_r}, {d.n_pruned_twins} of them pruned as its twin.
+            {d.omitted_note ? ` ${d.omitted_note}` : ""}</p>
+          {!d.candidates.length && <p className="muted">Nothing is measuring the
+            same thing as this descriptor, so there is no reading of it to
+            substitute.</p>}
+          {d.candidates.length > 0 && <label style={{ display: "block", marginBottom: 6 }}>
+            Put in its place:{" "}
+            <select value={picks[d.descriptor] || ""}
+                    onChange={e => choose(d.descriptor, e.target.value)}>
+              <option value="">keep {short(d.descriptor)}</option>
+              {d.candidates.filter(c => !c.error).map(c =>
+                <option key={c.descriptor} value={c.descriptor}>
+                  {c.label} (r {num(c.r, 2)}
+                  {c.delta === null || c.delta === undefined ? ""
+                    : `, ${c.delta > 0 ? "+" : ""}${c.delta.toFixed(3)} alone`})
+                </option>)}
+            </select>
+          </label>}
+          {d.candidates.length > 0 && <div className="scroll">
+            <table className="grid">
+              <thead><tr>
+                <th>alternative</th><th>r</th><th>source</th>
+                {data.scored && <><th>CV {metric.toUpperCase()}</th>
+                  <th>change</th><th>hold-out R&sup2;</th></>}
+              </tr></thead>
+              <tbody>
+                {d.candidates.map(c => (
+                  <tr key={c.descriptor}>
+                    <td className="wrap">{c.label}</td>
+                    <td>{num(c.r, 3)}</td>
+                    <td>{c.pruned_twin ? "pruned as its twin"
+                      : c.pruned_twin_of_another ? "pruned, as another's twin"
+                        : "kept, correlated"}</td>
+                    {data.scored && <>
+                      <td>{c.error ? "-" : num(c[`cv_${metric}`], 3)}</td>
+                      <td>{c.error ? c.error : c.delta === null
+                        || c.delta === undefined ? "-"
+                        : `${c.delta > 0 ? "better" : c.delta < 0 ? "worse" : "same"}`
+                        + ` by ${Math.abs(c.delta).toFixed(3)}`
+                        + (c.delta_beyond_noise ? "" : " (within noise)")}</td>
+                      <td>{num(c.test_r2, 2)}</td>
+                    </>}
+                  </tr>))}
+              </tbody>
+            </table>
+          </div>}
+        </div>))}
+
+      {data && data.n_candidates_total > 0 && <div className="card"
+           style={{ marginTop: 14, background: "#fff" }}>
+        <Info title="Replace several at once" level="h4"
+          lead={nPicked
+            ? `${nPicked} replacement(s) chosen. Fit them together to see what `
+              + `the combination is worth.`
+            : "Choose a replacement above for one or more descriptors, then fit "
+              + "them together."}>
+          <p>The tables above move <b>one</b> descriptor at a time, which cannot
+            answer &ldquo;are these two better together&rdquo;. Two swaps that each
+            look neutral can be worth having jointly, and two that each look like
+            gains can be measuring the same thing twice - only fitting the
+            combination tells you which, and the panel shows each swap&rsquo;s
+            value alone beside the joint one so the difference is visible.</p>
+          <p><b>Adding it to the results re-runs it as a model of its own.</b>
+            It is cross-validated on this run&rsquo;s folds, seed and repeats with
+            the descriptors fixed, given its own permutation test, assessed and
+            re-ranked with everything else - not a table cell promoted onto the
+            leaderboard.</p>
+          <p>What that cannot undo: you chose these descriptors by reading
+            cross-validated scores, so the new model&rsquo;s own CV figure is
+            post-selection and carries the same winner&rsquo;s curse a refined
+            model&rsquo;s does. The permutation test holds the descriptors fixed,
+            which is the right null for a model stated in advance and is not a
+            test of the choosing. And if you picked by the <i>hold-out</i> column,
+            the hold-out has informed the choice and is no longer an independent
+            check of it.</p>
+        </Info>
+
+        <div className="row" style={{ gap: 12, alignItems: "flex-end" }}>
+          <button type="button" disabled={busy || !nPicked} onClick={testCombo}>
+            {busy ? "Working\u2026" : `Fit these ${nPicked || ""} together`.trim()}</button>
+          <button type="button" disabled={busy || !nPicked || !combo}
+                  onClick={adopt}>Add it to the results</button>
+          {nPicked > 0 && <button type="button" className="link"
+            onClick={() => { setPicks({}); setCombo(null); setAdopted(null); }}>
+            clear</button>}
+        </div>
+
+        {nPicked > 0 && <ul className="muted" style={{ marginTop: 6 }}>
+          {Object.entries(picks).map(([out, into]) =>
+            <li key={out}>{short(out)} &rarr; <b>{short(into)}</b></li>)}
+        </ul>}
+
+        {combo && <>
+          <div className="metrics">
+            <div className="metric"><b>{num(combo.current[`cv_${metric}`], 3)}</b>
+              <span>CV {metric.toUpperCase()} as it stands</span></div>
+            <div className="metric"><b>{num(combo.proposed[`cv_${metric}`], 3)}</b>
+              <span>with {combo.n_replaced} replaced</span></div>
+            <div className="metric">
+              <b>{combo.delta === null ? "-"
+                : `${combo.delta > 0 ? "better" : combo.delta < 0 ? "worse" : "same"}`
+                  + ` by ${Math.abs(combo.delta).toFixed(3)}`}</b>
+              <span title={combo.min_gain_reason}>{combo.delta_beyond_noise
+                ? "beyond the criterion's own noise"
+                : `within the criterion's own noise (${num(combo.min_gain_required, 3)})`}</span></div>
+            <div className="metric"><b>{num(combo.proposed.test_r2, 2)}</b>
+              <span>hold-out R&sup2; (was {num(combo.current.test_r2, 2)})</span></div>
+          </div>
+          <table className="grid">
+            <thead><tr><th>replaced</th><th>by</th>
+              <th>worth alone</th><th>worth together</th></tr></thead>
+            <tbody>
+              {combo.replacements.map((r, i) =>
+                <tr key={r.out}>
+                  <td className="wrap">{r.out_label}</td>
+                  <td className="wrap">{r.in_label}</td>
+                  <td>{r.delta_alone === null || r.delta_alone === undefined ? "-"
+                    : `${r.delta_alone > 0 ? "+" : ""}${r.delta_alone.toFixed(3)}`}</td>
+                  {i === 0 && <td rowSpan={combo.replacements.length}>
+                    {combo.delta === null ? "-"
+                      : `${combo.delta > 0 ? "+" : ""}${combo.delta.toFixed(3)}`}</td>}
+                </tr>)}
+            </tbody>
+          </table>
+          <p className="muted">{combo.caveat}</p>
+        </>}
+
+        {adopted && <div className="issue info">
+          <b>Added as model #{adopted.rank} of {adopted.n_models}</b>
+          <div className="fix">Verdict{" "}
+            <b>{(adopted.model.validity || {}).verdict}</b>, CV R&sup2;{" "}
+            {num(adopted.model.cv_r2, 3)}, hold-out R&sup2;{" "}
+            {num(adopted.model.test_r2, 2)}, p ={" "}
+            {num((adopted.model.y_randomisation || {}).p_value, 4)} against a null
+            that held these descriptors fixed. It is marked on the leaderboard as
+            hand-picked after the run.</div>
+        </div>}
+      </div>}
+
+      {data && data.scored && <p className="muted">{data.caveat}</p>}
+      {data && !data.scored && data.n_candidates_total > 0 &&
+        <p className="muted">Listed only. Scoring fits the model {data.n_candidates_total}{" "}
+          more time(s), on the same folds as the leaderboard.</p>}
+    </>
+  );
+}
+
 /* Short names for a saved model, the way a chemist would abbreviate them on a
    slide. Kept here rather than in the registry labels because these are for a
    filename: "MVLR" not "Multivariate linear regression (MVLR)". */
@@ -3576,7 +4263,12 @@ function defaultModelName(res, model) {
     slugPart(project) || "run",
     OUTCOME_ABBREV[res.outcome] || res.outcome,
     MODEL_ABBREV[model.model] || model.model,
-    SELECTION_ABBREV[spec.selection] || spec.selection || "",
+    // A model adopted from the alternatives table did not run its workflow's
+    // selector - its descriptors were given - so naming it `fBIC` would put a
+    // claim about how it was built into a filename.
+    model.adopted_swap
+      ? SELECTION_ABBREV.manual
+      : SELECTION_ABBREV[spec.selection] || spec.selection || "",
     `${model.n_features}d`,
   ];
   // What distinguishes it from a near-twin: the hyperparameters, then the split.
@@ -3603,7 +4295,7 @@ function slugPart(t, max = 24) {
 /* One descriptor across the run's molecules, with its structure on hover, and
    where the numbers came from. The equation gives the slope; this shows what the
    slope was fitted on, and the library's own metadata says how it was computed. */
-function DescriptorPanel({ runId, name, setError, onClose }) {
+function DescriptorPanel({ runId, name, setError, onClose, bare }) {
   const [data, setData] = useState(null);
   useEffect(() => {
     setData(null);
@@ -3614,12 +4306,15 @@ function DescriptorPanel({ runId, name, setError, onClose }) {
   const a = data.about || {};
   const st = data.stats || {};
   const comp = a.computation || {};
+  const Shell = bare
+    ? ({ children }) => <div>{children}</div>
+    : ({ children }) => <div className="card" style={{ marginTop: 10, background: "#fafbfc" }}>{children}</div>;
   return (
-    <div className="card" style={{ marginTop: 10, background: "#fafbfc" }}>
-      <div className="spread">
+    <Shell>
+      {!bare && <div className="spread">
         <h3 style={{ margin: 0 }}>{a.column || name}</h3>
         <button className="link" type="button" onClick={onClose}>close</button>
-      </div>
+      </div>}
       <p className="muted">
         {st.n} molecules, {num(st.min, 3)} to {num(st.max, 3)}
         {a.unit ? ` ${a.unit}` : ""}, mean {num(st.mean, 3)}, sd {num(st.sd, 3)}
@@ -3652,13 +4347,571 @@ function DescriptorPanel({ runId, name, setError, onClose }) {
               rel="noreferrer">{a.provenance.source}</a></> : null}</dd></>}
         {a.citation && <><dt>cite</dt><dd>{a.citation}</dd></>}
       </dl>
+    </Shell>
+  );
+}
+
+/* 3Dmol.js, loaded once and on demand - most sessions never open a 3D view, so
+   it is not in index.html. Same shape as loadBokeh. */
+let _mol3dPromise = null;
+function load3Dmol() {
+  if (window.$3Dmol) return Promise.resolve();
+  if (_mol3dPromise) return _mol3dPromise;
+  _mol3dPromise = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://3Dmol.org/build/3Dmol-min.js";
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error(
+      "3Dmol.js could not be loaded, so the 3D structure cannot be shown. " +
+      "It is fetched from 3Dmol.org, which needs a network connection."));
+    document.head.appendChild(s);
+  });
+  return _mol3dPromise;
+}
+
+/* Geometry behind a condensed value, for one molecule or two side by side.
+
+   Which conformer a value came from depends on the condensation and the backend
+   decides it: _lowE and _min/_max name a real one, a _boltz value is an average
+   no conformer carries and comes back marked as a placeholder. Everything
+   stated here - the basis, the weight, why there is none - is the payload's own
+   wording. */
+
+/* --- overlaying two conformers ---------------------------------------------
+
+   Two conformers of two different molecules share no atom ordering, so an
+   overlay has to be TOLD which atoms correspond; the chemist picks them by
+   clicking. Horn's quaternion method then gives the rotation taking one picked
+   set onto the other in closed form, as the largest eigenvector of a 4x4
+   symmetric matrix, which cyclic Jacobi finds without a linear-algebra
+   dependency. Checked against a known rotation and translation of a random
+   8-point set: rmsd 2e-15 over five trials. */
+
+const PICK_COLOURS = ["0x2b7bba", "0x3fa34d", "0xb9770e", "0x7d3c98", "0xc0392b"];
+const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722"];
+const OVERLAY_OPACITY = 0.55;
+const MIN_ALIGN_PAIRS = 3;
+
+/* Eigenvector of the largest eigenvalue of a symmetric matrix, by cyclic
+   Jacobi. Only ever called on the 4x4 quaternion matrix below. */
+function topEigenvector(A0) {
+  const n = A0.length;
+  const a = A0.map(r => r.slice());
+  const v = A0.map((_, i) => A0.map((_, j) => (i === j ? 1 : 0)));
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += a[p][q] * a[p][q];
+    if (off < 1e-20) break;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+      if (Math.abs(a[p][q]) < 1e-18) continue;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+      for (let k = 0; k < n; k++) {
+        const akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - sn * akq; a[k][q] = sn * akp + c * akq;
+      }
+      for (let k = 0; k < n; k++) {
+        const apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - sn * aqk; a[q][k] = sn * apk + c * aqk;
+      }
+      for (let k = 0; k < n; k++) {
+        const vkp = v[k][p], vkq = v[k][q];
+        v[k][p] = c * vkp - sn * vkq; v[k][q] = sn * vkp + c * vkq;
+      }
+    }
+  }
+  let best = 0;
+  for (let i = 1; i < n; i++) if (a[i][i] > a[best][best]) best = i;
+  return v.map(row => row[best]);
+}
+
+function centroidOf(pts) {
+  const c = [0, 0, 0];
+  pts.forEach(p => { c[0] += p[0]; c[1] += p[1]; c[2] += p[2]; });
+  return c.map(x => x / pts.length);
+}
+
+/* The rotation taking the centred `mov` points onto the centred `ref` ones. */
+function rotationOnto(mov, ref) {
+  const S = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < mov.length; i++)
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) S[a][b] += mov[i][a] * ref[i][b];
+  const [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = S;
+  const [w, x, y, z] = topEigenvector([
+    [xx + yy + zz, yz - zy,      zx - xz,       xy - yx],
+    [yz - zy,      xx - yy - zz, xy + yx,       zx + xz],
+    [zx - xz,      xy + yx,     -xx + yy - zz,  yz + zy],
+    [xy - yx,      zx + xz,      yz + zy,      -xx - yy + zz],
+  ]);
+  return [
+    [1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y)],
+    [2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+    [2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y)],
+  ];
+}
+
+function parseXyz(text) {
+  const lines = String(text).split(/\r?\n/);
+  const n = parseInt(lines[0], 10);
+  const atoms = [];
+  for (let i = 0; i < n; i++) {
+    const f = (lines[i + 2] || "").trim().split(/\s+/);
+    atoms.push({ el: f[0], xyz: [+f[1], +f[2], +f[3]] });
+  }
+  return { comment: lines[1] || "", atoms };
+}
+
+function formatXyz(mol) {
+  return [String(mol.atoms.length), mol.comment,
+          ...mol.atoms.map(a => `${a.el} ${a.xyz.map(v => v.toFixed(6)).join(" ")}`)]
+    .join("\n");
+}
+
+/* Move `movText` so its picked atoms sit on the reference's picked atoms.
+   Three pairs is the minimum and is not a convention: one pair fixes a
+   position, two an axis, and only three fix an orientation - with fewer the
+   overlay would be asserting an alignment the picks do not determine. */
+function alignXyz(movText, movIdx, refText, refIdx) {
+  const mov = parseXyz(movText), ref = parseXyz(refText);
+  const mp = movIdx.map(i => mov.atoms[i].xyz), rp = refIdx.map(i => ref.atoms[i].xyz);
+  const cm = centroidOf(mp), cr = centroidOf(rp);
+  const R = rotationOnto(mp.map(p => p.map((v, i) => v - cm[i])),
+                         rp.map(p => p.map((v, i) => v - cr[i])));
+  const place = p => {
+    const q = p.map((v, i) => v - cm[i]);
+    return [0, 1, 2].map(a => R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + cr[a]);
+  };
+  let sse = 0;
+  mp.forEach((p, i) => {
+    const q = place(p);
+    sse += [0, 1, 2].reduce((t, a) => t + (q[a] - rp[i][a]) ** 2, 0);
+  });
+  return {
+    xyz: formatXyz({ comment: mov.comment, atoms: mov.atoms.map(a => ({ el: a.el, xyz: place(a.xyz) })) }),
+    rmsd: Math.sqrt(sse / mp.length),
+  };
+}
+
+/* One 3Dmol canvas holding one model or two. A model is
+   {xyz, colour, opacity, siteAtom, picks, pickable}; `onPick(modelIndex,
+   atomIndex)` fires on a click when that model is pickable. Atoms are selected
+   on `index` and not `serial`, because 3Dmol numbers an xyz model's atoms from
+   0 and the 1-based serial highlights the atom AFTER the one meant. */
+function MolCanvas({ models, height = 250, onPick }) {
+  const box = useRef(null);
+  const viewer = useRef(null);
+  const built = useRef([]);
+  const pick = useRef(onPick);
+  pick.current = onPick;
+  const [err, setErr] = useState(null);
+  // Two signatures and two effects, because picking an atom must not move the
+  // camera: the geometry decides when the viewer is rebuilt (and zoomed), the
+  // marking decides only which atoms are recoloured. Built as one effect, every
+  // click re-ran zoomTo and threw away the rotation the chemist had just set up
+  // to see the atom they were aiming at.
+  const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity, !!m.pickable]));
+  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.picks || []]));
+
+  const styleFor = (m, i) => {
+    const op = m.opacity === undefined ? 1 : m.opacity;
+    const base = { stick: { radius: 0.12, opacity: op },
+                   sphere: { scale: 0.22, opacity: op } };
+    // A flat colour per model, overriding the element colouring: overlaid, two
+    // CPK-coloured molecules are one picture of two carbons.
+    if (m.colour) { base.stick.color = m.colour; base.sphere.color = m.colour; }
+    const gm = built.current[i];
+    if (!gm) return;
+    gm.setStyle({}, base);
+    // Atoms are selected on `index` and not `serial`: 3Dmol numbers an xyz
+    // model's atoms from 0, so the 1-based serial marks the atom AFTER the one
+    // meant.
+    if (m.siteAtom !== null && m.siteAtom !== undefined)
+      gm.setStyle({ index: m.siteAtom },
+        { ...base, sphere: { ...base.sphere, scale: 0.42, color: "0xd85436" } });
+    (m.picks || []).forEach((ai, k) => gm.setStyle({ index: ai },
+      { ...base, sphere: { ...base.sphere, scale: 0.5,
+                           color: PICK_COLOURS[k % PICK_COLOURS.length] } }));
+  };
+
+  useEffect(() => {
+    if (!box.current) return;
+    let dead = false;
+    load3Dmol().then(() => {
+      if (dead || !box.current) return;
+      box.current.innerHTML = "";
+      const v = window.$3Dmol.createViewer(box.current, { backgroundColor: "white" });
+      viewer.current = v;
+      built.current = models.map((m, i) => {
+        const gm = v.addModel(m.xyz, "xyz");
+        if (m.pickable) gm.setClickable({}, true, atom => {
+          if (pick.current) pick.current(i, atom.index);
+        });
+        return gm;
+      });
+      models.forEach(styleFor);
+      v.zoomTo();
+      v.render();
+    }).catch(e => setErr(e.message));
+    return () => {
+      dead = true;
+      if (viewer.current) { viewer.current.clear(); viewer.current = null; }
+      built.current = [];
+    };
+  }, [shape]);
+
+  useEffect(() => {
+    if (!viewer.current || built.current.length !== models.length) return;
+    models.forEach(styleFor);
+    viewer.current.render();
+  }, [marks]);
+
+  if (err) return <p className="muted" style={{ fontSize: 11 }}>{err}</p>;
+  return <div ref={box} style={{ width: "100%", height, position: "relative" }} />;
+}
+
+/* What the payload says about one conformer, in one line. */
+function ConformerNote({ d }) {
+  if (d.status !== "ok") return <p className="muted" style={{ fontSize: 11 }}>{d.reason}</p>;
+  return (
+    <>
+      <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+        Showing {d.basis}.{" "}
+        {d.n_conformers} conformer{d.n_conformers === 1 ? "" : "s"};
+        this one carries {num(100 * (d.weight || 0), 0)}% of the Boltzmann weight
+        {d.relative_energy_kcal > 0.001
+          ? `, ${num(d.relative_energy_kcal, 2)} kcal/mol above the lowest`
+          : ""}
+        {d.n_for_90_percent ? `; ${d.n_for_90_percent} of them carry 90%` : ""}.
+        {d.site_atom !== null && d.site_atom !== undefined
+          ? " The site atom is the large red one, taken from the numbering the descriptors were computed against."
+          : ""}
+      </p>
+      {d.population_note && <p className="muted" style={{ fontSize: 11 }}>
+        {d.population_note}</p>}
+      {d.is_placeholder && <p className="muted" style={{ fontSize: 11 }}>
+        <b>This is not the structure the number came from</b> - there is no such
+        structure for an ensemble average. It is the lowest-energy conformer,
+        shown so the molecule can be looked at.</p>}
+    </>
+  );
+}
+
+/* The 3D view of the one or two molecules chosen in the gallery: side by side,
+   or overlaid once the chemist has said which atoms correspond. */
+function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
+  const [data, setData] = useState({});
+  const [mode, setMode] = useState("side");
+  const [picks, setPicks] = useState({});
+  const key = chosen.join("|");
+
+  useEffect(() => {
+    let dead = false;
+    chosen.forEach(smi => {
+      if (data[smi]) return;
+      api(`/api/runs/${runId}/conformer?name=${encodeURIComponent(name)}`
+          + `&smiles=${encodeURIComponent(smi)}`)
+        .then(r => { if (!dead) setData(p => ({ ...p, [smi]: r })); })
+        .catch(e => { if (!dead) setData(p => ({ ...p, [smi]: { status: "error", reason: e.message } })); });
+    });
+    return () => { dead = true; };
+  }, [runId, name, key]);
+
+  const loaded = chosen.map(smi => data[smi]);
+  if (loaded.some(d => !d))
+    return <p className="muted" style={{ fontSize: 12 }}>Loading geometry...</p>;
+
+  const shown = chosen.filter((_, i) => loaded[i].status === "ok" && loaded[i].xyz);
+  const pickOf = smi => picks[smi] || [];
+  const addPick = (smi, ai) => setPicks(p => {
+    const cur = p[smi] || [];
+    return { ...p, [smi]: cur.includes(ai) ? cur.filter(x => x !== ai) : [...cur, ai] };
+  });
+
+  // The pairs are formed in the order the atoms were clicked: the nth pick on
+  // one structure is matched with the nth on the other, so an unequal count
+  // simply leaves the extra picks unpaired rather than guessing a partner.
+  const [a, b] = shown;
+  const nPairs = shown.length === 2 ? Math.min(pickOf(a).length, pickOf(b).length) : 0;
+  let overlay = null, overlayNote = null;
+  if (shown.length === 2) {
+    if (nPairs >= MIN_ALIGN_PAIRS) {
+      try {
+        overlay = alignXyz(data[b].xyz, pickOf(b).slice(0, nPairs),
+                           data[a].xyz, pickOf(a).slice(0, nPairs));
+      } catch (e) { overlayNote = `The alignment could not be computed: ${e.message}`; }
+    } else {
+      overlayNote = `Shown in their own coordinate frames, which is not an `
+        + `alignment. Click ${MIN_ALIGN_PAIRS - nPairs} more atom`
+        + `${MIN_ALIGN_PAIRS - nPairs === 1 ? "" : "s"} on each structure under `
+        + `"Side by side": three pairs is the fewest that fix an orientation, `
+        + `since one fixes a position and two only an axis.`;
+    }
+  }
+
+  const atomLabel = (smi, ai) => {
+    const at = parseXyz(data[smi].xyz).atoms[ai];
+    return at ? `${at.el}${ai + 1}` : `#${ai + 1}`;
+  };
+
+  return (
+    <div className="card" style={{ marginBottom: 10, background: "#fff" }}>
+      <div className="spread">
+        <div style={{ fontSize: 12 }}>
+          <b>3D structures</b>{" "}
+          {chosen.map((smi, i) =>
+            <span key={smi} className="tag" style={{ marginRight: 4 }}>
+              {(data[smi] || {}).conformer || `structure ${i + 1}`}{" "}
+              <button type="button" className="link" style={{ fontSize: 11 }}
+                      onClick={() => onRemove(smi)}>remove</button>
+            </span>)}
+        </div>
+        <button className="link" type="button" onClick={onClear}>close</button>
+      </div>
+
+      {shown.length === 2 &&
+        <div style={{ margin: "6px 0" }}>
+          {[["side", "Side by side"], ["overlay", "Overlaid"]].map(([k, label]) =>
+            <button type="button" key={k} onClick={() => setMode(k)}
+                    className={`tag ${mode === k ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              {label}</button>)}
+        </div>}
+      {shown.length === 1 &&
+        <p className="muted" style={{ fontSize: 11 }}>
+          Choose a second molecule in the gallery below to compare two structures,
+          or to overlay them.</p>}
+
+      {mode === "overlay" && shown.length === 2
+        ? <>
+            <MolCanvas height={320} models={[
+              { xyz: data[a].xyz, colour: OVERLAY_COLOURS[0], opacity: OVERLAY_OPACITY,
+                siteAtom: data[a].site_atom, picks: pickOf(a).slice(0, nPairs) },
+              { xyz: overlay ? overlay.xyz : data[b].xyz, colour: OVERLAY_COLOURS[1],
+                opacity: OVERLAY_OPACITY, siteAtom: data[b].site_atom,
+                picks: pickOf(b).slice(0, nPairs) },
+            ]} />
+            <p className="muted" style={{ fontSize: 11 }}>
+              <span style={{ color: "#2b7bba" }}>&#9632;</span> {data[a].conformer}
+              {" "}&nbsp;
+              <span style={{ color: "#cc7722" }}>&#9632;</span> {data[b].conformer}.
+              {" "}Both drawn translucent so the one behind stays visible.
+              {overlay
+                ? ` Aligned on ${nPairs} pairs of atoms, which sit ${num(overlay.rmsd, 3)} \u00c5 apart on average after the fit. That is over the picked atoms alone and says nothing about the rest of the molecule: it falls to zero only where the picked atoms are arranged congruently, so a large value means the atoms were paired with ones that do not correspond.`
+                : ""}
+            </p>
+            {overlayNote && <p className="muted" style={{ fontSize: 11 }}>{overlayNote}</p>}
+          </>
+        : <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+            {chosen.map(smi => {
+              const d = data[smi];
+              return (
+                <div key={smi} style={{ flex: "1 1 300px", minWidth: 280 }}>
+                  <div style={{ fontSize: 12 }}><b>{d.conformer || "3D structure"}</b></div>
+                  {d.status === "ok" && d.xyz
+                    ? <>
+                        <MolCanvas models={[{ xyz: d.xyz, siteAtom: d.site_atom,
+                                              picks: pickOf(smi), pickable: true }]}
+                                   onPick={(_, ai) => addPick(smi, ai)} />
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          Alignment atoms, in the order picked:{" "}
+                          {pickOf(smi).length
+                            ? pickOf(smi).map((ai, k) =>
+                                <span key={ai} style={{ marginRight: 6 }}>
+                                  {k + 1}. {atomLabel(smi, ai)}</span>)
+                            : <>none yet - click an atom to add it, and again to take it off.</>}
+                          {pickOf(smi).length
+                            ? <> <button type="button" className="link"
+                                         onClick={() => setPicks(p => ({ ...p, [smi]: [] }))}>
+                                  clear</button></>
+                            : null}
+                        </div>
+                      </>
+                    : null}
+                  <ConformerNote d={d} />
+                </div>
+              );
+            })}
+          </div>}
+    </div>
+  );
+}
+
+/* Where on the molecules the descriptor is measured.
+
+   Three things, in the order the question is asked: a schematic of what the
+   quantity IS, the common core the run's molecules share, then every train and
+   hold-out molecule with the site marked and its value shown.
+
+   Every caveat here comes from the payload - which library recorded the site,
+   why an atom could not be marked, which molecules the core does not match -
+   because the backend is the only place that knows which branch ran. */
+function DescriptorStructures({ runId, name, candidateId, setError }) {
+  const [d, setD] = useState(null);
+  // Up to two molecules at a time, because the question a gallery raises is
+  // "how do these two differ" and one viewer cannot answer it.
+  const [chosen3D, setChosen3D] = useState([]);
+  useEffect(() => {
+    let dead = false;
+    setD(null);
+    setChosen3D([]);
+    api(`/api/runs/${runId}/descriptor-map?name=${encodeURIComponent(name)}`
+        + (candidateId ? `&candidate_id=${encodeURIComponent(candidateId)}` : ""))
+      .then(r => { if (!dead) setD(r); })
+      .catch(e => { if (!dead) setError(e.message); });
+    return () => { dead = true; };
+  }, [runId, name, candidateId]);
+  if (!d) return <p className="muted">Drawing {name.split("::").pop()}...</p>;
+
+  const site = d.site || {};
+  const core = d.core || {};
+  const sch = d.schematic;
+  const conf = d.conformers || {};
+  const canShow3D = !!conf.ok;
+  const marked = {
+    resolved: "marked in red on every structure",
+    ambiguous: "the library's pattern matches more than one atom, so every match is marked in pale orange",
+    absent: "no atom to mark on these structures",
+    unreadable: "could not be marked",
+    unmapped: "not marked",
+  }[site.status] || "not marked";
+
+  return (
+    <div style={{ marginTop: 6 }}>
+      {/* Both explanations are closed on arrival: a chemist opening the
+          Structures tab is after the gallery, and a schematic plus a common
+          core pushed it below the fold every time. */}
+      <details style={{ marginBottom: 14 }}>
+        <summary>What this quantity is</summary>
+        {sch
+          ? <div style={{ marginTop: 6 }}>
+              <img src={sch.url} alt={sch.caption} style={{ maxWidth: "100%",
+                   border: "1px solid #e4e8ee", borderRadius: 4, background: "#fff" }} />
+              <p className="muted" style={{ marginTop: 4 }}>
+                {sch.caption} <span style={{ opacity: 0.75 }}>Figure: {sch.source}.</span></p>
+            </div>
+          : <p className="muted">
+              There is no schematic for this descriptor family yet, so the
+              description above is all there is to say about the quantity
+              itself.</p>}
+      </details>
+
+      <details style={{ marginBottom: 14 }}>
+        <summary>What the molecules have in common</summary>
+        {core.svg && <div style={{ marginTop: 6 }}>
+          <div style={{ border: "1px solid #e4e8ee", borderRadius: 4, background: "#fff",
+                        display: "inline-block" }}
+               dangerouslySetInnerHTML={{ __html: core.svg }} />
+          <p className="muted">
+            {core.n_atoms} atoms, shared by {core.n_matched} of {core.n_molecules}{" "}
+            {core.n_molecules === 1 ? "molecule" : "molecules"} in this model's
+            training and hold-out sets. Every structure below is drawn in this frame,
+            with the core shaded blue, so the site sits in the same place on each.
+            {core.note ? ` ${core.note}` : ""}</p>
+          {(core.unmatched || []).length > 0 && <p className="muted">
+            Not matched by it: {core.unmatched.join(", ")}.</p>}
+        </div>}
+
+        {!core.svg && <p className="muted" style={{ marginTop: 6 }}>
+          <b>No common core.</b> {core.note || ""} Each structure below is therefore
+          laid out on its own, so the site is not in the same place on every
+          card.</p>}
+      </details>
+
+      <h4 style={{ margin: "0 0 4px" }}>
+        {d.n_train_molecules} training and {d.n_test_molecules} hold-out{" "}
+        {d.n_total_molecules === 1 ? "molecule" : "molecules"}</h4>
+      <p className="muted">
+        {site.token
+          ? <>Site <b>{site.token}</b>: {marked}.{site.map_source
+              ? ` Which atom that is comes from ${site.map_source}.` : ""}</>
+          : "This descriptor's name carries no site, so nothing is marked on the structures."}
+        {site.note ? ` ${site.note}` : ""}
+        {d.truncated ? ` Only the first ${(d.molecules || []).length} are drawn.` : ""}
+        {d.used_by_this_model === false
+          ? " The split marked below is that of the best-ranked model, which does not itself use this descriptor."
+          : ""}
+      </p>
+      {canShow3D
+        ? <p className="muted">
+            {conf.n_conformers} conformers over {conf.n_molecules} molecules are
+            connected, so the geometry behind each value can be opened.
+            {conf.per_conformer_note ? ` ${conf.per_conformer_note}` : ""}</p>
+        : conf.reason
+          ? <p className="muted">{conf.reason}</p>
+          : null}
+      {chosen3D.length > 0 &&
+        <ConformerCompare runId={runId} name={name} chosen={chosen3D}
+                          onRemove={smi => setChosen3D(chosen3D.filter(s => s !== smi))}
+                          onClear={() => setChosen3D([])} />}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {(d.molecules || []).map(m =>
+          <div key={m.smiles} style={{
+                 border: "1px solid " + (m.split === "hold-out" ? "#d85436" : "#e4e8ee"),
+                 borderRadius: 4, padding: 6, background: "#fff", width: 252 }}>
+            <div dangerouslySetInnerHTML={{ __html: m.svg }} />
+            <div className="spread" style={{ fontSize: 12 }}>
+              <span>{m.value === null || m.value === undefined
+                ? <span className="muted">no value</span>
+                : <b>{num(m.value, 4)}</b>}</span>
+              <span className={m.split === "hold-out" ? "tag fail" : "muted"}>
+                {m.split}</span>
+            </div>
+            {m.site_status !== "resolved" && m.site_reason &&
+              <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                {m.site_reason}</div>}
+            {canShow3D && m.conformer_key && (() => {
+              const on = chosen3D.includes(m.smiles);
+              const full = !on && chosen3D.length >= 2;
+              return <button type="button" className="link"
+                             style={{ fontSize: 11, opacity: full ? 0.5 : 1 }}
+                             disabled={full}
+                             title={full ? "Two structures are already shown; remove one first." : ""}
+                             onClick={() => setChosen3D(on
+                               ? chosen3D.filter(s => s !== m.smiles)
+                               : [...chosen3D, m.smiles])}>
+                {on ? "remove from the 3D view"
+                    : full ? "two already shown"
+                    : chosen3D.length === 1 ? "compare in 3D"
+                    : "show the 3D structure"}</button>;
+            })()}
+          </div>)}
+      </div>
+    </div>
+  );
+}
+
+/* The two views of one descriptor, behind one click on its name: the numbers
+   (where the molecules sit along it) and the chemistry (what it is and where on
+   the molecule it is measured). */
+function DescriptorView({ runId, name, candidateId, setError, onClose }) {
+  const [tab, setTab] = useState("distribution");
+  return (
+    <div className="card" style={{ marginTop: 10, background: "#fafbfc" }}>
+      <div className="spread">
+        <div>
+          {[["distribution", "Distribution"], ["structures", "Structures"]].map(([k, label]) =>
+            <button type="button" key={k} onClick={() => setTab(k)}
+                    className={`tag ${tab === k ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              {label}</button>)}
+        </div>
+        <button className="link" type="button" onClick={onClose}>close</button>
+      </div>
+      {tab === "distribution"
+        ? <DescriptorPanel runId={runId} name={name} setError={setError} bare />
+        : <DescriptorStructures runId={runId} name={name} candidateId={candidateId}
+                                setError={setError} />}
     </div>
   );
 }
 
 function ModelCard({ res, model, runId, onSaved, setError, startOpen,
                     onRefresh }) {
-  const [open, setOpen] = useState(startOpen || model.rank === 1);
+  // Closed unless the page is about this one model: the detail of the
+  // top-ranked model used to be open on arrival, which is the one thing on the
+  // results page a chemist had not asked to see.
+  const [open, setOpen] = useState(!!startOpen);
   const [plot, setPlot] = useState("parity");
   const [interactive, setInteractive] = useState(false);
   // Pre-filled, not forced: the placeholder used to be an example nobody could
@@ -3718,115 +4971,149 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
           {open ? "Hide detail" : "Show detail"}</button>
       </div>
 
-      <div className="metrics">
-        {/* Lead with the honest number. Where descriptor swapping fired, the
-            model's own cv_r2 is the maximum of the swaps it tried, so the
-            procedure-level estimate from before refinement is the one to read. */}
-        <div className="metric">
-          <b>{num(model.cv_r2, 2)}
-            {model.cv_r2_is_optimised &&
-              <span className="muted" title={CV_OPTIMISED_TIP}> *</span>}</b>
-          <span title={CV_NESTED_TIP + (model.cv_r2_is_optimised
-            ? " " + CV_OPTIMISED_TIP : "")}>
-            cross-validated R2 (nested){model.cv_r2_is_optimised
-              ? ", after swaps" : ""}</span></div>
-        {(model.cv || {}).n_repeats > 1 && model.cv_r2_std > 0 &&
-          <div className="metric"><b>&plusmn;{num(model.cv_r2_std, 2)}</b>
-            <span title="Standard deviation of the cross-validated R2 across fold
-assignments. The assignment is arbitrary, so this is the uncertainty the headline
-number carries before anything about the model is considered.">
-              over {model.cv.n_repeats} fold assignments</span></div>}
-        {(model.cv || {}).folds >= model.n_train &&
-          <div className="metric"><b>LOO</b>
-            <span title="Leave one out: every molecule or reaction is predicted once by a
-model that never saw it. There is no fold assignment to choose, so this number
-reproduces exactly and carries no arbitrary component.">
-              one at a time</span></div>}
-        {model.cv_r2_is_optimised &&
-          <div className="metric">
-            <b>{num(model.cv_r2_nested_before_refinement, 2)}</b>
-            <span title={"The same figure before descriptor swapping - nothing "
-              + "was searched by it, so it is an estimate rather than an "
-              + "optimum. " + CV_NESTED_TIP}>
-              before swaps (unsearched)</span></div>}
-        {model.cv_r2_selection_outside !== null &&
-         model.cv_r2_selection_outside !== undefined &&
-          <div className="metric">
-            <b>{num(model.cv_r2_selection_outside, 2)}</b>
-            <span title={CV_OUTSIDE_TIP}>
-              CV R2 if selection sat outside</span></div>}
-        <div className="metric">
-          <b>{num(model.test ? (model.test.q2_external ?? model.test.r2) : null, 2)}</b>
-          <span title="R2 on the held-out rows referenced to the TRAINING mean
-(external Q2). This is the statistic the verdict uses.">hold-out Q2 (vs training mean)</span></div>
-        {/* Both, side by side, because on real data they have differed by 0.63 -
-            one saying the model explains 40% of the variance and the other that it
-            is worse than predicting the average. Showing one and plotting the other
-            is how that went unnoticed. This is also the one comparable with a
-            published R2_test, since sklearn's r2_score references the test mean. */}
-        <div className="metric">
-          <b>{num(model.test ? model.test.r2 : null, 2)}</b>
-          <span title="R2 on the held-out rows referenced to the TEST SET's own
-mean - what sklearn's r2_score reports, so this is the number comparable with a
-published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test mean)</span></div>
-        <div className="metric"><b>{num(model.cv && model.cv.rmse, 1)}</b>
-          <span title="Root mean squared error of the same pooled out-of-fold
-predictions, averaged over the same fold assignments as the R2 beside it. It used
-to come from the first assignment only, so a single-assignment error sat next to a
-many-assignment R2.">CV RMSE</span></div>
-        <div className="metric">
-          <b>{model.y_randomisation ? num(model.y_randomisation.p_value, 3) : "-"}</b>
-          <span>p vs chance</span></div>
-        <div className="metric"><b>{num(model.samples_per_feature, 1)}</b>
-          <span title={`Distinct training ${resNoun(res, 2)} per retained descriptor - the `
-            + "guard against a model with enough freedom to fit noise. Counted in "
-            + `${resNoun(res, 2)}, not rows: replicate rows of one ${resNoun(res, 1)} carry identical `
-            + "descriptors and add no degrees of freedom."
-            + (model.rows_per_feature && model.rows_per_feature !== model.samples_per_feature
-               ? ` This model trains on ${model.n_molecules_train} ${resNoun(res, 2)} over `
-                 + `${model.n_train} rows, so the row figure would read `
-                 + `${model.rows_per_feature}.` : "")}>
-            {resNoun(res, 2)} per descriptor</span></div>
-      </div>
-      <p className="hint">{v.summary}</p>
-      {model.cv_r2_is_optimised &&
-        <div className="issue info">
-          <b>Descriptor swapping raised this model&rsquo;s CV R2 from
-            {" "}{num(model.cv_r2_nested_before_refinement, 3)} to
-            {" "}{num(model.cv_r2, 3)}.</b>
-          <div className="fix">That search chooses among descriptor combinations
-            using cross-validated R2, from outside the cross-validation loop, so
-            the higher figure is an optimum and not an estimate of accuracy.
-            Nesting the folds cannot fix a search that sits outside them. Judge
-            this model on the hold-out and the y-randomisation p-value.</div>
-        </div>}
-      {model.cv && model.cv.grouped_by_ligand === false && res.grouping &&
-       res.grouping.n_ligands < res.grouping.n_rows &&
-        <div className="issue warning">
-          <b>The cross-validation folds are not grouped by the row key.</b>
-          <div className="fix">This dataset has {res.grouping.n_rows} rows for
-            {" "}{res.grouping.n_ligands} {resNoun(res, res.grouping.n_ligands)}, so a fold can hold out one row
-            of a molecule while training on another - identical descriptors, so the
-            model is partly recalling an answer. Average the replicates, or report
-            this score as optimistic.</div>
-        </div>}
-      {model.test && model.test.q2_external !== null &&
-       model.test.q2_external !== undefined && model.test.r2 !== null &&
-       Math.abs(model.test.q2_external - model.test.r2) > 0.1 &&
-        <div className="issue warning">
-          <b>The two hold-out figures disagree by
-            {" "}{num(Math.abs(model.test.q2_external - model.test.r2), 2)}.</b>
-          <div className="fix">Both are legitimate and both are shown above.
-            Q2 is referenced to the training mean and is what the verdict uses;
-            R2 is referenced to the held-out set&rsquo;s own mean, which is what
-            <code>r2_score</code> reports and therefore what a published
-            R2_test is. A gap this size means the held-out rows are not
-            centred like the training set - usually too few of them, or a split
-            that put the extremes on one side. Judge the model on the harsher
-            number.</div>
-        </div>}
-
       {open && <>
+        <h3>Look at it</h3>
+        <div className="row">
+          <select value={plot} onChange={e => setPlot(e.target.value)}>
+            <option value="parity">predicted vs measured</option>
+            <option value="residuals">residuals</option>
+            <option value="permutation_null">y-randomisation</option>
+            <option value="descriptor_correlation">descriptor correlation</option>
+            <option value="refinement_trials">descriptor swaps</option>
+          </select>
+          {plot === "parity" &&
+            <Pick on={interactive} onClick={() => setInteractive(!interactive)}
+              label="Interactive"
+              desc="Hover a point to see which molecule it is, with its structure.
+                    Click a legend entry to hide that set." />}
+        </div>
+        {plot === "parity" && interactive
+          ? <BokehBox path={`/api/runs/${runId}/interactive?candidate_id=${model.candidate_id}`}
+              caption="Hover for the molecule and its structure; the legend toggles each set." />
+          : <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />}
+
+        <div className="metrics">
+          {/* Lead with the honest number. Where descriptor swapping fired, the
+              model's own cv_r2 is the maximum of the swaps it tried, so the
+              procedure-level estimate from before refinement is the one to read. */}
+          <div className="metric">
+            <b>{num(model.cv_r2, 2)}
+              {model.cv_r2_is_optimised &&
+                <span className="muted" title={CV_OPTIMISED_TIP}> *</span>}</b>
+            <span title={CV_NESTED_TIP + (model.cv_r2_is_optimised
+              ? " " + CV_OPTIMISED_TIP : "")}>
+              cross-validated R2 (nested){model.cv_r2_is_optimised
+                ? ", after swaps" : ""}</span></div>
+          {(model.cv || {}).n_repeats > 1 && model.cv_r2_std > 0 &&
+            <div className="metric"><b>&plusmn;{num(model.cv_r2_std, 2)}</b>
+              <span title="Standard deviation of the cross-validated R2 across fold
+  assignments. The assignment is arbitrary, so this is the uncertainty the headline
+  number carries before anything about the model is considered.">
+                over {model.cv.n_repeats} fold assignments</span></div>}
+          {(model.cv || {}).folds >= model.n_train &&
+            <div className="metric"><b>LOO</b>
+              <span title="Leave one out: every molecule or reaction is predicted once by a
+  model that never saw it. There is no fold assignment to choose, so this number
+  reproduces exactly and carries no arbitrary component.">
+                one at a time</span></div>}
+          {model.cv_r2_selection_outside !== null &&
+           model.cv_r2_selection_outside !== undefined &&
+            <div className="metric">
+              <b>{num(model.cv_r2_selection_outside, 2)}</b>
+              <span title={CV_OUTSIDE_TIP}>
+                CV R2 if selection sat outside</span></div>}
+          <div className="metric">
+            <b>{num(model.test ? (model.test.q2_external ?? model.test.r2) : null, 2)}</b>
+            <span title="R2 on the held-out rows referenced to the TRAINING mean
+  (external Q2). This is the statistic the verdict uses.">hold-out Q2 (vs training mean)</span></div>
+          {/* Both, side by side, because on real data they have differed by 0.63 -
+              one saying the model explains 40% of the variance and the other that it
+              is worse than predicting the average. Showing one and plotting the other
+              is how that went unnoticed. This is also the one comparable with a
+              published R2_test, since sklearn's r2_score references the test mean. */}
+          <div className="metric">
+            <b>{num(model.test ? model.test.r2 : null, 2)}</b>
+            <span title="R2 on the held-out rows referenced to the TEST SET's own
+  mean - what sklearn's r2_score reports, so this is the number comparable with a
+  published R2_test. It is usually the harsher of the two.">hold-out R2 (vs test mean)</span></div>
+          <div className="metric"><b>{num(model.cv && model.cv.rmse, 1)}</b>
+            <span title="Root mean squared error of the same pooled out-of-fold
+  predictions, averaged over the same fold assignments as the R2 beside it. It used
+  to come from the first assignment only, so a single-assignment error sat next to a
+  many-assignment R2.">CV RMSE</span></div>
+          <div className="metric">
+            <b>{model.y_randomisation ? num(model.y_randomisation.p_value, 3) : "-"}</b>
+            <span>p vs chance</span></div>
+          <div className="metric"><b>{num(model.samples_per_feature, 1)}</b>
+            <span title={`Distinct training ${resNoun(res, 2)} per retained descriptor - the `
+              + "guard against a model with enough freedom to fit noise. Counted in "
+              + `${resNoun(res, 2)}, not rows: replicate rows of one ${resNoun(res, 1)} carry identical `
+              + "descriptors and add no degrees of freedom."
+              + (model.rows_per_feature && model.rows_per_feature !== model.samples_per_feature
+                 ? ` This model trains on ${model.n_molecules_train} ${resNoun(res, 2)} over `
+                   + `${model.n_train} rows, so the row figure would read `
+                   + `${model.rows_per_feature}.` : "")}>
+              {resNoun(res, 2)} per descriptor</span></div>
+        </div>
+        <p className="hint">{v.summary}</p>
+        {model.adopted_swap &&
+          <div className="issue info">
+            <b>These descriptors were chosen by hand after the run.</b>
+            <div className="fix">
+              {model.adopted_swap.n_replaced} descriptor(s) were replaced in
+              model {model.adopted_swap.parent_candidate_id.slice(0, 8)}
+              {model.adopted_swap.parent_cv_r2 !== null &&
+               model.adopted_swap.parent_cv_r2 !== undefined
+                ? ` (CV R2 ${num(model.adopted_swap.parent_cv_r2, 3)})` : ""}:{" "}
+              {model.adopted_swap.replacements.map(r =>
+                `${r.out_label} \u2192 ${r.in_label}`).join("; ")}. The model was
+              then re-fitted and re-tested in its own right on this run&rsquo;s
+              folds, seed and repeats.{" "}
+              {model.adopted_swap.n_combinations_scored
+                ? `The combination was picked after scoring ${model.adopted_swap.n_combinations_scored} swap(s), so `
+                : "The combination was picked by reading cross-validated scores, so "}
+              this model&rsquo;s own CV figure is post-selection and carries the
+              same winner&rsquo;s curse a refined model&rsquo;s does. Its
+              permutation test held these descriptors fixed - the right null for a
+              model stated in advance, and not a test of the choosing.</div>
+          </div>}
+        {model.cv_r2_is_optimised && !model.adopted_swap &&
+          <div className="issue info">
+            <b>Descriptor swapping raised this model&rsquo;s CV R2 from
+              {" "}{num(model.cv_r2_nested_before_refinement, 3)} to
+              {" "}{num(model.cv_r2, 3)}.</b>
+            <div className="fix">That search chooses among descriptor combinations
+              using cross-validated R2, from outside the cross-validation loop, so
+              the higher figure is an optimum and not an estimate of accuracy.
+              Nesting the folds cannot fix a search that sits outside them. Judge
+              this model on the hold-out and the y-randomisation p-value.</div>
+          </div>}
+        {model.cv && model.cv.grouped_by_ligand === false && res.grouping &&
+         res.grouping.n_ligands < res.grouping.n_rows &&
+          <div className="issue warning">
+            <b>The cross-validation folds are not grouped by the row key.</b>
+            <div className="fix">This dataset has {res.grouping.n_rows} rows for
+              {" "}{res.grouping.n_ligands} {resNoun(res, res.grouping.n_ligands)}, so a fold can hold out one row
+              of a molecule while training on another - identical descriptors, so the
+              model is partly recalling an answer. Average the replicates, or report
+              this score as optimistic.</div>
+          </div>}
+        {model.test && model.test.q2_external !== null &&
+         model.test.q2_external !== undefined && model.test.r2 !== null &&
+         Math.abs(model.test.q2_external - model.test.r2) > 0.1 &&
+          <div className="issue warning">
+            <b>The two hold-out figures disagree by
+              {" "}{num(Math.abs(model.test.q2_external - model.test.r2), 2)}.</b>
+            <div className="fix">Both are legitimate and both are shown above.
+              Q2 is referenced to the training mean and is what the verdict uses;
+              R2 is referenced to the held-out set&rsquo;s own mean, which is what
+              <code>r2_score</code> reports and therefore what a published
+              R2_test is. A gap this size means the held-out rows are not
+              centred like the training set - usually too few of them, or a split
+              that put the extremes on one side. Judge the model on the harsher
+              number.</div>
+          </div>}
+
         <h3>Descriptors used</h3>
         <div>{model.features.map(f =>
           <button type="button" key={f} onClick={() => setDesc(desc === f ? null : f)}
@@ -3834,8 +5121,9 @@ many-assignment R2.">CV RMSE</span></div>
                   style={{ cursor: "pointer", border: 0, marginRight: 4 }}
                   title="Where the molecules sit along this descriptor, and how it was computed">
             {f.split("::").pop()}</button>)}</div>
-        {desc && <DescriptorPanel runId={runId} name={desc} setError={setError}
-                                  onClose={() => setDesc(null)} />}
+        {desc && <DescriptorView runId={runId} name={desc} setError={setError}
+                                 candidateId={model.candidate_id}
+                                 onClose={() => setDesc(null)} />}
         {(model.hyperparameters_also_tried || []).length > 0 && <p className="muted">
           Same family and descriptors, other settings, folded into this one:{" "}
           {model.hyperparameters_also_tried.map((h, i) => <span key={i}>
@@ -3859,8 +5147,6 @@ many-assignment R2.">CV RMSE</span></div>
           .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
           .join("\n")}</pre>}
 
-        <CollinearityPanel runId={runId} model={model} />
-
         <h3>Checks</h3>
         {v.checks.map((c, i) => (
           <div key={i} className={`issue ${c.passed === false ? "warning" : "info"}`}>
@@ -3870,6 +5156,8 @@ many-assignment R2.">CV RMSE</span></div>
             <div className="fix">{c.explanation}</div>
           </div>
         ))}
+
+        <CollinearityPanel runId={runId} model={model} />
 
         {model.refinement && model.refinement.performed && <>
           <h3>Descriptor swapping</h3>
@@ -3925,25 +5213,8 @@ many-assignment R2.">CV RMSE</span></div>
                         candidateId={model.candidate_id} />
           : <CobraOnDemand runId={runId} model={model} setError={setError} />}
 
-        <h3>Look at it</h3>
-        <div className="row">
-          <select value={plot} onChange={e => setPlot(e.target.value)}>
-            <option value="parity">predicted vs measured</option>
-            <option value="residuals">residuals</option>
-            <option value="permutation_null">y-randomisation</option>
-            <option value="descriptor_correlation">descriptor correlation</option>
-            <option value="refinement_trials">descriptor swaps</option>
-          </select>
-          {plot === "parity" &&
-            <Pick on={interactive} onClick={() => setInteractive(!interactive)}
-              label="Interactive"
-              desc="Hover a point to see which molecule it is, with its structure.
-                    Click a legend entry to hide that set." />}
-        </div>
-        {plot === "parity" && interactive
-          ? <BokehBox path={`/api/runs/${runId}/interactive?candidate_id=${model.candidate_id}`}
-              caption="Hover for the molecule and its structure; the legend toggles each set." />
-          : <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />}
+        <AlternativesPanel runId={runId} model={model} setError={setError}
+                           onRefresh={onRefresh} />
 
         <h3>Keep this model</h3>
         <div className="row">

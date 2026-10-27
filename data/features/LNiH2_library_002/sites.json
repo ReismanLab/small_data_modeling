@@ -1,0 +1,23 @@
+{
+  "conformers": {
+    "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+    "numbering_table": "20260923_LNiH2_library_002_atom_numbering_results.csv",
+    "key_column": "inchi",
+    "library_key_column": "inchi",
+    "path_column": "path",
+    "geometry_column": "xyz_name",
+    "energy_column": "SCF_energy",
+    "atom_index_base": 1,
+    "site_columns": [
+      "H1",
+      "Ni",
+      "H2",
+      "N1",
+      "C1",
+      "C2",
+      "N2"
+    ],
+    "_note": "From the pipeline spec lnih2_l2_pyox.yaml.",
+    "per_conformer_table": "20261027_LNiH2_library_002_combined_descriptors.csv"
+  }
+}

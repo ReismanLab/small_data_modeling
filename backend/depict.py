@@ -16,7 +16,7 @@ from . import chem
 
 try:
     from rdkit import Chem
-    from rdkit.Chem import Draw, rdDepictor
+    from rdkit.Chem import Draw, rdDepictor, rdFMCS
     from rdkit.Chem.Draw import rdMolDraw2D
     RDKIT = True
 except Exception:                                    # pragma: no cover
@@ -107,3 +107,157 @@ def png_data_uri(smiles: str, width: int = 220, height: int = 170) -> str | None
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+# --------------------------------------------------------------------------- #
+# the common core, and drawing every molecule in its frame
+# --------------------------------------------------------------------------- #
+# Highlight colour for a resolved site, and the paler one for an ambiguous
+# match. Two colours rather than one, because "we are not sure which of these"
+# must not look like "it is all of these".
+_SITE_COLOUR = (0.85, 0.33, 0.20)
+_AMBIGUOUS_COLOUR = (0.95, 0.74, 0.52)
+_CORE_COLOUR = (0.62, 0.74, 0.88)
+
+
+
+def common_core(smiles_list, timeout_s: int = 10) -> dict:
+    """The maximum common substructure of a set of molecules.
+
+    The answer to "what do the molecules this model was fitted on have in
+    common", and the frame every picture is drawn in, so a site sits in the same
+    place on every card. Molecules that do not match the core are **listed**:
+    an MCS quietly computed over a subset describes a different set from the one
+    the model was fitted on.
+    """
+    out = {"smarts": None, "n_atoms": 0, "n_molecules": 0, "n_matched": 0,
+           "unmatched": [], "note": None}
+    if not RDKIT:
+        out["note"] = "RDKit is not installed, so no common core could be computed."
+        return out
+    mols, unreadable = [], []
+    for s in smiles_list:
+        m = Chem.MolFromSmiles(s) if isinstance(s, str) else None
+        (mols.append(m) if m is not None else unreadable.append(str(s)))
+    out["n_molecules"] = len(mols)
+    if len(mols) < 2:
+        out["note"] = "A common core needs at least two readable structures."
+        return out
+    res = rdFMCS.FindMCS(mols, timeout=timeout_s, ringMatchesRingOnly=True,
+                         completeRingsOnly=True,
+                         atomCompare=rdFMCS.AtomCompare.CompareElements,
+                         bondCompare=rdFMCS.BondCompare.CompareOrder)
+    if res.canceled:
+        out["note"] = (f"The common-core search hit its {timeout_s} s limit, so this "
+                       f"is the best core found in that time, not provably the "
+                       f"largest.")
+    if not res.smartsString:
+        # Deliberately not relaxed to "shared by most of them": rdFMCS's own
+        # `threshold` stops at the first substructure meeting it rather than
+        # maximising, and on a set with one unrelated molecule it returned a
+        # single carbon - a one-atom "common core" drawn beside a gallery would
+        # read as a finding. Saying there is none is the honest answer.
+        out["note"] = "These molecules have no substructure in common."
+        return out
+    patt = Chem.MolFromSmarts(res.smartsString)
+    matched = sum(1 for m in mols if patt is not None and m.HasSubstructMatch(patt))
+    out.update(smarts=res.smartsString, n_atoms=int(res.numAtoms),
+               n_matched=matched,
+               unmatched=[Chem.MolToSmiles(m) for m in mols
+                          if patt is not None and not m.HasSubstructMatch(patt)] + unreadable)
+    return out
+
+
+@lru_cache(maxsize=512)
+def _core_template(smarts: str):
+    """A 2D-embedded molecule from a SMARTS, used to orient every depiction."""
+    patt = Chem.MolFromSmarts(smarts)
+    if patt is None:
+        return None
+    try:
+        rdDepictor.Compute2DCoords(patt)
+    except Exception:                                # pragma: no cover
+        return None
+    return patt
+
+
+def svg_atoms(smiles: str, atoms=(), width: int = DEFAULT_SIZE[0],
+              height: int = DEFAULT_SIZE[1], *, ambiguous: bool = False,
+              core_smarts: str | None = None, legend: str | None = None) -> str:
+    """One structure with given atom **indices** highlighted. Never raises.
+
+    `svg` highlights by SMARTS; this one takes the indices `sites.resolve`
+    returns, so the convention the library recorded is what gets marked.
+    `core_smarts` orients the drawing on the common core, which is what makes a
+    gallery comparable - without it RDKit lays each molecule out on its own and
+    the same site appears in a different corner of every card.
+    """
+    if not RDKIT:
+        return _placeholder("RDKit not installed", (width, height))
+    if not isinstance(smiles, str) or not smiles.strip():
+        return _placeholder("no structure", (width, height))
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return _placeholder(chem.why_unreadable(smiles) or "unreadable", (width, height))
+
+    aligned = False
+    if core_smarts:
+        tmpl = _core_template(core_smarts)
+        if tmpl is not None and mol.HasSubstructMatch(tmpl):
+            try:
+                rdDepictor.GenerateDepictionMatching2DStructure(mol, tmpl)
+                aligned = True
+            except Exception:                        # pragma: no cover
+                aligned = False
+    if not aligned:
+        rdDepictor.Compute2DCoords(mol)
+        rdDepictor.StraightenDepiction(mol)
+
+    site_atoms = [int(i) for i in atoms if 0 <= int(i) < mol.GetNumAtoms()]
+    colour = _AMBIGUOUS_COLOUR if ambiguous else _SITE_COLOUR
+    colours = {i: colour for i in site_atoms}
+    highlight = list(site_atoms)
+    if core_smarts:
+        tmpl = _core_template(core_smarts)
+        if tmpl is not None:
+            for match in mol.GetSubstructMatches(tmpl):
+                for i in match:
+                    if i not in colours:
+                        colours[i] = _CORE_COLOUR
+                        highlight.append(i)
+                break        # one occurrence of the core is the frame
+
+    d = rdMolDraw2D.MolDraw2DSVG(width, height)
+    d.drawOptions().addStereoAnnotation = True
+    d.drawOptions().clearBackground = False
+    if legend:
+        d.drawOptions().legendFontSize = 13
+    rdMolDraw2D.PrepareAndDrawMolecule(
+        d, mol, legend=legend or "",
+        highlightAtoms=highlight or None,
+        highlightAtomColors=colours or None)
+    d.FinishDrawing()
+    return d.GetDrawingText()
+
+
+def svg_smarts(smarts: str, width: int = 320, height: int = 240) -> str:
+    """A SMARTS pattern drawn as a structure. Never raises.
+
+    `svg` reads SMILES; a maximum common substructure comes back as SMARTS and
+    `MolFromSmiles` returns None for it, which would have drawn the common core
+    as an "unreadable structure" box.
+    """
+    if not RDKIT:
+        return _placeholder("RDKit not installed", (width, height))
+    patt = Chem.MolFromSmarts(str(smarts)) if smarts else None
+    if patt is None:
+        return _placeholder("core not drawable", (width, height))
+    try:
+        rdDepictor.Compute2DCoords(patt)
+        d = rdMolDraw2D.MolDraw2DSVG(width, height)
+        d.drawOptions().clearBackground = False
+        d.DrawMolecule(patt)
+        d.FinishDrawing()
+        return d.GetDrawingText()
+    except Exception:                                # pragma: no cover
+        return _placeholder("core not drawable", (width, height))
