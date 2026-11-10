@@ -241,7 +241,8 @@ _SITE_RE = re.compile(
     + r")(?![A-Za-z0-9])")
 
 # kind -> how many atoms it is measured on, and what to draw.
-ARITY = {"distance": 2, "angle": 3, "dihedral": 4, "axis": 2, "sphere": 1}
+ARITY = {"distance": 2, "angle": 3, "dihedral": 4, "axis": 2, "sphere": 1,
+         "pyramid": 1, "surface": 1}
 
 
 def sites_in(name: str) -> list[str]:
@@ -279,9 +280,15 @@ def measurement(name: str) -> dict:
         axis       a Sterimol-family quantity, measured along a vector between
                    two atoms (L, B1, B5, Bmin, Bmax and their angle)
         sphere     buried volume: a sphere of the stated radius on one atom
-        atoms      everything else that names a site - a charge, an NMR shift, a
-                   per-atom SASA. The atom is marked; there is nothing to draw
-                   between atoms, so nothing is drawn.
+        pyramid    how far out of its neighbours' plane an atom sits: the atom,
+                   its three neighbours, that plane and the perpendicular
+        surface    a solvent-accessible surface - the whole molecule's for a
+                   total area or volume, one atom's patch for a per-atom area.
+                   The ONLY kind that can name no site at all, because the
+                   quantity is the whole molecule.
+        atoms      everything else that names a site - a charge, an NMR shift.
+                   The atom is marked; there is nothing to draw between atoms,
+                   so nothing is drawn.
 
     `sites` is truncated to the kind's arity, so a name mentioning more tokens
     than the quantity uses cannot produce a line to an atom it does not touch.
@@ -307,6 +314,13 @@ def measurement(name: str) -> dict:
         kind = "angle"
     elif len(found) >= 2 and (low.startswith("bond") or low.startswith("dist")):
         kind = "distance"
+    elif low.startswith("pyr") and found:
+        kind = "pyramid"
+    elif low.startswith("sasa"):
+        # The one kind that stands without a site: `SASA` and `SASA_Volume` are
+        # properties of the whole molecule, and the surface is still the picture
+        # of them. `SASA_C1` names an atom and gets that atom's patch.
+        kind = "surface"
     n = ARITY.get(kind)
     return {"name": name, "kind": kind, "sites": found[:n] if n else found,
             "radius": radius, "all_sites": found}

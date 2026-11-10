@@ -87,13 +87,28 @@ def source(fs) -> tuple[dict | None, str | None]:
     return None, None
 
 
-def missing_source_note(library: str) -> str:
+def missing_source_note(library: str, from_pipeline: bool = False) -> str:
     """Deliberately a warning, not a refusal. Everything else about the
-    descriptor works; the only thing missing is the 3D view."""
-    return (f"No conformer geometries are connected for '{library}', so the 3D "
-            f"structure behind a value cannot be shown. Everything else on this "
-            f"descriptor still works. Connect them on the Descriptors step, "
-            f"under the database's own card.")
+    descriptor works; the only thing missing is the 3D view.
+
+    The two cases read differently on purpose. A database connected from a
+    calculation pipeline HAS geometries somewhere and simply has not been
+    pointed at them, so "connect them" is the fix. A published descriptor
+    table - the BUNNY spreadsheets, the MolSSI downloads - is descriptors and
+    nothing else: there is no folder of geometries to point at, and telling a
+    chemist to connect one sends them looking for a thing that does not exist.
+    """
+    head = (f"{library} provides no access to geometries. The descriptors "
+            f"are a table of numbers; the structures they were computed on are "
+            f"not part of it, so there is no 3D view behind a value. "
+            f"Everything else on this descriptor still works.")
+    if from_pipeline:
+        return (head + " This database came from a calculation pipeline, so "
+                "the geometries do exist: point at the calculation folder on "
+                "the Descriptors step, under the database's own card.")
+    return (head + " A published descriptor library usually ships this way. If "
+            "you have the calculations it was made from, point at that folder "
+            "on the Descriptors step, under the database's own card.")
 
 
 @lru_cache(maxsize=8)
@@ -128,7 +143,10 @@ def available(fs) -> dict:
     """What this library can show, without looking up any one molecule."""
     cfg, where = source(fs)
     if not cfg:
-        return {"ok": False, "reason": missing_source_note(fs.key)}
+        src = fs.source if isinstance(fs.source, dict) else {}
+        return {"ok": False, "has_geometries": False,
+                "reason": missing_source_note(fs.key,
+                                              bool(src.get("pipeline")))}
     num = _table(cfg, "numbering_table")
     per = _table(cfg, "per_conformer_table")
     if num is None:
@@ -360,8 +378,16 @@ def _construction(xyz, measure, marks) -> dict | None:
     a Boltzmann average is not any one structure's number and says so already.
     """
     kind = (measure or {}).get("kind")
-    if not kind or kind == "atoms" or not xyz or not marks:
+    if not kind or kind == "atoms" or not xyz:
         return None
+    # A surface is the one construction that stands without a marked atom: the
+    # total area and the volume are properties of the whole molecule.
+    if not marks and kind != "surface":
+        return None
+    # Before the arity gate: a total area or a volume names no site, so a
+    # surface with no marked atom is the normal case rather than a short one.
+    if kind == "surface":
+        return _surface(xyz, marks, measure)
     need = ARITY_FOR.get(kind)
     if need and len(marks) < need:
         return None
@@ -373,6 +399,8 @@ def _construction(xyz, measure, marks) -> dict | None:
         return None
     p = [pts[i] for i in idx]
 
+    if kind == "pyramid":
+        return _pyramid(xyz, idx[0], labels[0], (measure or {}).get("name", ""))
     if kind == "sphere":
         return {"kind": "sphere", "atoms": idx, "labels": labels,
                 "radius": (measure or {}).get("radius"),
@@ -826,23 +854,40 @@ def _sterimol_vectors(xyz: str, idx: list[int], labels: list[str]) -> dict | Non
         els.append(f[0])
         co.append([float(f[1]), float(f[2]), float(f[3])])
     try:
-        v = _sterimol.vectors(els, co, idx[0], idx[1])
+        v = _sterimol.vectors(els, co, idx[0], idx[1])  # noqa: F841 - els below
     except Exception as exc:                                    # noqa: BLE001
         return {"error": f"The Sterimol vectors could not be computed: {exc}"}
     if not v:
         return None
 
     def ray(block, start):
-        return {"value": block["value"],
-                "from": list(start),
-                "to": [start[i] + block["value"] * block["direction"][i]
-                       for i in range(3)]}
+        out = {"value": block["value"],
+               "from": list(start),
+               "to": [start[i] + block["value"] * block["direction"][i]
+                      for i in range(3)],
+               "atom": block.get("atom"),
+               "atom_label": (els[block["atom"]] if block.get("atom") is not None
+                              else None)}
+        # The perpendicular from the axis to the atom that sets the value. An
+        # arrow alone gives the magnitude; this says which atom owns it, which
+        # is the question a chemist asks next.
+        if block.get("foot") and block.get("atom_position"):
+            out["drop"] = {"from": list(block["foot"]),
+                           "to": list(block["atom_position"])}
+        return out
 
     return {
         "L": ray(v["L"], v["origin"]),
         "B1": ray(v["B1"], v["B1"]["from"]),
         "B5": ray(v["B5"], v["B5"]["from"]),
         "b1_b5_angle": v["B1_B5_angle"],
+        # The angle between the two cross arrows, as a wedge rather than a
+        # number: which of the two angles between them is meant, and which way
+        # round it runs, cannot be read off a figure in a caption.
+        "angle_wedge": _wedge(v["anchor"], v["b1_direction"], v["b5_direction"],
+                              radius=0.85 * min(v["B1"]["value"],
+                                                v["B5"]["value"])),
+        "angle_sense": v["angle_sense"],
         "n_substituent_atoms": v["n_substituent_atoms"],
         "labels": labels,
         "convention": v["convention"],
@@ -860,3 +905,191 @@ def _sterimol_vectors(xyz: str, idx: list[int], labels: list[str]) -> dict | Non
             "104 and 24 degrees, so read the arrows as the construction and the "
             "column as the number."),
     }
+
+
+# --------------------------------------------------------------------------- #
+# pyramidalisation and the solvent-accessible surface
+# --------------------------------------------------------------------------- #
+# The pipeline bonds by covalent radii at this scale and hands the three
+# neighbours it finds to morfeus rather than letting morfeus redo the search at
+# its tighter 1.2 (`orca_descriptors.py:compute_connectivity`, and the comment
+# above its Pyramidalization call). Matching the scale is what makes the drawn
+# neighbours the ones the number was computed from.
+BOND_SCALE = 1.25
+
+
+def _atoms(xyz: str) -> tuple[list[str], list[list[float]]]:
+    """(elements, coordinates) of an xyz block; ([], []) if it cannot be read."""
+    lines = str(xyz).splitlines()
+    try:
+        n = int(lines[0].split()[0])
+    except (IndexError, ValueError):
+        return [], []
+    els, co = [], []
+    for line in lines[2:2 + n]:
+        f = line.split()
+        if len(f) < 4:
+            return [], []
+        els.append(f[0])
+        co.append([float(f[1]), float(f[2]), float(f[3])])
+    return els, co
+
+
+def _neighbours(els, co, centre: int) -> list[int]:
+    from rdkit import Chem
+    pt = Chem.GetPeriodicTable()
+
+    def rcov(el):
+        try:
+            return float(pt.GetRcovalent(pt.GetAtomicNumber(el.capitalize())))
+        except Exception:                                       # noqa: BLE001
+            return 0.77
+    out = []
+    for j in range(len(co)):
+        if j == centre:
+            continue
+        d = _norm(_sub(co[centre], co[j]))
+        if 0.1 < d <= BOND_SCALE * (rcov(els[centre]) + rcov(els[j])):
+            out.append(j)
+    return out
+
+
+def _pyramid(xyz: str, centre: int, label: str, name: str) -> dict | None:
+    """The atom, its three neighbours, their plane, and the perpendicular.
+
+    Both pyramidalisation columns are reproduced exactly here, which is why
+    they can be printed beside the drawing - read out of morfeus' own source
+    (`morfeus/pyramidalization.py`) rather than guessed:
+
+        Pyr_X        P = sin(theta) * cos(alpha), which for unit bond vectors
+                     is the magnitude of their scalar triple product
+        Pyr_angle_X  P_angle = sqrt(360 - sum of the three bond angles),
+                     Gavrish's measure, so it is NOT an angle in degrees
+                     despite the name
+
+    Checked against the library's own columns on a real conformer: C1 0.006075
+    and 0.040744, N1 0.043896 and 0.294644, each to six decimals.
+    """
+    els, co = _atoms(xyz)
+    if not co or centre >= len(co):
+        return None
+    ns = _neighbours(els, co, centre)
+    if len(ns) != 3:
+        # Not a failure of ours: the pipeline skips pyramidalisation for an atom
+        # without exactly three neighbours too, so the column is usually blank.
+        return {"kind": "pyramid", "atoms": [centre], "labels": [label],
+                "value": None, "unit": "",
+                "text": f"{label} has {len(ns)} neighbours here, not 3",
+                "note": ("Pyramidalisation is defined for an atom with exactly "
+                         "three neighbours, so there is nothing to draw. The "
+                         "descriptor pipeline skips such an atom as well, which "
+                         "is why its column is usually empty.")}
+    p = [co[j] for j in ns]
+    u = [_unit_v(_sub(q, co[centre])) for q in p]
+    if any(v is None for v in u):
+        return None
+    triple = abs(_dot(u[0], _cross(u[1], u[2])))
+    angles = []
+    for a, b in ((0, 1), (1, 2), (0, 2)):
+        angles.append(math.degrees(math.acos(
+            max(-1.0, min(1.0, _dot(u[a], u[b]))))))
+    gavrish = math.sqrt(max(0.0, 360.0 - sum(angles)))
+
+    # The plane is the neighbours' own, and the perpendicular from the atom to
+    # it is what "out of plane" means. Drawn rather than described because the
+    # two pyramidalisation numbers are both small and unitless.
+    nrm = _unit_v(_cross(_sub(p[1], p[0]), _sub(p[2], p[0])))
+    if nrm is None:
+        return None
+    height = _dot(_sub(co[centre], p[0]), nrm)
+    foot = [co[centre][i] - height * nrm[i] for i in range(3)]
+    angle_kind = "angle" in str(name).lower()
+    value = gavrish if angle_kind else triple
+    return {
+        "kind": "pyramid", "atoms": [centre] + ns,
+        "labels": [label] + [els[j] for j in ns],
+        "plane": [list(q) for q in p], "foot": list(foot),
+        "apex": list(co[centre]),
+        "value": value, "unit": "",
+        "out_of_plane": abs(height),
+        "text": (f"{label} sits {abs(height):.3f} \u00c5 out of its "
+                 f"neighbours' plane"),
+        "note": (
+            ("P_angle = sqrt(360 - the three bond angles) = "
+             f"{gavrish:.4f} (Gavrish): despite the name it is not an angle in "
+             "degrees, and it is 0 for a flat centre."
+             if angle_kind else
+             "P = the scalar triple product of the three unit bond vectors = "
+             f"{triple:.4f} (Radhakrishnan), 0 for a flat centre.")
+            + " Both are recomputed from the geometry on screen; the bonds are"
+              " the ones the pipeline itself found, by covalent radii at"
+              f" {BOND_SCALE}."),
+    }
+
+
+def _surface(xyz: str, marks: list[dict], measure: dict | None) -> dict:
+    """The solvent-accessible surface, as a picture of the quantity only.
+
+    Deliberately carries NO recomputed number. A Shrake-Rupley area over this
+    geometry came out 494.3 against the library's 479.9 for the whole molecule
+    and 25.0 against 27.8 on the metal - 3% and 12% - because the radii and the
+    probe are a convention and morfeus' are not RDKit's. A drawn surface beside
+    a number that disagrees by a tenth would read as a contradiction, so the
+    surface is labelled as the viewer's own and the number stays the column's.
+    """
+    name = str((measure or {}).get("name", ""))
+    volume = "volume" in name.lower()
+    atom = marks[0] if marks else None
+    return {
+        "kind": "surface",
+        "atoms": [atom["index"]] if atom else [],
+        "labels": [atom["label"]] if atom else [],
+        "probe_radius": 1.4,
+        "value": None, "unit": "",
+        "text": (f"the solvent-accessible surface at {atom['label']}"
+                 if atom else
+                 ("the volume enclosed by the solvent-accessible surface"
+                  if volume else "the solvent-accessible surface")),
+        "note": (
+            ("This atom's own patch of the surface is opaque and the rest of "
+             "the molecule's is translucent, so what is drawn is the part of "
+             "it a solvent can reach. "
+             if atom else
+             ("The surface is drawn; the descriptor is the volume it encloses. "
+              if volume else "The whole surface is drawn. "))
+            + "It is the viewer's surface, rolled with a 1.4 \u00c5 probe over "
+              "its own van der Waals radii, so read it as a picture of the "
+              "quantity and not as the column: recomputing the area here came "
+              "out 3% high for the molecule and 12% high on the metal, because "
+              "the radii are a convention and these are not the ones the "
+              "library used."),
+    }
+
+
+def _unit_v(v):
+    n = _norm(v)
+    return [x / n for x in v] if n else None
+
+
+def _wedge(centre, a, b, radius: float, n: int = 20) -> dict:
+    """A filled sector between two directions, as a triangle fan.
+
+    Returned as points rather than as two angles because the browser would then
+    have to rebuild the plane the two vectors span, and a second copy of that
+    arithmetic is a second thing that can disagree with the number in the note.
+    """
+    cos = max(-1.0, min(1.0, _dot(a, b)))
+    theta = math.acos(cos)
+    perp = [b[i] - cos * a[i] for i in range(3)]
+    lp = _norm(perp)
+    if not lp or radius <= 0:
+        return {}
+    perp = [x / lp for x in perp]
+    rim = []
+    for k in range(n + 1):
+        t = theta * k / n
+        rim.append([centre[i] + radius * (math.cos(t) * a[i]
+                                          + math.sin(t) * perp[i])
+                    for i in range(3)])
+    return {"centre": list(centre), "rim": rim,
+            "degrees": math.degrees(theta)}

@@ -155,26 +155,54 @@ def vectors(elements: list[str], coords: list[list[float]],
     # width over every direction in the plane. Scanned, because the minimum of
     # a max of shifted circles has no closed form worth the trouble here.
     steps = int(round(360.0 / B1_STEP_DEGREES))
-    best_b1, b1_angle = None, 0.0
+    best_b1, b1_angle, b1_atom = None, 0.0, None
     for s in range(steps):
         th = 2 * math.pi * s / steps
         ux, uy = math.cos(th), math.sin(th)
-        reach = max(x * ux + y * uy + r for x, y, r, _ in perp)
+        # The atom that TOUCHES the narrow face, not merely the narrowest atom:
+        # B1 is where the whole silhouette is thinnest, so the atom responsible
+        # is whichever one reaches furthest in that direction.
+        reach, who = max((x * ux + y * uy + r, i) for x, y, r, i in perp)
         if best_b1 is None or reach < best_b1:
-            best_b1, b1_angle = reach, th
+            best_b1, b1_angle, b1_atom = reach, th, who
     b1_dir = _unit([math.cos(b1_angle) * e1[k] + math.sin(b1_angle) * e2[k]
                     for k in range(3)])
 
     cos = max(-1.0, min(1.0, _dot(b1_dir, b5_dir)))
+
+    def foot_of(i):
+        """Where the atom responsible sits ALONG the axis.
+
+        The perpendicular dropped from it to the axis is the line a reader
+        needs to see which atom a width belongs to: an arrow drawn from the
+        attached atom says the magnitude and not the owner.
+        """
+        if i is None:
+            return None
+        v = _sub(coords[i], origin)
+        t = _dot(v, axis)
+        return [origin[k] + t * axis[k] for k in range(3)]
+
+    # Which way the sweep from B1 to B5 runs about the axis, by the right-hand
+    # rule. Without it a wedge is drawn with no way to tell which of the two
+    # angles between the arrows it means.
+    sense = _dot(_cross(b1_dir, b5_dir), axis)
     return {
         "axis": axis, "origin": origin, "n_substituent_atoms": len(group),
         "L": {"value": best_l, "direction": axis, "from": origin,
-              "atom": l_atom},
+              "atom": l_atom, "atom_position": list(coords[l_atom]),
+              "foot": foot_of(l_atom)},
         "B5": {"value": best_b5, "direction": b5_dir, "from": coords[attached],
-               "atom": b5[3]},
+               "atom": b5[3], "atom_position": list(coords[b5[3]]),
+               "foot": foot_of(b5[3])},
         "B1": {"value": best_b1, "direction": b1_dir, "from": coords[attached],
-               "atom": None},
+               "atom": b1_atom,
+               "atom_position": list(coords[b1_atom]) if b1_atom is not None else None,
+               "foot": foot_of(b1_atom)},
         "B1_B5_angle": math.degrees(math.acos(cos)),
+        "angle_sense": "anticlockwise" if sense >= 0 else "clockwise",
+        "b1_direction": b1_dir, "b5_direction": b5_dir,
+        "anchor": list(coords[attached]),
         "convention": ("Bondi van der Waals radii; the substituent is what stays "
                        "attached to the second atom once the axis bond is cut"),
     }

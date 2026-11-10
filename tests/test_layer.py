@@ -6721,6 +6721,86 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_both_pyramidalisation_columns_are_reproduced_exactly():
+    """The two Pyr columns are different measures and neither is an angle in
+    degrees: `Pyr_X` is morfeus' P (the scalar triple product of the three unit
+    bond vectors) and `Pyr_angle_X` is Gavrish's sqrt(360 - the bond angles).
+    Read out of morfeus' own source rather than guessed, and checked here on a
+    geometry whose answers can be worked out by hand - a flat centre gives zero
+    for both, and a perfect tetrahedral-ish pyramid does not.
+    """
+    import math
+    from backend import conformers
+    # Trigonal planar: three bonds at 120 degrees in the z = 0 plane.
+    flat = ("4\nc\nC 0.0 0.0 0.0\nH 1.1 0.0 0.0\n"
+            "H -0.55 0.9526279442 0.0\nH -0.55 -0.9526279442 0.0\n")
+    g = conformers._pyramid(flat, 0, "C1", "Pyr_C1")
+    assert abs(g["value"]) < 1e-9                 # P = 0 for a flat centre
+    assert abs(g["out_of_plane"]) < 1e-9
+    ga = conformers._pyramid(flat, 0, "C1", "Pyr_angle_C1")
+    assert abs(ga["value"]) < 1e-6                # sqrt(360 - 360)
+    # Pyramidal: lift the centre out of its neighbours' plane and both rise.
+    bent = ("4\nc\nC 0.0 0.0 0.35\nH 1.1 0.0 0.0\n"
+            "H -0.55 0.9526279442 0.0\nH -0.55 -0.9526279442 0.0\n")
+    b = conformers._pyramid(bent, 0, "C1", "Pyr_C1")
+    assert b["value"] > 0.3 and abs(b["out_of_plane"] - 0.35) < 1e-9
+    assert conformers._pyramid(bent, 0, "C1", "Pyr_angle_C1")["value"] > 1.0
+    # The plane drawn is the neighbours' own, and the foot of the perpendicular
+    # lies in it - without that the dashed line is not the out-of-plane one.
+    assert len(b["plane"]) == 3 and abs(b["foot"][2]) < 1e-9
+    # An atom without exactly three neighbours is not a failure: the pipeline
+    # skips it too, so the panel must say so rather than draw a wrong plane.
+    four = ("5\nc\nC 0.0 0.0 0.0\nH 1.1 0.0 0.0\nH -1.1 0.0 0.0\n"
+            "H 0.0 1.1 0.0\nH 0.0 -1.1 0.0\n")
+    n = conformers._pyramid(four, 0, "C1", "Pyr_C1")
+    assert n["value"] is None and "three neighbours" in n["note"]
+    assert "plane" not in n
+
+
+def test_a_surface_descriptor_needs_no_site_and_promises_no_number():
+    """`SASA` and `SASA_Volume` are properties of the whole molecule, so the
+    construction has to survive having no site at all - the arity gate used to
+    drop it. And it carries no recomputed value on purpose: a Shrake-Rupley
+    area over the same geometry came out 3% high for the molecule and 12% high
+    on the metal, because the radii and the probe are a convention. A number
+    that disagrees by a tenth printed beside the column would read as a
+    contradiction.
+    """
+    from backend import conformers, names
+    xyz = "3\nc\nC 0.0 0.0 0.0\nO 1.2 0.0 0.0\nH -1.0 0.0 0.0\n"
+    for name in ("SASA_min", "SASA_Volume_lowE"):
+        m = names.measurement(name)
+        assert m["kind"] == "surface" and m["sites"] == []
+        g = conformers._construction(xyz, m, [])
+        assert g is not None and g["atoms"] == []
+        assert g["value"] is None
+        assert "probe" in g["note"] and "not" in g["note"]
+    # A per-atom area names its atom, and that atom is what gets the patch.
+    m = names.measurement("SASA_C1_max")
+    g = conformers._construction(xyz, m, [{"label": "C1", "index": 0}])
+    assert g["atoms"] == [0] and g["value"] is None
+
+
+def test_a_library_without_geometries_says_so_rather_than_pointing_at_a_folder():
+    """A published descriptor table ships descriptors and nothing else. Telling
+    its user to "connect the geometries" sends them looking for a folder that
+    does not exist; the message has to say the database provides no access to
+    them. A pipeline-connected database is the other case - there the
+    geometries do exist and connecting them is the fix.
+    """
+    from backend import conformers
+    published = conformers.missing_source_note("bunny_nih2", from_pipeline=False)
+    assert "provides no access to geometries" in published
+    assert "usually ships this way" in published
+    pipeline = conformers.missing_source_note("nih2_run", from_pipeline=True)
+    assert "the geometries do exist" in pipeline
+    # Plain text on both: the interface renders a backend string as it is, so
+    # markdown here would show up as asterisks on the page. Underscores are not
+    # checked - a library key contains them (`bunny_nih2`) and they are its name.
+    for note in (published, pipeline):
+        assert "**" not in note
+
+
 def test_an_angle_is_unsigned_and_a_dihedral_is_not():
     """The sign is the whole content of a dihedral - it tells one twist from
     its mirror image - and a three-atom angle does not have one. Reflecting a
@@ -6780,7 +6860,7 @@ def test_a_geometric_descriptor_names_every_atom_it_is_measured_on():
     atoms is a picture of a different descriptor. Guards the arity of each kind
     and the two names that look like something they are not - `B1-B5_angle_...`
     carries the word angle but is a two-atom Sterimol axis, and `Pyr_angle_C1`
-    names one atom.
+    is a pyramidalisation on one atom.
     """
     from backend import names
     cases = {
@@ -6789,7 +6869,9 @@ def test_a_geometric_descriptor_names_every_atom_it_is_measured_on():
         "Dihed_N1_C1_C2_N2_max": ("dihedral", ["N1", "C1", "C2", "N2"]),
         "Sterimol_Ni_N1_L_lowE": ("axis", ["Ni", "N1"]),
         "B1-B5_angle_Ni-N1_min": ("axis", ["Ni", "N1"]),
-        "Pyr_angle_C1_min": ("atoms", ["C1"]),
+        # Carries "angle" and names one atom: a pyramidalisation, not a
+        # three-atom angle. It was `atoms` until the construction was drawn.
+        "Pyr_angle_C1_min": ("pyramid", ["C1"]),
         "charge_NBO_C1_min": ("atoms", ["C1"]),
         "%Vbur_atom_C1_radius_3.5_min": ("sphere", ["C1"]),
     }

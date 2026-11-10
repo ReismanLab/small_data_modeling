@@ -4533,6 +4533,10 @@ const CONSTRUCTION_COLOUR = "0x1f6fb2";
 // point are otherwise one shape: L along the axis, B5 the widest reach across
 // it, B1 the narrowest.
 const STERIMOL_COLOURS = { L: "0x2e8b57", B5: "0x7d3c98", B1: "0xb9770e" };
+// The out-of-plane perpendicular, kept off the construction colour because it
+// is the quantity itself rather than part of the scaffolding around it.
+const PYRAMID_COLOUR = "0xd85436";
+const WEDGE_COLOUR = "0x5d6d7e";
 
 /* --- the reactivity map ----------------------------------------------------
 
@@ -4569,11 +4573,57 @@ function midpoint(a, b) {
 /* The cylinders, sphere and label of one geometry block, added to the viewer.
    Shapes belong to the viewer rather than to a model, so they are added where
    the viewer is built and go with it when it is cleared. */
-function drawConstruction(v, geom, xyz) {
+function drawConstruction(v, geom, xyz, model, show) {
   if (!geom || !xyz) return;
+  const label = (text, position, colour) => {
+    if (!show.labels) return;
+    v.addLabel(text, { position, fontSize: 11, fontColor: "white",
+                       backgroundColor: colour, backgroundOpacity: 0.85,
+                       inFront: true });
+  };
   const pts = xyzCoords(xyz);
   const at = geom.atoms.map(i => pts[i]).filter(Boolean);
   if (at.length !== geom.atoms.length) return;
+  if (geom.kind === "surface") {
+    // 3Dmol rolls the probe itself. `allsel` is the whole molecule so the patch
+    // of one atom is the part a solvent can REACH - computed on the atom alone
+    // it would be a whole free sphere, which is a different quantity.
+    const all = {};
+    const done = () => v.render();
+    if (at.length) {
+      v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                   { opacity: 0.15, color: "0xbbbbbb" }, all, all);
+      const one = v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                               { opacity: 0.9, color: CONSTRUCTION_COLOUR },
+                               { index: geom.atoms[0] }, all);
+      if (one && one.then) one.then(done);
+    } else {
+      const whole = v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                                 { opacity: 0.45, color: CONSTRUCTION_COLOUR },
+                                 all, all);
+      if (whole && whole.then) whole.then(done);
+    }
+    return;
+  }
+  if (geom.kind === "pyramid") {
+    if (!geom.plane) return;          // not three neighbours; the note says why
+    const P = geom.plane.map(q => ({ x: q[0], y: q[1], z: q[2] }));
+    const apex = { x: geom.apex[0], y: geom.apex[1], z: geom.apex[2] };
+    const foot = { x: geom.foot[0], y: geom.foot[1], z: geom.foot[2] };
+    // The neighbours' plane, drawn from both sides: a one-sided face vanishes
+    // as soon as the molecule is turned over, which is exactly when a reader is
+    // trying to see which way the atom points.
+    v.addCustom({ vertexArr: P, faceArr: [0, 1, 2, 0, 2, 1],
+                  color: CONSTRUCTION_COLOUR, opacity: 0.35 });
+    P.forEach(q => v.addCylinder({ start: apex, end: q, radius: 0.04,
+                                   color: CONSTRUCTION_COLOUR,
+                                   fromCap: 1, toCap: 1 }));
+    // The perpendicular IS the pyramidalisation: zero length is a flat centre.
+    v.addCylinder({ start: apex, end: foot, radius: 0.05, dashed: true,
+                    color: PYRAMID_COLOUR, fromCap: 1, toCap: 1 });
+    label(geom.text, foot, PYRAMID_COLOUR);
+    return;
+  }
   if (geom.kind === "sphere") {
     // Wireframe, because a solid sphere of radius 3.5 A hides the molecule it
     // is measured on - which is the thing being looked at.
@@ -4594,17 +4644,54 @@ function drawConstruction(v, geom, xyz) {
                     radius: 0.03, color: CONSTRUCTION_COLOUR, fromCap: 1, toCap: 1 });
   });
   const st = geom.sterimol;
-  if (st && !st.error) ["L", "B5", "B1"].forEach(k => {
-    const r = st[k];
-    if (!r) return;
-    const a = { x: r.from[0], y: r.from[1], z: r.from[2] };
-    const b = { x: r.to[0], y: r.to[1], z: r.to[2] };
-    v.addArrow({ start: a, end: b, radius: 0.07, radiusRatio: 2.2,
-                 color: STERIMOL_COLOURS[k] });
-    v.addLabel(`${k} ${r.value.toFixed(2)} \u00c5`, {
-      position: b, fontSize: 11, fontColor: "white", inFront: true,
-      backgroundColor: STERIMOL_COLOURS[k], backgroundOpacity: 0.85 });
-  });
+  if (st && !st.error) {
+    ["L", "B5", "B1"].forEach(k => {
+      const r = st[k];
+      if (!r) return;
+      const a = { x: r.from[0], y: r.from[1], z: r.from[2] };
+      const b = { x: r.to[0], y: r.to[1], z: r.to[2] };
+      v.addArrow({ start: a, end: b, radius: 0.07, radiusRatio: 2.2,
+                   color: STERIMOL_COLOURS[k] });
+      label(`${k} ${r.value.toFixed(2)} \u00c5`, b, STERIMOL_COLOURS[k]);
+      // The perpendicular from the axis to the atom that sets this value. The
+      // arrow gives the magnitude; only this says whose magnitude it is.
+      if (show.drops && r.drop) {
+        const f = { x: r.drop.from[0], y: r.drop.from[1], z: r.drop.from[2] };
+        const t = { x: r.drop.to[0], y: r.drop.to[1], z: r.drop.to[2] };
+        v.addCylinder({ start: f, end: t, radius: 0.03, dashed: true,
+                        color: STERIMOL_COLOURS[k], fromCap: 1, toCap: 1 });
+        if (r.atom_label) label(`${k}: ${r.atom_label}`, t, STERIMOL_COLOURS[k]);
+      }
+    });
+    const w = show.wedge ? st.angle_wedge : null;
+    if (w && w.rim && w.rim.length > 2) {
+      // A filled sector, so WHICH of the two angles between the arrows is
+      // meant can be seen rather than inferred, drawn from both sides because
+      // a one-sided face disappears as soon as the molecule is turned over.
+      const pt = q => ({ x: q[0], y: q[1], z: q[2] });
+      const verts = [pt(w.centre)].concat(w.rim.map(pt));
+      const faces = [];
+      for (let i = 1; i < verts.length - 1; i++)
+        faces.push(0, i, i + 1, 0, i + 1, i);
+      v.addCustom({ vertexArr: verts, faceArr: faces,
+                    color: WEDGE_COLOUR, opacity: 0.45 });
+      // The sector lies in the plane across the axis, so from the default view
+      // it is often edge-on and reads as a sliver. The rim is drawn as a thin
+      // arc as well, which stays visible whichever way the molecule is turned.
+      w.rim.forEach((q, i) => {
+        if (i + 1 >= w.rim.length) return;
+        v.addCylinder({ start: pt(q), end: pt(w.rim[i + 1]), radius: 0.035,
+                        color: WEDGE_COLOUR, fromCap: 1, toCap: 1 });
+      });
+      // Orientation: an arrowhead on the last step of the sweep, which runs
+      // from B1 round to B5.
+      const n = w.rim.length;
+      v.addArrow({ start: pt(w.rim[n - 2]), end: pt(w.rim[n - 1]),
+                   radius: 0.05, radiusRatio: 3, color: WEDGE_COLOUR });
+      label(`B1\u2192B5 ${w.degrees.toFixed(0)}\u00b0 ${st.angle_sense}`,
+            pt(w.rim[Math.floor(n / 2)]), WEDGE_COLOUR);
+    }
+  }
   // The label goes where the construction is not: on the midpoint of the arc
   // for an angle (pushed out past it), on the line for everything else. Put on
   // the chord instead it lands on top of the arc it is labelling.
@@ -4617,9 +4704,7 @@ function drawConstruction(v, geom, xyz) {
                z: o.z + 1.6 * (m[2] - o.z) };
   } else anchor = midpoint(at[0], at[at.length - 1]);
   if (geom.value !== null && geom.value !== undefined)
-    v.addLabel(geom.label || geom.text, { position: anchor, fontSize: 12, fontColor: "white",
-                            backgroundColor: CONSTRUCTION_COLOUR,
-                            backgroundOpacity: 0.8, inFront: true });
+    label(geom.label || geom.text, anchor, CONSTRUCTION_COLOUR);
 }
 
 /* One 3Dmol canvas holding one model or two. A model is
@@ -4628,7 +4713,9 @@ function drawConstruction(v, geom, xyz) {
    pickable. Atoms are selected on `index` and not `serial`, because 3Dmol
    numbers an xyz model's atoms from 0 and the 1-based serial highlights the
    atom AFTER the one meant. */
-function MolCanvas({ models, height = 250, onPick }) {
+const SHOW_ALL = { atoms: true, labels: true, drops: true, wedge: false };
+
+function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL }) {
   const box = useRef(null);
   const viewer = useRef(null);
   const built = useRef([]);
@@ -4640,11 +4727,12 @@ function MolCanvas({ models, height = 250, onPick }) {
   // marking decides only which atoms are recoloured. Built as one effect, every
   // click re-ran zoomTo and threw away the rotation the chemist had just set up
   // to see the atom they were aiming at.
-  const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity,
-                                               !!m.pickable, m.geometry || null,
-                                               m.marks || null]));
-  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.marks || [],
-                                               m.picks || [], m.fukui || null]));
+  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour, m.opacity,
+                                                 !!m.pickable, m.geometry || null,
+                                                 m.marks || null]), show]);
+  const marks = JSON.stringify([models.map(m => [m.siteAtom, m.marks || [],
+                                                 m.picks || [], m.fukui || null]),
+                                show]);
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -4667,11 +4755,22 @@ function MolCanvas({ models, height = 250, onPick }) {
                            color: fukuiColour(v, m.fukui.max) } }));
     // Every atom the quantity is measured on, not only the first: an angle is
     // three atoms and marking one of them describes a different descriptor.
-    const sites = (m.marks && m.marks.length)
-      ? m.marks.map(x => x.index)
-      : ((m.siteAtom === null || m.siteAtom === undefined) ? [] : [m.siteAtom]);
+    const sites = !show.atoms ? []
+      : (m.marks && m.marks.length)
+        ? m.marks.map(x => x.index)
+        : ((m.siteAtom === null || m.siteAtom === undefined) ? [] : [m.siteAtom]);
     sites.forEach(ai => gm.setStyle({ index: ai },
       { ...base, sphere: { ...base.sphere, scale: 0.42, color: SITE_COLOUR } }));
+    // The atoms that SET a Sterimol value are part of the descriptor too, and
+    // are coloured with their own arrow so the pairing can be read without
+    // following the dashed line.
+    const stm = (m.geometry || {}).sterimol;
+    if (show.atoms && stm && !stm.error) ["L", "B5", "B1"].forEach(k => {
+      const ai = (stm[k] || {}).atom;
+      if (ai === null || ai === undefined) return;
+      gm.setStyle({ index: ai }, { ...base, sphere: { ...base.sphere,
+        scale: 0.34, color: STERIMOL_COLOURS[k] } });
+    });
     (m.picks || []).forEach((ai, k) => gm.setStyle({ index: ai },
       { ...base, sphere: { ...base.sphere, scale: 0.5,
                            color: PICK_COLOURS[k % PICK_COLOURS.length] } }));
@@ -4693,9 +4792,9 @@ function MolCanvas({ models, height = 250, onPick }) {
         return gm;
       });
       models.forEach(styleFor);
-      models.forEach(m => {
-        drawConstruction(v, m.geometry, m.xyz);
-        (m.marks || []).forEach(x => {
+      models.forEach((m, i) => {
+        drawConstruction(v, m.geometry, m.xyz, built.current[i], show);
+        if (show.labels) (m.marks || []).forEach(x => {
           const pt = xyzCoords(m.xyz)[x.index];
           if (pt) v.addLabel(x.label, { position: pt, fontSize: 11,
                                         fontColor: "white", inFront: true,
@@ -4744,10 +4843,16 @@ function ConformerNote({ d }) {
         {d.geometry.kind === "sphere"
           ? <>The blue wireframe is {d.geometry.text} - the sphere the buried
               volume is the fraction of.</>
-          : <>In blue, how the number is constructed: <b>{d.geometry.text}</b>,
-              recomputed from the coordinates shown rather than read off the
-              table, so a disagreement with the value on the card means this is
-              not the conformer that value came from.</>}
+          // A surface carries no recomputed number, so it must not borrow the
+          // sentence that promises one: its own note says why.
+          : d.geometry.kind === "surface"
+            ? <>Drawn in blue: {d.geometry.text}.</>
+            : d.geometry.value === null || d.geometry.value === undefined
+              ? <>{d.geometry.text}.</>
+              : <>In blue, how the number is constructed: <b>{d.geometry.text}</b>,
+                  recomputed from the coordinates shown rather than read off the
+                  table, so a disagreement with the value on the card means this is
+                  not the conformer that value came from.</>}
         {d.geometry.note ? ` ${d.geometry.note}` : ""}
         {d.geometry.sign_note ? ` ${d.geometry.sign_note}` : ""}
       </p>}
@@ -4786,6 +4891,15 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   // Off by default: the map recolours every atom, so leaving it on would hide
   // the element colouring a chemist reads the structure by.
   const [fukuiKind, setFukuiKind] = useState(null);
+  // What to draw on top of the molecule. All four are the chemist's call: a
+  // marked atom and a label box are help on a first look and clutter on a
+  // tenth, and the wedge is only meaningful when the descriptor IS an angle,
+  // so it starts on for one and off for the rest rather than always.
+  const [show, setShow] = useState({
+    atoms: true, labels: true, drops: true,
+    wedge: /angle/i.test(String(name).split("::").pop()),
+  });
+  const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -4884,6 +4998,35 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
           Choose a second molecule in the gallery below to compare two structures,
           or to overlay them.</p>}
 
+      {shown.length > 0 &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Show:</span>
+          {[["atoms", "atoms involved"], ["labels", "labels"],
+            ["drops", "perpendiculars"], ["wedge", "angle between axes"]]
+            .map(([k, text]) =>
+              <button type="button" key={k} onClick={() => toggle(k)}
+                      className={`tag ${show[k] ? "blue" : ""}`}
+                      style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+                {text}</button>)}
+          <Info title="What is drawn on the structure">
+            <p className="hint">
+              <b>Atoms involved</b> marks the site the descriptor names in red,
+              and for a Sterimol quantity the atom that sets each of L, B5 and
+              B1 in that arrow's own colour.{" "}
+              <b>Labels</b> are the boxes naming the atoms and the values.{" "}
+              <b>Perpendiculars</b> drops a dashed line from the axis to the
+              atom responsible for each width - the arrow gives the magnitude,
+              this says whose it is.{" "}
+              <b>Angle between axes</b> fills the sector between the B1 and B5
+              arrows, with an arrowhead showing which way the sweep runs, so
+              which of the two angles between them is meant can be seen rather
+              than assumed. It starts on only for a descriptor that is itself
+              an angle. The sector lies in the plane across the axis, so from
+              the opening view it is often edge-on and reads as a line: turn
+              the molecule to look down the axis and it opens out.
+            </p></Info>
+        </div>}
+
       {(anyFukui || fukuiReason) &&
         <div style={{ margin: "6px 0" }}>
           <span style={{ fontSize: 12, marginRight: 6 }}>Colour by reactivity:</span>
@@ -4936,7 +5079,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               { xyz: overlay ? overlay.xyz : data[b].xyz, colour: OVERLAY_COLOURS[1],
                 opacity: OVERLAY_OPACITY, siteAtom: data[b].site_atom,
                 picks: pickOf(b).slice(0, nPairs) },
-            ]} />
+            ]} show={show} />
             <p className="muted" style={{ fontSize: 11 }}>
               <span style={{ color: "#2b7bba" }}>&#9632;</span> {data[a].conformer}
               {" "}&nbsp;
@@ -4963,6 +5106,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                                               marks: d.site_atoms, geometry: d.geometry,
                                               fukui: fukuiFor(smi),
                                               picks: pickOf(smi), pickable: true }]}
+                                   show={show}
                                    onPick={(_, ai) => addPick(smi, ai)} />
                         <div className="muted" style={{ fontSize: 11 }}>
                           Alignment atoms, in the order picked:{" "}
