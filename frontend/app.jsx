@@ -4825,7 +4825,49 @@ function drawConstruction(v, geom, xyz, model, show) {
    atom AFTER the one meant. */
 const SHOW_ALL = { atoms: true, labels: true, drops: true, wedge: false };
 
-function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL }) {
+/* --- one camera over several canvases --------------------------------------
+
+   Aligning the COORDINATES is only half of putting two structures in the same
+   frame: each canvas is its own 3Dmol viewer with its own camera, and each
+   `zoomTo` centres on that molecule's own bounding box. So two structures
+   whose atoms genuinely coincide still came up framed differently, and turning
+   one turned only that one - the alignment was real and invisible.
+
+   3Dmol's own `linkViewer` carries a camera from one viewer to another, and
+   its propagation is ONE HOP: `show(nolink)` pushes the view out with
+   `setView(view, true)`, and the receiving viewer's `show(true)` does not push
+   it on again. So a full mesh - every viewer linked to every other - is safe
+   and makes any panel the one you can drag, which is what "move that one and
+   the others move with it" asks for. A cycle would otherwise be an infinite
+   loop, so this is load-bearing rather than incidental.
+
+   The lead's camera is adopted rather than a fresh `zoomTo`: toggling the
+   alignment on must not throw away the view the chemist had already set up on
+   the structure everything is being aligned to. */
+function makeViewLink() {
+  const state = { viewers: new Map(), linked: false, lead: null };
+  state.relink = () => {
+    const vs = [...state.viewers.values()].filter(Boolean);
+    // Always cleared first: the viewers are rebuilt whenever the drawing
+    // changes, and a stale link points at a viewer that no longer exists.
+    vs.forEach(v => { v.linkedViewers = []; });
+    if (!state.linked || vs.length < 2) return;
+    vs.forEach(v => vs.forEach(o => { if (o !== v) v.linkViewer(o); }));
+    const lead = state.viewers.get(state.lead) || vs[0];
+    if (!lead) return;
+    const view = lead.getView();
+    vs.forEach(v => { if (v !== lead) v.setView(view); });
+  };
+  state.register = (id, v) => { state.viewers.set(id, v); state.relink(); };
+  state.unregister = id => { state.viewers.delete(id); state.relink(); };
+  state.setLinked = (on, lead) => {
+    state.linked = !!on; state.lead = lead; state.relink();
+  };
+  return state;
+}
+
+function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
+                    link = null, linkId = null }) {
   const box = useRef(null);
   const viewer = useRef(null);
   const built = useRef([]);
@@ -4914,9 +4956,13 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL }) {
       });
       v.zoomTo();
       v.render();
+      // After zoomTo, so that a linked viewer's adopted camera wins over its
+      // own framing rather than the other way round.
+      if (link && linkId) link.register(linkId, v);
     }).catch(e => setErr(e.message));
     return () => {
       dead = true;
+      if (link && linkId) link.unregister(linkId);
       if (viewer.current) { viewer.current.clear(); viewer.current = null; }
       built.current = [];
     };
@@ -5014,6 +5060,10 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   // leaving it always on would shift a structure under the pointer with every
   // atom picked. The overlay is meaningless unaligned, so it always applies it.
   const [aligned, setAligned] = useState(false);
+  // One camera over every side-by-side panel while the alignment is on, so the
+  // structures are framed the same way and turning one turns them all. Without
+  // it the coordinates agree and the pictures still do not.
+  const link = useRef(makeViewLink()).current;
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -5027,6 +5077,13 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     });
     return () => { dead = true; };
   }, [runId, name, key]);
+
+  // Above the early return below, because a hook cannot be conditional. The
+  // lead is the first structure chosen; if it failed to load, `relink` falls
+  // back to whichever viewer is there.
+  useEffect(() => {
+    link.setLinked(aligned && mode === "side" && chosen.length > 1, chosen[0]);
+  }, [aligned, mode, key, link]);
 
   const loaded = chosen.map(smi => data[smi]);
   if (loaded.some(d => !d))
@@ -5123,8 +5180,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                     className={`tag ${aligned && anyFit ? "blue" : ""}`}
                     style={{ cursor: anyFit ? "pointer" : "default", border: 0,
                              marginLeft: 8, opacity: anyFit ? 1 : 0.5 }}
-                    title={anyFit ? "" : "Pick the same atom on two structures first."}>
+                    title={anyFit
+                      ? "Puts the others in this structure's frame and locks the views together."
+                      : "Pick the same atom on two structures first."}>
               aligned to {(data[shown[0]] || {}).conformer || "the first"}</button>}
+          {mode === "side" && aligned && anyFit &&
+            <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
+              one camera over every panel - drag any of them and the rest
+              follow.</span>}
         </div>}
       {shown.length === 1 &&
         <p className="muted" style={{ fontSize: 11 }}>
@@ -5260,13 +5323,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                                               marks: d.site_atoms, geometry: geomOf(smi),
                                               fukui: fukuiFor(smi),
                                               picks: pickOf(smi), pickable: true }]}
-                                   show={show}
+                                   show={show} link={link} linkId={smi}
                                    onPick={(_, ai) => addPick(smi, ai)} />
                         {useFit(smi) &&
                           <div className="muted" style={{ fontSize: 11 }}>
                             Drawn in {(data[ref] || {}).conformer || "the first"}'s
-                            frame: {useFit(smi).fixes} The picked atoms sit{" "}
-                            {num(useFit(smi).rmsd, 3)} &#8491; apart after the fit.
+                            frame, and turned with it: {useFit(smi).fixes}{" "}
+                            The picked atoms sit {num(useFit(smi).rmsd, 3)} &#8491;
+                            apart after the fit.
                           </div>}
                         <div className="muted" style={{ fontSize: 11 }}>
                           Alignment atoms, in the order picked:{" "}

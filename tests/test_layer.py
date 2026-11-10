@@ -6721,6 +6721,42 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_aligned_panels_share_one_camera_and_the_links_are_rebuilt():
+    """Aligning the coordinates is only half of putting structures in one
+    frame: each canvas is its own viewer with its own camera, and each
+    `zoomTo` centres on that molecule's own box - so aligned structures still
+    came up framed differently and turning one turned only that one.
+
+    Two properties of the fix are easy to lose and have no visible symptom
+    until much later. The viewers are rebuilt whenever the drawing changes, so
+    the mesh must be CLEARED before it is rebuilt or it holds links to viewers
+    that no longer exist. And 3Dmol's propagation is one hop - `show(nolink)`
+    pushes the view out and the receiver's `show(true)` does not push it on -
+    which is the only reason a full mesh is not an infinite loop; a comment
+    says so, because a future reader otherwise has every reason to think it is.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    fn = re.search(r"function makeViewLink\(\).*?\n}", src, re.S)
+    assert fn, "makeViewLink is gone from app.jsx"
+    body = fn.group(0)
+    clear = body.find("linkedViewers = []")
+    make = body.find("linkViewer(")
+    assert clear != -1 and make != -1 and clear < make, (
+        "the mesh must be cleared before it is rebuilt, or a rebuilt viewer "
+        "leaves links to a destroyed one behind")
+    # The reason lives in the comment block above the function, which is where
+    # a reader meets it first.
+    preamble = src[max(0, fn.start() - 1600):fn.start()]
+    assert "ONE HOP" in preamble or "one hop" in preamble.lower(), (
+        "why a full mesh of linked viewers does not loop forever has to be "
+        "written down next to the code that relies on it")
+    # The panels have to be handed the link, or none of the above runs.
+    assert "link={link} linkId={smi}" in src
+    assert re.search(r"link\.setLinked\([^)]*mode === \"side\"", src), (
+        "the cameras are only shared side by side; the overlay is one canvas")
+
+
 def test_every_coordinate_the_backend_draws_is_moved_when_a_structure_is():
     """Aligning a structure moves its atoms; everything drawn ON it has to move
     too or the arrows, the plane and the perpendiculars are left floating beside
