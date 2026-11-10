@@ -4412,9 +4412,26 @@ function load3Dmol() {
    8-point set: rmsd 2e-15 over five trials. */
 
 const PICK_COLOURS = ["0x2b7bba", "0x3fa34d", "0xb9770e", "0x7d3c98", "0xc0392b"];
-const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722"];
+// Six, because the overlay tells structures apart by colour alone and a
+// seventh would have to repeat one. The gallery stops at six for that reason
+// and says so rather than cycling the palette silently.
+const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722", "0x3fa34d", "0x7d3c98",
+                         "0xc0392b", "0x16a085"];
+const MAX_3D = OVERLAY_COLOURS.length;
 const OVERLAY_OPACITY = 0.55;
-const MIN_ALIGN_PAIRS = 3;
+// One pair fixes a position, two fix an axis, three fix an orientation. All
+// three are useful answers to different questions - "put these two atoms on
+// top of each other" is a perfectly good request - so each is computed with
+// the right arithmetic and says what it leaves undetermined, rather than one
+// of them being the price of entry.
+const ALIGN_FIXES = {
+  1: "position only: the structures are translated so the picked atoms "
+     + "coincide, and each keeps whatever orientation it was computed in.",
+  2: "position and one axis: the line through the two picked atoms is matched, "
+     + "and the spin about that line is left as it was - two pairs cannot fix "
+     + "it.",
+  3: "position and orientation: three pairs are the fewest that fix a frame.",
+};
 
 /* Eigenvector of the largest eigenvalue of a symmetric matrix, by cyclic
    Jacobi. Only ever called on the 4x4 quaternion matrix below. */
@@ -4492,29 +4509,122 @@ function formatXyz(mol) {
     .join("\n");
 }
 
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]];
+}
+
+function norm3(v) { return Math.sqrt(v.reduce((t, x) => t + x * x, 0)); }
+
+function unit3(v) {
+  const n = norm3(v);
+  return n ? v.map(x => x / n) : null;
+}
+
+/* The rotation by `angle` about a unit axis, Rodrigues. Used for the two-pair
+   case, where the answer is a specific minimal rotation rather than a fit. */
+function rotationAbout(axis, angle) {
+  const [x, y, z] = axis, c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+  return [
+    [t * x * x + c,     t * x * y - s * z, t * x * z + s * y],
+    [t * x * y + s * z, t * y * y + c,     t * y * z - s * x],
+    [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+  ];
+}
+
 /* Move `movText` so its picked atoms sit on the reference's picked atoms.
-   Three pairs is the minimum and is not a convention: one pair fixes a
-   position, two an axis, and only three fix an orientation - with fewer the
-   overlay would be asserting an alignment the picks do not determine. */
+
+   One, two and three pairs are three different problems and get three
+   different answers. One is a translation. Two is a translation plus the
+   minimal rotation carrying one inter-atom vector onto the other - NOT a
+   least-squares fit, which is undetermined here: the spin about that vector is
+   free, and Horn's method would return an arbitrary member of that family
+   while looking like an optimum. Three or more is the quaternion fit.
+
+   `place` is returned as well as the moved text, because everything drawn on
+   the structure - the arrows, the plane, the perpendiculars - has to move with
+   it or it ends up floating beside a molecule that is no longer there. */
 function alignXyz(movText, movIdx, refText, refIdx) {
   const mov = parseXyz(movText), ref = parseXyz(refText);
-  const mp = movIdx.map(i => mov.atoms[i].xyz), rp = refIdx.map(i => ref.atoms[i].xyz);
-  const cm = centroidOf(mp), cr = centroidOf(rp);
-  const R = rotationOnto(mp.map(p => p.map((v, i) => v - cm[i])),
-                         rp.map(p => p.map((v, i) => v - cr[i])));
-  const place = p => {
-    const q = p.map((v, i) => v - cm[i]);
-    return [0, 1, 2].map(a => R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + cr[a]);
-  };
+  const n = Math.min(movIdx.length, refIdx.length);
+  const mp = movIdx.slice(0, n).map(i => mov.atoms[i].xyz);
+  const rp = refIdx.slice(0, n).map(i => ref.atoms[i].xyz);
+  if (!n) throw new Error("no pairs of atoms were picked");
+
+  let place;
+  if (n === 1) {
+    const t = [0, 1, 2].map(a => rp[0][a] - mp[0][a]);
+    place = p => [0, 1, 2].map(a => p[a] + t[a]);
+  } else if (n === 2) {
+    const u = unit3([0, 1, 2].map(a => mp[1][a] - mp[0][a]));
+    const v = unit3([0, 1, 2].map(a => rp[1][a] - rp[0][a]));
+    if (!u || !v) throw new Error("the two picked atoms are at the same place");
+    const axis = unit3(cross3(u, v));
+    const dot = Math.max(-1, Math.min(1, u.reduce((t, x, i) => t + x * v[i], 0)));
+    // Already parallel: nothing to rotate. Antiparallel: any perpendicular
+    // axis turns one onto the other, so take one rather than divide by zero.
+    const R = !axis
+      ? (dot > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+                 : rotationAbout(unit3(cross3(u, Math.abs(u[0]) < 0.9
+                     ? [1, 0, 0] : [0, 1, 0])), Math.PI))
+      : rotationAbout(axis, Math.acos(dot));
+    place = p => {
+      const q = [0, 1, 2].map(a => p[a] - mp[0][a]);
+      return [0, 1, 2].map(a =>
+        R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + rp[0][a]);
+    };
+  } else {
+    const cm = centroidOf(mp), cr = centroidOf(rp);
+    const R = rotationOnto(mp.map(p => p.map((v, i) => v - cm[i])),
+                           rp.map(p => p.map((v, i) => v - cr[i])));
+    place = p => {
+      const q = p.map((v, i) => v - cm[i]);
+      return [0, 1, 2].map(a =>
+        R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + cr[a]);
+    };
+  }
+
   let sse = 0;
   mp.forEach((p, i) => {
     const q = place(p);
     sse += [0, 1, 2].reduce((t, a) => t + (q[a] - rp[i][a]) ** 2, 0);
   });
   return {
-    xyz: formatXyz({ comment: mov.comment, atoms: mov.atoms.map(a => ({ el: a.el, xyz: place(a.xyz) })) }),
+    xyz: formatXyz({ comment: mov.comment,
+                     atoms: mov.atoms.map(a => ({ el: a.el, xyz: place(a.xyz) })) }),
     rmsd: Math.sqrt(sse / mp.length),
+    nPairs: n,
+    fixes: ALIGN_FIXES[Math.min(n, 3)],
+    place,
   };
+}
+
+/* Everything the backend drew in the structure's own frame, moved into the
+   reference's. Written out field by field rather than by walking the payload
+   for anything that looks like a point: `atoms` is a list of INDICES and an
+   angle's is three numbers long, so a generic walk would silently "rotate" it. */
+function moveGeometry(geom, place) {
+  if (!geom || !place) return geom;
+  const out = { ...geom };
+  if (geom.arc) out.arc = geom.arc.map(place);
+  if (geom.plane) out.plane = geom.plane.map(place);
+  if (geom.foot) out.foot = place(geom.foot);
+  if (geom.apex) out.apex = place(geom.apex);
+  if (geom.sterimol && !geom.sterimol.error) {
+    const st = { ...geom.sterimol };
+    ["L", "B1", "B5"].forEach(k => {
+      if (!st[k]) return;
+      const r = { ...st[k], from: place(st[k].from), to: place(st[k].to) };
+      if (st[k].drop) r.drop = { from: place(st[k].drop.from),
+                                 to: place(st[k].drop.to) };
+      st[k] = r;
+    });
+    const w = st.angle_wedge;
+    if (w && w.rim) st.angle_wedge = { ...w, centre: place(w.centre),
+                                       rim: w.rim.map(place) };
+    out.sterimol = st;
+  }
+  return out;
 }
 
 /* --- drawing the construction behind a number ------------------------------
@@ -4900,6 +5010,10 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     wedge: /angle/i.test(String(name).split("::").pop()),
   });
   const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
+  // Side by side the alignment is opt-in: it is applied to the drawing, so
+  // leaving it always on would shift a structure under the pointer with every
+  // atom picked. The overlay is meaningless unaligned, so it always applies it.
+  const [aligned, setAligned] = useState(false);
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -4926,25 +5040,36 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   });
 
   // The pairs are formed in the order the atoms were clicked: the nth pick on
-  // one structure is matched with the nth on the other, so an unequal count
-  // simply leaves the extra picks unpaired rather than guessing a partner.
-  const [a, b] = shown;
-  const nPairs = shown.length === 2 ? Math.min(pickOf(a).length, pickOf(b).length) : 0;
-  let overlay = null, overlayNote = null;
-  if (shown.length === 2) {
-    if (nPairs >= MIN_ALIGN_PAIRS) {
-      try {
-        overlay = alignXyz(data[b].xyz, pickOf(b).slice(0, nPairs),
-                           data[a].xyz, pickOf(a).slice(0, nPairs));
-      } catch (e) { overlayNote = `The alignment could not be computed: ${e.message}`; }
-    } else {
-      overlayNote = `Shown in their own coordinate frames, which is not an `
-        + `alignment. Click ${MIN_ALIGN_PAIRS - nPairs} more atom`
-        + `${MIN_ALIGN_PAIRS - nPairs === 1 ? "" : "s"} on each structure under `
-        + `"Side by side": three pairs is the fewest that fix an orientation, `
-        + `since one fixes a position and two only an axis.`;
+  // one structure is matched with the nth on the reference, so an unequal
+  // count leaves the extra picks unpaired rather than guessing a partner.
+  // Everything is aligned onto the FIRST structure chosen, which is therefore
+  // the one whose frame the others are read in.
+  const ref = shown[0];
+  const fits = {};
+  const fitNotes = {};
+  shown.slice(1).forEach(smi => {
+    const n = Math.min(pickOf(ref).length, pickOf(smi).length);
+    if (!n) {
+      fitNotes[smi] = "no pairs of atoms picked yet, so this one is in its own "
+        + "frame - click the same atom on it and on the first structure.";
+      return;
     }
-  }
+    try {
+      fits[smi] = alignXyz(data[smi].xyz, pickOf(smi).slice(0, n),
+                           data[ref].xyz, pickOf(ref).slice(0, n));
+    } catch (e) { fitNotes[smi] = `The alignment could not be computed: ${e.message}`; }
+  });
+  const anyFit = Object.keys(fits).length > 0;
+  // The frame each structure is drawn in: aligned when asked for, its own
+  // otherwise. Side by side it is a choice, because re-fitting on every click
+  // would move the structure a chemist is in the middle of picking atoms on.
+  const useFit = smi => (smi !== ref && fits[smi]
+                         && (mode === "overlay" || aligned)) ? fits[smi] : null;
+  const xyzOf = smi => { const f = useFit(smi); return f ? f.xyz : data[smi].xyz; };
+  const geomOf = smi => {
+    const f = useFit(smi);
+    return f ? moveGeometry(data[smi].geometry, f.place) : data[smi].geometry;
+  };
 
   // One scale for both structures, so two molecules side by side are
   // comparable: a per-molecule maximum would colour a flat molecule as
@@ -4985,18 +5110,26 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
         <button className="link" type="button" onClick={onClear}>close</button>
       </div>
 
-      {shown.length === 2 &&
+      {shown.length >= 2 &&
         <div style={{ margin: "6px 0" }}>
           {[["side", "Side by side"], ["overlay", "Overlaid"]].map(([k, label]) =>
             <button type="button" key={k} onClick={() => setMode(k)}
                     className={`tag ${mode === k ? "blue" : ""}`}
                     style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
               {label}</button>)}
+          {mode === "side" &&
+            <button type="button" onClick={() => setAligned(!aligned)}
+                    disabled={!anyFit}
+                    className={`tag ${aligned && anyFit ? "blue" : ""}`}
+                    style={{ cursor: anyFit ? "pointer" : "default", border: 0,
+                             marginLeft: 8, opacity: anyFit ? 1 : 0.5 }}
+                    title={anyFit ? "" : "Pick the same atom on two structures first."}>
+              aligned to {(data[shown[0]] || {}).conformer || "the first"}</button>}
         </div>}
       {shown.length === 1 &&
         <p className="muted" style={{ fontSize: 11 }}>
-          Choose a second molecule in the gallery below to compare two structures,
-          or to overlay them.</p>}
+          Add more molecules from the gallery below - up to {MAX_3D} - to compare
+          them side by side or overlaid.</p>}
 
       {shown.length > 0 &&
         <div style={{ margin: "6px 0" }}>
@@ -5066,48 +5199,75 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
             : null}
         </div>}
 
-      {mode === "overlay" && shown.length === 2
+      {mode === "overlay" && shown.length >= 2
         ? <>
-            <MolCanvas height={320} models={[
-              { xyz: data[a].xyz, colour: OVERLAY_COLOURS[0], opacity: OVERLAY_OPACITY,
-                siteAtom: data[a].site_atom, marks: data[a].site_atoms,
-                geometry: data[a].geometry, picks: pickOf(a).slice(0, nPairs) },
-              // The second structure is drawn in the first's frame once it is
-              // aligned, so its own construction would be drawn on the
-              // unaligned coordinates it no longer has. Only the reference's
-              // is drawn here; both are shown side by side.
-              { xyz: overlay ? overlay.xyz : data[b].xyz, colour: OVERLAY_COLOURS[1],
-                opacity: OVERLAY_OPACITY, siteAtom: data[b].site_atom,
-                picks: pickOf(b).slice(0, nPairs) },
-            ]} show={show} />
+            <MolCanvas height={340} show={show} models={shown.map((smi, i) => ({
+              xyz: xyzOf(smi),
+              colour: OVERLAY_COLOURS[i % OVERLAY_COLOURS.length],
+              opacity: OVERLAY_OPACITY,
+              siteAtom: data[smi].site_atom,
+              // Only the reference's construction is drawn: one set of arrows
+              // is the point of comparison, and six overlaid would be a mess.
+              marks: smi === ref ? data[smi].site_atoms : null,
+              geometry: smi === ref ? data[smi].geometry : null,
+              picks: pickOf(smi).slice(0, (fits[smi] || {}).nPairs
+                                          || pickOf(ref).length),
+            }))} />
             <p className="muted" style={{ fontSize: 11 }}>
-              <span style={{ color: "#2b7bba" }}>&#9632;</span> {data[a].conformer}
-              {" "}&nbsp;
-              <span style={{ color: "#cc7722" }}>&#9632;</span> {data[b].conformer}.
-              {" "}Both drawn translucent so the one behind stays visible.
+              {shown.map((smi, i) =>
+                <span key={smi} style={{ marginRight: 10 }}>
+                  <span style={{ color: "#" + OVERLAY_COLOURS[i % OVERLAY_COLOURS.length].slice(2) }}>
+                    &#9632;</span>{" "}{data[smi].conformer}
+                  {smi === ref ? " (the frame)" : ""}</span>)}
+              {" "}All drawn translucent so the ones behind stay visible, and
+              only the first structure's construction is shown.
               {" "}The reactivity map is not drawn here: the flat colour per
-              molecule is what tells the two apart, and a per-atom colour would
+              molecule is what tells them apart, and a per-atom colour would
               take it away. It is on each structure under "Side by side".
-              {overlay
-                ? ` Aligned on ${nPairs} pairs of atoms, which sit ${num(overlay.rmsd, 3)} \u00c5 apart on average after the fit. That is over the picked atoms alone and says nothing about the rest of the molecule: it falls to zero only where the picked atoms are arranged congruently, so a large value means the atoms were paired with ones that do not correspond.`
-                : ""}
             </p>
-            {overlayNote && <p className="muted" style={{ fontSize: 11 }}>{overlayNote}</p>}
+            {shown.slice(1).map(smi => {
+              const f = fits[smi];
+              return <p key={smi} className="muted" style={{ fontSize: 11 }}>
+                {data[smi].conformer}:{" "}
+                {f
+                  ? <>{f.nPairs} pair{f.nPairs === 1 ? "" : "s"} of atoms, which
+                      fix {f.fixes} The picked atoms sit {num(f.rmsd, 3)} &#8491;
+                      apart on average after the fit - over those atoms alone,
+                      saying nothing about the rest of the molecule, so a large
+                      value means they were paired with atoms that do not
+                      correspond.</>
+                  : fitNotes[smi]}</p>;
+            })}
           </>
         : <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
             {chosen.map(smi => {
               const d = data[smi];
               return (
                 <div key={smi} style={{ flex: "1 1 300px", minWidth: 280 }}>
-                  <div style={{ fontSize: 12 }}><b>{d.conformer || "3D structure"}</b></div>
+                  <div style={{ fontSize: 12 }}>
+                    <b>{d.conformer || "3D structure"}</b>
+                    {shown.length > 1 && smi === ref
+                      ? <span className="muted"> - the frame the others are put in</span>
+                      : null}
+                    {useFit(smi)
+                      ? <span className="muted"> - aligned on {useFit(smi).nPairs}{" "}
+                          pair{useFit(smi).nPairs === 1 ? "" : "s"}</span>
+                      : null}
+                  </div>
                   {d.status === "ok" && d.xyz
                     ? <>
-                        <MolCanvas models={[{ xyz: d.xyz, siteAtom: d.site_atom,
-                                              marks: d.site_atoms, geometry: d.geometry,
+                        <MolCanvas models={[{ xyz: xyzOf(smi), siteAtom: d.site_atom,
+                                              marks: d.site_atoms, geometry: geomOf(smi),
                                               fukui: fukuiFor(smi),
                                               picks: pickOf(smi), pickable: true }]}
                                    show={show}
                                    onPick={(_, ai) => addPick(smi, ai)} />
+                        {useFit(smi) &&
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            Drawn in {(data[ref] || {}).conformer || "the first"}'s
+                            frame: {useFit(smi).fixes} The picked atoms sit{" "}
+                            {num(useFit(smi).rmsd, 3)} &#8491; apart after the fit.
+                          </div>}
                         <div className="muted" style={{ fontSize: 11 }}>
                           Alignment atoms, in the order picked:{" "}
                           {pickOf(smi).length
@@ -5143,8 +5303,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
    because the backend is the only place that knows which branch ran. */
 function DescriptorStructures({ runId, name, candidateId, setError }) {
   const [d, setD] = useState(null);
-  // Up to two molecules at a time, because the question a gallery raises is
-  // "how do these two differ" and one viewer cannot answer it.
+  // Several molecules at a time, up to the number of colours the overlay can
+  // tell apart: the question a gallery raises is "how do these differ", and a
+  // pair is only the smallest version of it.
   const [chosen3D, setChosen3D] = useState([]);
   useEffect(() => {
     let dead = false;
@@ -5258,17 +5419,17 @@ function DescriptorStructures({ runId, name, candidateId, setError }) {
                 {m.site_reason}</div>}
             {canShow3D && m.conformer_key && (() => {
               const on = chosen3D.includes(m.smiles);
-              const full = !on && chosen3D.length >= 2;
+              const full = !on && chosen3D.length >= MAX_3D;
               return <button type="button" className="link"
                              style={{ fontSize: 11, opacity: full ? 0.5 : 1 }}
                              disabled={full}
-                             title={full ? "Two structures are already shown; remove one first." : ""}
+                             title={full ? `${MAX_3D} structures are already shown; remove one first. The overlay tells them apart by colour and there are ${MAX_3D} colours.` : ""}
                              onClick={() => setChosen3D(on
                                ? chosen3D.filter(s => s !== m.smiles)
                                : [...chosen3D, m.smiles])}>
                 {on ? "remove from the 3D view"
-                    : full ? "two already shown"
-                    : chosen3D.length === 1 ? "compare in 3D"
+                    : full ? `${MAX_3D} already shown`
+                    : chosen3D.length >= 1 ? "add to the 3D view"
                     : "show the 3D structure"}</button>;
             })()}
           </div>)}

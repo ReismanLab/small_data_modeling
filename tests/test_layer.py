@@ -6721,6 +6721,60 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_every_coordinate_the_backend_draws_is_moved_when_a_structure_is():
+    """Aligning a structure moves its atoms; everything drawn ON it has to move
+    too or the arrows, the plane and the perpendiculars are left floating beside
+    a molecule that is no longer there. `moveGeometry` in app.jsx transforms the
+    coordinate fields BY NAME - deliberately, since `atoms` is a list of indices
+    and an angle's is three numbers long, so a generic "anything that looks like
+    a point" walk would silently rotate it. Naming them means a new field added
+    here can be forgotten there, which is what this guards.
+    """
+    import re
+    from backend import conformers, names
+    xyz = ("5\nc\nNi 0.0 0.0 0.0\nN 1.9 0.0 0.0\nC 1.9 1.4 0.0\n"
+           "C 0.5 2.0 0.3\nH 3.0 2.0 0.0\n")
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "C2", "index": 3}]
+    fields = set()
+
+    def walk(obj, path=""):
+        """Field names whose value is a point or a list of points."""
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k == "atoms":            # indices, not coordinates
+                    continue
+                if (isinstance(v, (list, tuple)) and len(v) == 3
+                        and all(isinstance(x, (int, float)) for x in v)):
+                    fields.add(k)
+                elif (isinstance(v, (list, tuple)) and v
+                      and all(isinstance(x, (list, tuple)) and len(x) == 3
+                              for x in v)):
+                    fields.add(k)
+                else:
+                    walk(v, k)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                walk(v, path)
+
+    for name, used in (("Bond_Ni_N1_lowE", 2), ("Angle_Ni_N1_C1_lowE", 3),
+                       ("Dihed_Ni_N1_C1_C2_lowE", 4), ("Pyr_N1_lowE", 1),
+                       ("Sterimol_Ni_N1_L_lowE", 2)):
+        m = names.measurement(name)
+        g = conformers._construction(xyz, m, marks[:used])
+        if g:
+            walk(g)
+    assert fields, "no coordinate fields found - the walk is not seeing them"
+
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    body = re.search(r"function moveGeometry\(.*?\n}", src, re.S)
+    assert body, "moveGeometry is gone from app.jsx"
+    missing = sorted(f for f in fields if f not in body.group(0))
+    assert not missing, (
+        f"these coordinate fields are drawn but never moved with the "
+        f"structure: {missing}")
+
+
 def test_both_pyramidalisation_columns_are_reproduced_exactly():
     """The two Pyr columns are different measures and neither is an angle in
     degrees: `Pyr_X` is morfeus' P (the scalar triple product of the three unit
