@@ -8924,5 +8924,61 @@ def test_a_conformer_from_a_pooled_library_is_named_with_its_ensemble():
     assert r["conformer"] == "conf_2", r["conformer"]
 
 
+def test_a_missing_group_map_is_a_capability_note_not_a_provenance_failure():
+    """`check_metadata` flagged a missing `descriptor_groups` beside a missing
+    `level_of_theory`, and the card said of both that "models built on this
+    database will not be fully reproducible". That was true of the second and
+    false of the first: the group map is in no fingerprint, no matrix hash and
+    no number, so a model fitted without it is the same model. It cost one swap
+    source, and not the default one. Every database the app generates - a
+    connected pipeline, a downloaded library - declares no families, so every
+    one of them carried a reproducibility warning it had not earned.
+
+    A declared-but-empty block must read the same as an absent one: the MolSSI
+    download path writes `{"all": []}` and used to pass the check silently while
+    being in exactly the state the check exists to report.
+    """
+    from backend import features
+
+    full = {"name": "x", "version": "1",
+            "computation": {"method": "DFT", "software": "ORCA",
+                            "level_of_theory": "B3LYP"},
+            "provenance": {"computed_by": "me", "computed_on": "2026-01-01"}}
+
+    no_groups = dict(full)
+    assert features.check_metadata(no_groups) == []
+    assert len(features.check_capabilities(no_groups)) == 1
+    assert "descriptor_groups" in features.check_capabilities(no_groups)[0]
+
+    declared_empty = {**full, "descriptor_groups": {"all": [], "_note": "why"}}
+    assert features.check_metadata(declared_empty) == []
+    assert features.check_capabilities(declared_empty) == \
+        features.check_capabilities(no_groups)
+
+    real = {**full, "descriptor_groups": {"steric": ["%Vbur"]}}
+    assert features.check_capabilities(real) == []
+
+    # A real provenance gap is still a provenance gap.
+    thin = {**full, "computation": {"method": "DFT", "software": "ORCA",
+                                    "level_of_theory": ""}}
+    assert any("level_of_theory" in p for p in features.check_metadata(thin))
+
+
+def test_a_connected_pipeline_declares_its_empty_group_map_with_the_reason():
+    """`orca_pipeline.metadata_for` wrote no `descriptor_groups` key at all, so
+    every connected pipeline database reported it missing with no record of why.
+    The spec says which descriptor families to COMPUTE, never which property
+    family a resulting column belongs to, and deriving one from the column names
+    would be a guess presented as metadata - so the block is declared empty with
+    that reason rather than left out.
+    """
+    from backend import orca_pipeline
+    src = Path(orca_pipeline.__file__).read_text(encoding="utf-8")
+    i = src.index("def metadata_for")
+    body = src[i:i + 6000]
+    assert '"descriptor_groups"' in body
+    assert "_matching" in body
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

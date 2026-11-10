@@ -415,6 +415,22 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
                 f"theory and who ran it are not recorded in the spec - fill "
                 f"them in here if the numbers are going into a paper."),
         },
+        # Declared empty, with the reason, rather than left out. The spec names
+        # descriptor FAMILIES to compute (morfeus sterics, charges, redox) but
+        # not which property family each resulting COLUMN belongs to, and
+        # deriving families from the names - `%Vbur_*` steric, `NMR_shift_*`
+        # electronic - would be a guess presented as metadata, and the guess
+        # refinement would then swap within. The same choice, for the same
+        # reason, as `installed_metadata` makes for a downloaded library.
+        "descriptor_groups": {
+            "all": [],
+            "_matching": (
+                "Ungrouped on purpose. The pipeline spec declares which "
+                "descriptor families to COMPUTE but not which property family "
+                "each column belongs to, so no grouping is asserted here. "
+                "Refinement's default swap source does not need one; fill this "
+                "in by hand to enable swapping within a declared family."),
+        },
         "conformer_condensations": conds,
         # The column the condensations and the pruning were computed on. Named
         # here so the geometry scan can recognise this library's own tables:
