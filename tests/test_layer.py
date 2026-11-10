@@ -7187,5 +7187,134 @@ def test_a_models_own_table_carries_raw_descriptors_under_safe_names():
         raise AssertionError("a descriptor missing from the matrix must refuse")
 
 
+def test_a_library_condensed_on_a_non_scf_energy_still_finds_its_geometries():
+    """`_classify` recognised only the usual SCF spellings of the energy column,
+    so a table whose energy is a machine-learned potential's
+    (`uma_energy_hartree`) was not classified at all: the scan then either
+    reported no numbering table found or fell back to ANOTHER library's, and
+    showed that library's geometries. Measured on seven real g-xTB-on-UMA
+    libraries, which all fell back to an unrelated 49-molecule table.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    pd.DataFrame({"path": ["DATA/M/conf_1/"], "xyz_name": ["g"],
+                  "inchi": ["K"], "uma_energy_hartree": [-1.0]}).to_csv(
+        root / "num.csv", index=False, encoding="utf-8")
+
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    meta = {"name": "lib", "version": "1", "computation": {}, "provenance": {},
+            "ligand_column": "SMILES"}
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "d_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+
+    (lib / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert conformers.discover(features.FeatureSet(lib), str(root))["numbering"] is None, \
+        "without the hint the table cannot be recognised - that is the premise"
+
+    meta["conformer_energy_column"] = "uma_energy_hartree"
+    (lib / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    found = conformers.discover(features.FeatureSet(lib), str(root))
+    assert found["ok"] and found["numbering"]["file"] == "num.csv"
+    assert found["numbering"]["energy_column"] == "uma_energy_hartree"
+
+
+def test_coverage_is_counted_over_the_whole_table_not_its_first_rows():
+    """`_keys` stopped after 20,000 rows. A per-conformer table of a large
+    ensemble is longer (34,094 conformers in one real library) and is in folder
+    order, so the molecules late in the alphabet never appeared: the scan said
+    92 of 114 molecules were covered and the panel would have told the chemist
+    that 22 of them have no 3D structure, when every one of them does.
+    """
+    import tempfile
+    from backend import conformers
+    path = Path(tempfile.mkdtemp()) / "big.csv"
+    keys = ["A"] * 20_000 + ["Z"]
+    pd.DataFrame({"inchi": keys}).to_csv(path, index=False, encoding="utf-8")
+    assert conformers._keys(str(path), "inchi") == {"A", "Z"}
+
+
+def test_the_condensations_name_the_energy_they_were_condensed_on():
+    """The generated metadata said `boltz` was "by SCF energy" for every library.
+    A library refined with a machine-learned potential is condensed on that
+    potential's energy, so the sentence described an ensemble that was never
+    ranked that way - and the chemist reads it on the database card.
+    """
+    from backend import orca_pipeline as op
+    said = op.condensation_meanings(["boltz", "lowE", "min"], "uma_energy_hartree")
+    assert "uma_energy_hartree" in said["boltz"] and "SCF" not in said["boltz"]
+    assert "uma_energy_hartree" in said["lowE"]
+    assert "{energy}" not in " ".join(said.values()), "a placeholder reached the card"
+    assert "SCF_energy" in op.condensation_meanings(["boltz"], None)["boltz"]
+
+
+def test_one_of_several_equally_covering_tables_is_this_librarys_own():
+    """A calculation tree can hold several libraries over the SAME ligand set -
+    seven conformer searches plus a pooled one here - so every table covers this
+    library completely and coverage cannot separate them. The tie-break fell to
+    alphabetical order, and six of the seven real libraries were handed another
+    ensemble's tables: a `_min` would then be attributed to a conformer that is
+    not in this ensemble at all.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    rows = {"path": ["DATA/M/conf_1/"], "xyz_name": ["g"], "inchi": ["K"],
+            "SCF_energy": [-1.0]}
+    for stem in ("aaa_other", "lib", "zzz_other"):
+        pd.DataFrame(rows).to_csv(root / f"{stem}_atom_numbering_results.csv",
+                                  index=False, encoding="utf-8")
+
+    d = Path(tempfile.mkdtemp()) / "lib"
+    d.mkdir()
+    (d / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES"}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "x_min": [1.0]}).to_csv(
+        d / "table.csv", index=False, encoding="utf-8")
+
+    found = conformers.discover(features.FeatureSet(d), str(root))
+    assert found["ok"]
+    assert found["numbering"]["file"] == "lib_atom_numbering_results.csv", \
+        f"took another library's table: {found['numbering']['file']}"
+
+
+def test_the_card_says_how_many_conformers_the_descriptors_came_from():
+    """The numbering table is the whole ensemble; the descriptors come from the
+    per-conformer table, which is shorter whenever the run pruned - 4,539
+    geometries against 2,848 described on one real library. The card reported
+    only the first, so a pruned conformer looked like one that could be the
+    answer to "which conformer gave this value" when nothing it holds was ever
+    used.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    rows = [{"path": f"DATA/M/conf_{i}/", "xyz_name": "g.xyz", "inchi": "K",
+             "E": -1.0 - i} for i in range(5)]
+    pd.DataFrame(rows).to_csv(lib / "num.csv", index=False, encoding="utf-8")
+    pd.DataFrame(rows[:2]).assign(x=[1.0, 2.0]).to_csv(
+        lib / "per.csv", index=False, encoding="utf-8")
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES",
+        "conformers": {"root": str(lib), "numbering_table": "num.csv",
+                       "per_conformer_table": "per.csv", "key_column": "inchi",
+                       "library_key_column": "inchi", "path_column": "path",
+                       "geometry_column": "xyz_name", "energy_column": "E",
+                       "atom_index_base": 1}}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "x_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+
+    st = conformers.available(features.FeatureSet(lib))
+    assert st["n_conformers"] == 5 and st["n_conformers_described"] == 2
+    assert "2 of these 5" in st["pruning_note"]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

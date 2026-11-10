@@ -130,9 +130,20 @@ def available(fs) -> dict:
         return {"ok": False, "reason": (
             f"The conformer block of '{fs.key}' names a numbering table that is "
             f"not there ({cfg.get('root')}/{cfg.get('numbering_table')}).")}
+    # The numbering table is the whole ensemble; the per-conformer table is what
+    # the descriptors were actually computed from. They differ whenever the run
+    # pruned (4,539 geometries against 2,848 described on one real library), and
+    # a pruned conformer can never be the answer to "which one gave this value"
+    # although its geometry is right there - so both counts are reported.
+    described = int(len(per)) if per is not None else None
     return {
         "ok": True, "source": where,
         "n_conformers": int(len(num)),
+        "n_conformers_described": described,
+        "pruning_note": None if described is None or described == len(num) else (
+            f"Descriptors were computed from {described:,} of these "
+            f"{len(num):,} conformers; the rest were pruned before extraction, "
+            f"so their geometries open but no condensed value comes from them."),
         "n_molecules": int(num[cfg["key_column"]].nunique()),
         "has_per_conformer_values": per is not None,
         "per_conformer_note": None if per is not None else (
@@ -347,14 +358,22 @@ def _first(cols, names):
     return None
 
 
-def _classify(path: Path) -> dict | None:
-    """What kind of table this is, from its header. None if neither kind."""
+def _classify(path: Path, energy_hint: str | None = None) -> dict | None:
+    """What kind of table this is, from its header. None if neither kind.
+
+    `energy_hint` is the energy column THIS library condensed on, which is not
+    always an SCF energy: a library refined with a machine-learned potential
+    names it something the fixed list below cannot know (`uma_energy_hartree`).
+    Without the hint such a table is not classified at all, and the scan then
+    falls back to another library's table or reports none found - the wrong
+    cause either way.
+    """
     try:
         cols = list(pd.read_csv(path, nrows=0, encoding="utf-8").columns)
     except Exception:                                # noqa: BLE001
         return None
     p = _first(cols, _PATH_COLUMNS)
-    e = _first(cols, _ENERGY_COLUMNS)
+    e = _first(cols, ((energy_hint,) if energy_hint else ()) + _ENERGY_COLUMNS)
     k = _first(cols, _KEY_COLUMNS)
     if not (p and e and k):
         return None
@@ -374,12 +393,24 @@ def _classify(path: Path) -> dict | None:
                     ("numbering" if g else None)}
 
 
-def _keys(path: str, column: str, limit: int = 20000) -> set[str]:
+def _keys(path: str, column: str, chunk: int = 100_000) -> set[str]:
+    """Every identifier in one column, read in chunks.
+
+    It used to stop after 20,000 rows. A per-conformer table of a large ensemble
+    is longer than that (34,094 conformers for one of these libraries), and the
+    molecules are in folder order, so the tail of the alphabet simply never
+    appeared: the scan reported 92 of 114 molecules covered and the panel would
+    have told the chemist that 22 of them have no 3D structure, when every one
+    of them does. One column is cheap to read whole.
+    """
+    out: set[str] = set()
     try:
-        s = pd.read_csv(path, usecols=[column], nrows=limit, encoding="utf-8")
+        for part in pd.read_csv(path, usecols=[column], chunksize=chunk,
+                                encoding="utf-8"):
+            out |= {str(v) for v in part[column].dropna().unique()}
     except Exception:                                # noqa: BLE001
         return set()
-    return {str(v) for v in s[column].dropna().unique()}
+    return out
 
 
 def library_keys(fs) -> tuple[str | None, set[str]]:
@@ -434,8 +465,10 @@ def discover(fs, root: str) -> dict:
             break
     out["n_files_scanned"] = len(files)
 
+    energy_hint = (fs.meta or {}).get("conformer_energy_column") or \
+        ((fs.meta or {}).get("conformer_pruning") or {}).get("energy_column")
     for p in files:
-        info = _classify(p)
+        info = _classify(p, energy_hint)
         if not info or not info["kind"]:
             continue
         shared = _keys(info["path"], info["key_column"]) & lib_keys
@@ -456,9 +489,20 @@ def discover(fs, root: str) -> dict:
     # usable state, and rejecting it would say "none found" about a table that
     # is right there. The per-conformer table is held to both thresholds,
     # because it is what decides which conformer a `_min` came from.
+    # A tree can hold several libraries of the SAME ligand set - seven conformer
+    # searches over one set, plus the pooled one - and then every table covers
+    # this library completely. Coverage cannot separate them, and the old
+    # tie-break fell to `max`'s first maximum, i.e. alphabetical order: six of
+    # seven real libraries were handed another ensemble's tables, which would
+    # attribute a `_min` to a conformer that is not in this ensemble at all.
+    # The library's own key is in its filenames, so prefer a table that names it.
+    def _is_own(c):
+        return fs.key.lower() in Path(c["path"]).name.lower()
+
     def _best(kind):
         hits = [c for c in out["candidates"] if c["kind"] == kind]
-        return max(hits, key=lambda c: (c["coverage"], c["n_columns"])) if hits else None
+        return max(hits, key=lambda c: (_is_own(c), c["coverage"],
+                                        c["n_columns"])) if hits else None
 
     best_num = _best("numbering")
     if best_num and best_num["n_molecules_matched"]:

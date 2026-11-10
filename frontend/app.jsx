@@ -1492,6 +1492,8 @@ function StructureStore({ fs, setError }) {
             {state.has_per_conformer_values
               ? " The conformer behind a min, max or lowest-energy value can be shown."
               : " Lowest-energy conformers only."}
+            {state.pruning_note
+              ? <div style={{ marginTop: 2 }}>{state.pruning_note}</div> : null}
             {state.per_conformer_note
               ? <div style={{ marginTop: 2 }}>{state.per_conformer_note}</div> : null}
           </div>
@@ -4858,6 +4860,7 @@ function DescriptorStructures({ runId, name, candidateId, setError }) {
         ? <p className="muted">
             {conf.n_conformers} conformers over {conf.n_molecules} molecules are
             connected, so the geometry behind each value can be opened.
+            {conf.pruning_note ? ` ${conf.pruning_note}` : ""}
             {conf.per_conformer_note ? ` ${conf.per_conformer_note}` : ""}</p>
         : conf.reason
           ? <p className="muted">{conf.reason}</p>
