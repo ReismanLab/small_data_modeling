@@ -32,9 +32,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import sites
+from . import names, sites
 
 BLOCK = "conformers"
+
+# How many atoms each drawable kind uses. One table, in `names`, so the parser
+# and the drawing cannot disagree about what a kind means.
+ARITY_FOR = names.ARITY
 
 # ORCA's own Boltzmann constant in Hartree/K, matching the aggregation that
 # produced the `_boltz` columns. A second value here would make our weights
@@ -156,17 +160,25 @@ def available(fs) -> dict:
 
 
 def for_descriptor(fs, key_value: str, column: str,
-                   condensation: str | None, site: str | None = None) -> dict:
+                   condensation: str | None, site: str | None = None,
+                   measure: dict | None = None) -> dict:
     """The conformer behind one condensed value of one molecule.
 
     `column` is the descriptor name with its condensation suffix removed - the
     per-conformer table stores exactly those un-suffixed names.
+
+    `measure` is `names.measurement(...)`: which atoms the quantity is measured
+    on and what shape that is. Every one of them is marked, and for the
+    geometric kinds the construction itself is drawn - the line through the two
+    atoms of a distance, the two lines of an angle. `site` alone is kept for
+    callers that know only one atom; `measure` wins where both are given.
     """
     out = {"status": "unavailable", "reason": None, "basis": None,
            "conformer": None, "xyz": None, "energy_hartree": None,
            "relative_energy_kcal": None, "weight": None, "n_conformers": 0,
            "n_for_90_percent": None, "site_atom": None, "is_placeholder": False,
-           "population_note": None}
+           "population_note": None, "site_atoms": [], "geometry": None,
+           "geometry_note": None}
     cfg, _ = source(fs)
     if not cfg:
         out["reason"] = missing_source_note(fs.key)
@@ -272,12 +284,127 @@ def for_descriptor(fs, key_value: str, column: str,
 
     # The numbering table gives the site atom per conformer, which is exact -
     # it is what the descriptor was computed against, not a SMARTS guess.
-    if site and site in g.columns:
+    wanted = list((measure or {}).get("sites") or ([site] if site else []))
+    marks, missing = [], []
+    for label in wanted:
+        if label not in g.columns:
+            missing.append(label)
+            continue
         try:
-            out["site_atom"] = int(row[site]) - int(cfg["atom_index_base"])
+            marks.append({"label": label,
+                          "index": int(row[label]) - int(cfg["atom_index_base"])})
         except (TypeError, ValueError):
-            out["site_atom"] = None
+            missing.append(label)
+    out["site_atoms"] = marks
+    out["site_atom"] = marks[0]["index"] if marks else None
+    if missing:
+        out["geometry_note"] = (
+            "This library's numbering table does not say which atom is "
+            + ", ".join(missing) + ", so "
+            + ("it is" if len(missing) == 1 else "they are") + " not marked.")
+    out["geometry"] = _construction(out["xyz"], measure, marks)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# the construction behind the number
+# --------------------------------------------------------------------------- #
+def _coords(xyz: str) -> list[list[float]]:
+    lines = str(xyz).splitlines()
+    try:
+        n = int(lines[0].split()[0])
+    except (IndexError, ValueError):
+        return []
+    out = []
+    for line in lines[2:2 + n]:
+        f = line.split()
+        if len(f) < 4:
+            return []
+        out.append([float(f[1]), float(f[2]), float(f[3])])
+    return out
+
+
+def _sub(a, b):
+    return [a[i] - b[i] for i in range(3)]
+
+
+def _norm(v):
+    return math.sqrt(sum(x * x for x in v))
+
+
+def _dot(a, b):
+    return sum(a[i] * b[i] for i in range(3))
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]]
+
+
+def _construction(xyz, measure, marks) -> dict | None:
+    """What to draw, and the value the geometry itself gives.
+
+    The value is recomputed from the coordinates rather than taken from the
+    descriptor table, and that is the point of showing it: it is the geometry
+    on screen, so if it disagrees with the condensed value the reader is looking
+    at the wrong conformer. The two agree only for `_lowE`, `_min` and `_max`;
+    a Boltzmann average is not any one structure's number and says so already.
+    """
+    kind = (measure or {}).get("kind")
+    if not kind or kind == "atoms" or not xyz or not marks:
+        return None
+    need = ARITY_FOR.get(kind)
+    if need and len(marks) < need:
+        return None
+    pts = _coords(xyz)
+    used = marks[:need] if need else marks
+    idx = [m["index"] for m in used]
+    labels = [m["label"] for m in used]
+    if any(i < 0 or i >= len(pts) for i in idx):
+        return None
+    p = [pts[i] for i in idx]
+
+    if kind == "sphere":
+        return {"kind": "sphere", "atoms": idx, "labels": labels,
+                "radius": (measure or {}).get("radius"),
+                "value": (measure or {}).get("radius"), "unit": "\u00c5",
+                "text": (f"a sphere of radius "
+                         f"{(measure or {}).get('radius')} \u00c5 on {labels[0]}")}
+    if kind in ("distance", "axis"):
+        d = _norm(_sub(p[1], p[0]))
+        if kind == "axis":
+            return {"kind": "axis", "atoms": idx, "labels": labels,
+                    "value": d, "unit": "\u00c5",
+                    "text": (f"measured along the {labels[0]}\u2192{labels[1]} "
+                             f"axis, which is {d:.3f} \u00c5 long"),
+                    "note": ("The line is the axis the Sterimol quantity is "
+                             "measured along, in the order the descriptor names "
+                             "the two atoms. The number beside it is the length "
+                             "of that axis, not the descriptor's own value.")}
+        return {"kind": "distance", "atoms": idx, "labels": labels,
+                "value": d, "unit": "\u00c5",
+                "text": f"{labels[0]}\u2013{labels[1]} = {d:.3f} \u00c5"}
+    if kind == "angle":
+        u, v = _sub(p[0], p[1]), _sub(p[2], p[1])
+        if not _norm(u) or not _norm(v):
+            return None
+        a = math.degrees(math.acos(max(-1.0, min(1.0, _dot(u, v) / (_norm(u) * _norm(v))))))
+        return {"kind": "angle", "atoms": idx, "labels": labels,
+                "value": a, "unit": "\u00b0",
+                "text": f"{labels[0]}\u2013{labels[1]}\u2013{labels[2]} = {a:.1f}\u00b0"}
+    if kind == "dihedral":
+        b1, b2, b3 = _sub(p[1], p[0]), _sub(p[2], p[1]), _sub(p[3], p[2])
+        n1, n2 = _cross(b1, b2), _cross(b2, b3)
+        if not _norm(n1) or not _norm(n2) or not _norm(b2):
+            return None
+        x = _dot(n1, n2)
+        y = _dot(_cross(n1, n2), [c / _norm(b2) for c in b2])
+        a = math.degrees(math.atan2(y, x))
+        return {"kind": "dihedral", "atoms": idx, "labels": labels,
+                "value": a, "unit": "\u00b0",
+                "text": (f"{labels[0]}\u2013{labels[1]}\u2013{labels[2]}"
+                         f"\u2013{labels[3]} = {a:.1f}\u00b0")}
+    return None
 
 
 @lru_cache(maxsize=16)

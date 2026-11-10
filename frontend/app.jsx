@@ -4517,11 +4517,60 @@ function alignXyz(movText, movIdx, refText, refIdx) {
   };
 }
 
+/* --- drawing the construction behind a number ------------------------------
+
+   Marking the site atom says WHERE a descriptor was measured; it does not say
+   HOW. A distance is a line through two atoms, an angle two lines meeting at
+   the middle one, a dihedral three, a Sterimol quantity an axis, a buried
+   volume a sphere of a stated radius - so the construction is drawn on the
+   geometry, with the value recomputed from the coordinates on screen (backend
+   `conformers._construction`). Every atom the quantity uses is marked and
+   labelled with the library's own name for it, not just the first. */
+
+const SITE_COLOUR = "0xd85436";
+const CONSTRUCTION_COLOUR = "0x1f6fb2";
+
+function xyzCoords(text) {
+  return parseXyz(text).atoms.map(a => ({ x: a.xyz[0], y: a.xyz[1], z: a.xyz[2] }));
+}
+
+function midpoint(a, b) {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}
+
+/* The cylinders, sphere and label of one geometry block, added to the viewer.
+   Shapes belong to the viewer rather than to a model, so they are added where
+   the viewer is built and go with it when it is cleared. */
+function drawConstruction(v, geom, xyz) {
+  if (!geom || !xyz) return;
+  const pts = xyzCoords(xyz);
+  const at = geom.atoms.map(i => pts[i]).filter(Boolean);
+  if (at.length !== geom.atoms.length) return;
+  if (geom.kind === "sphere") {
+    // Wireframe, because a solid sphere of radius 3.5 A hides the molecule it
+    // is measured on - which is the thing being looked at.
+    v.addSphere({ center: at[0], radius: geom.radius || 1,
+                  color: CONSTRUCTION_COLOUR, opacity: 0.25, wireframe: true });
+  } else {
+    for (let i = 0; i + 1 < at.length; i++)
+      v.addCylinder({ start: at[i], end: at[i + 1], radius: 0.05,
+                      color: CONSTRUCTION_COLOUR, dashed: geom.kind === "axis",
+                      fromCap: 1, toCap: 1 });
+  }
+  const anchor = geom.kind === "sphere" ? at[0]
+    : midpoint(at[0], at[at.length - 1]);
+  if (geom.value !== null && geom.value !== undefined)
+    v.addLabel(geom.text, { position: anchor, fontSize: 12, fontColor: "white",
+                            backgroundColor: CONSTRUCTION_COLOUR,
+                            backgroundOpacity: 0.8, inFront: true });
+}
+
 /* One 3Dmol canvas holding one model or two. A model is
-   {xyz, colour, opacity, siteAtom, picks, pickable}; `onPick(modelIndex,
-   atomIndex)` fires on a click when that model is pickable. Atoms are selected
-   on `index` and not `serial`, because 3Dmol numbers an xyz model's atoms from
-   0 and the 1-based serial highlights the atom AFTER the one meant. */
+   {xyz, colour, opacity, siteAtom, marks, geometry, picks, pickable};
+   `onPick(modelIndex, atomIndex)` fires on a click when that model is
+   pickable. Atoms are selected on `index` and not `serial`, because 3Dmol
+   numbers an xyz model's atoms from 0 and the 1-based serial highlights the
+   atom AFTER the one meant. */
 function MolCanvas({ models, height = 250, onPick }) {
   const box = useRef(null);
   const viewer = useRef(null);
@@ -4534,8 +4583,10 @@ function MolCanvas({ models, height = 250, onPick }) {
   // marking decides only which atoms are recoloured. Built as one effect, every
   // click re-ran zoomTo and threw away the rotation the chemist had just set up
   // to see the atom they were aiming at.
-  const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity, !!m.pickable]));
-  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.picks || []]));
+  const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity,
+                                               !!m.pickable, m.geometry || null,
+                                               m.marks || null]));
+  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.marks || [], m.picks || []]));
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -4550,9 +4601,13 @@ function MolCanvas({ models, height = 250, onPick }) {
     // Atoms are selected on `index` and not `serial`: 3Dmol numbers an xyz
     // model's atoms from 0, so the 1-based serial marks the atom AFTER the one
     // meant.
-    if (m.siteAtom !== null && m.siteAtom !== undefined)
-      gm.setStyle({ index: m.siteAtom },
-        { ...base, sphere: { ...base.sphere, scale: 0.42, color: "0xd85436" } });
+    // Every atom the quantity is measured on, not only the first: an angle is
+    // three atoms and marking one of them describes a different descriptor.
+    const sites = (m.marks && m.marks.length)
+      ? m.marks.map(x => x.index)
+      : ((m.siteAtom === null || m.siteAtom === undefined) ? [] : [m.siteAtom]);
+    sites.forEach(ai => gm.setStyle({ index: ai },
+      { ...base, sphere: { ...base.sphere, scale: 0.42, color: SITE_COLOUR } }));
     (m.picks || []).forEach((ai, k) => gm.setStyle({ index: ai },
       { ...base, sphere: { ...base.sphere, scale: 0.5,
                            color: PICK_COLOURS[k % PICK_COLOURS.length] } }));
@@ -4574,6 +4629,16 @@ function MolCanvas({ models, height = 250, onPick }) {
         return gm;
       });
       models.forEach(styleFor);
+      models.forEach(m => {
+        drawConstruction(v, m.geometry, m.xyz);
+        (m.marks || []).forEach(x => {
+          const pt = xyzCoords(m.xyz)[x.index];
+          if (pt) v.addLabel(x.label, { position: pt, fontSize: 11,
+                                        fontColor: "white", inFront: true,
+                                        backgroundColor: SITE_COLOUR,
+                                        backgroundOpacity: 0.85 });
+        });
+      });
       v.zoomTo();
       v.render();
     }).catch(e => setErr(e.message));
@@ -4607,10 +4672,22 @@ function ConformerNote({ d }) {
           ? `, ${num(d.relative_energy_kcal, 2)} kcal/mol above the lowest`
           : ""}
         {d.n_for_90_percent ? `; ${d.n_for_90_percent} of them carry 90%` : ""}.
-        {d.site_atom !== null && d.site_atom !== undefined
-          ? " The site atom is the large red one, taken from the numbering the descriptors were computed against."
+        {(d.site_atoms || []).length
+          ? ` The ${(d.site_atoms || []).length === 1 ? "site atom is the large red one" : "site atoms are the large red ones"}, labelled ${(d.site_atoms || []).map(x => x.label).join(", ")}, taken from the numbering the descriptors were computed against.`
           : ""}
       </p>
+      {d.geometry && <p className="muted" style={{ fontSize: 11 }}>
+        {d.geometry.kind === "sphere"
+          ? <>The blue wireframe is {d.geometry.text} - the sphere the buried
+              volume is the fraction of.</>
+          : <>In blue, how the number is constructed: <b>{d.geometry.text}</b>,
+              recomputed from the coordinates shown rather than read off the
+              table, so a disagreement with the value on the card means this is
+              not the conformer that value came from.</>}
+        {d.geometry.note ? ` ${d.geometry.note}` : ""}
+      </p>}
+      {d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
+        {d.geometry_note}</p>}
       {d.population_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.population_note}</p>}
       {d.is_placeholder && <p className="muted" style={{ fontSize: 11 }}>
@@ -4710,7 +4787,12 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
         ? <>
             <MolCanvas height={320} models={[
               { xyz: data[a].xyz, colour: OVERLAY_COLOURS[0], opacity: OVERLAY_OPACITY,
-                siteAtom: data[a].site_atom, picks: pickOf(a).slice(0, nPairs) },
+                siteAtom: data[a].site_atom, marks: data[a].site_atoms,
+                geometry: data[a].geometry, picks: pickOf(a).slice(0, nPairs) },
+              // The second structure is drawn in the first's frame once it is
+              // aligned, so its own construction would be drawn on the
+              // unaligned coordinates it no longer has. Only the reference's
+              // is drawn here; both are shown side by side.
               { xyz: overlay ? overlay.xyz : data[b].xyz, colour: OVERLAY_COLOURS[1],
                 opacity: OVERLAY_OPACITY, siteAtom: data[b].site_atom,
                 picks: pickOf(b).slice(0, nPairs) },
@@ -4735,6 +4817,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                   {d.status === "ok" && d.xyz
                     ? <>
                         <MolCanvas models={[{ xyz: d.xyz, siteAtom: d.site_atom,
+                                              marks: d.site_atoms, geometry: d.geometry,
                                               picks: pickOf(smi), pickable: true }]}
                                    onPick={(_, ai) => addPick(smi, ai)} />
                         <div className="muted" style={{ fontSize: 11 }}>

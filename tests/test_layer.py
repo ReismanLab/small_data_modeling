@@ -6669,6 +6669,57 @@ def test_a_table_for_another_library_is_not_used_for_this_one():
     assert not found["ok"] and "other molecules" in found["reason"]
 
 
+def test_a_geometric_descriptor_names_every_atom_it_is_measured_on():
+    """`names.axes` takes the FIRST site token and stops, which is right for
+    swap groups and wrong for drawing: an angle marked on one of its three
+    atoms is a picture of a different descriptor. Guards the arity of each kind
+    and the two names that look like something they are not - `B1-B5_angle_...`
+    carries the word angle but is a two-atom Sterimol axis, and `Pyr_angle_C1`
+    names one atom.
+    """
+    from backend import names
+    cases = {
+        "Bond_Ni_N1_min": ("distance", ["Ni", "N1"]),
+        "Angle_N1_Ni_N2_boltz": ("angle", ["N1", "Ni", "N2"]),
+        "Dihed_N1_C1_C2_N2_max": ("dihedral", ["N1", "C1", "C2", "N2"]),
+        "Sterimol_Ni_N1_L_lowE": ("axis", ["Ni", "N1"]),
+        "B1-B5_angle_Ni-N1_min": ("axis", ["Ni", "N1"]),
+        "Pyr_angle_C1_min": ("atoms", ["C1"]),
+        "charge_NBO_C1_min": ("atoms", ["C1"]),
+        "%Vbur_atom_C1_radius_3.5_min": ("sphere", ["C1"]),
+    }
+    for name, (kind, sites) in cases.items():
+        m = names.measurement(name)
+        assert m["kind"] == kind, (name, m)
+        assert m["sites"] == sites, (name, m)
+    assert names.measurement("%Vbur_atom_C1_radius_3.5_min")["radius"] == 3.5
+    # The order is the name's own: reversing it would reverse a Sterimol axis.
+    assert names.measurement("Sterimol_N1_Ni_L_lowE")["sites"] == ["N1", "Ni"]
+
+
+def test_the_construction_is_recomputed_from_the_geometry_on_screen():
+    """The distance, angle and dihedral shown beside the structure are computed
+    from the coordinates being drawn, not read off the descriptor table - which
+    is what makes them a check on the picture rather than a caption for it. On
+    a right angle in a known frame they must come out as the known values.
+    """
+    from backend import conformers
+    xyz = "4\ncomment\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 2.0\n"
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "H1", "index": 3}]
+    d = conformers._construction(xyz, {"kind": "distance"}, marks[:2])
+    assert abs(d["value"] - 1.5) < 1e-9 and d["atoms"] == [0, 1]
+    a = conformers._construction(xyz, {"kind": "angle"}, marks[:3])
+    assert abs(a["value"] - 90.0) < 1e-9
+    t = conformers._construction(xyz, {"kind": "dihedral"}, marks)
+    assert abs(abs(t["value"]) - 90.0) < 1e-9
+    # Nothing to draw between atoms for a charge or a shift, and no invented
+    # line: `atoms` returns no construction at all.
+    assert conformers._construction(xyz, {"kind": "atoms"}, marks[:1]) is None
+    # Too few atoms resolved is not a half-drawn angle.
+    assert conformers._construction(xyz, {"kind": "angle"}, marks[:2]) is None
+
+
 def test_a_database_without_geometries_warns_rather_than_failing():
     """Geometries are optional - most databases are a table and nothing else.
     Their absence must read as "the 3D view is unavailable", not as an error.

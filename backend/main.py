@@ -1355,7 +1355,12 @@ def run_conformer(run_id: str, name: str, smiles: str):
     stem = col
     if ax["condensation"]:
         stem = col.rsplit("_", 1)[0]
-    out = conformers.for_descriptor(fs, key, stem, ax["condensation"], ax["site"])
+    # `axes` knows one site; the drawing needs every atom the quantity is
+    # measured on, which is what `measurement` parses.
+    measure = _names.measurement(col)
+    out = conformers.for_descriptor(fs, key, stem, ax["condensation"],
+                                    ax["site"], measure)
+    out["measurement"] = measure
     out["descriptor"] = name
     out["molecule_key"] = key
     return ok(out)
