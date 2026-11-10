@@ -1,0 +1,98 @@
+{
+  "name": "nih2_crest_ewin18_gxtb_e6_r001",
+  "label": "nih2 crest ewin18 gxtb e6 r001",
+  "version": "20261109",
+  "description": "Produced by the orca_descriptors pipeline from nih2_crest_ewin18_gxtb_e6_r001.yaml; one row per molecule, condensed over its conformers.",
+  "ligand_column": "smiles",
+  "identity_kind": "smiles",
+  "computation": {
+    "method": "DFT",
+    "software": "ORCA",
+    "level_of_theory": "g-xTB single point (the Grimme-group build of xtb 6.7.1, run with --gxtb) on UMA-refined geometries. No geometry optimisation at the g-xTB step: the structure is the one the UMA post-optimisation produced (fairchem UMA, lot uma-conv). Vertical oxidation and reduction single points and condensed Fukui indices on; no frequencies, no NBO, no NMR, no implicit solvent - g-xTB offers none of those. Steric and geometric descriptors are morfeus on the same UMA geometry.",
+    "geometry": "Conformers from CREST (GFN2-xTB), cregen energy window 18 kcal/mol, three replicates pooled, every conformer re-optimised with UMA (lot uma-conv); descriptors on that geometry.",
+    "conformer_protocol": "Condensed with min, max, lowE, boltz at 298.15 K, grouped on inchikey. Conformers within 6.0 kcal/mol of each molecule's lowest conformer on uma_energy_hartree, then de-duplicated at 0.01 A heavy-atom RMSD, keeping the lowest-energy conformer of each group.",
+    "descriptor_engine": "orca_descriptors (desc_utils) + morfeus + DescriPyTor",
+    "conformer_search": "CREST (GFN2-xTB), cregen energy window 18 kcal/mol"
+  },
+  "provenance": {
+    "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
+    "computed_on": "20261109",
+    "source": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_crest_ewin18_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261109_nih2_crest_ewin18_gxtb_e6_r001_pruning.csv."
+  },
+  "descriptor_groups": {
+    "all": [],
+    "_matching": "Ungrouped on purpose. The pipeline spec declares which descriptor families to COMPUTE but not which property family each column belongs to, so no grouping is asserted here. Refinement's default swap source does not need one; fill this in by hand to enable swapping within a declared family."
+  },
+  "conformer_condensations": {
+    "min": "The smallest value this descriptor takes over the conformer ensemble.",
+    "max": "The largest value over the ensemble.",
+    "lowE": "The value in the single lowest-energy conformer on uma_energy_hartree.",
+    "boltz": "Boltzmann-weighted average over the ensemble, weighted by uma_energy_hartree."
+  },
+  "conformer_energy_column": "uma_energy_hartree",
+  "conformer_pruning": {
+    "enabled": true,
+    "energy_column": "uma_energy_hartree",
+    "energy_window_kcal_mol": 6.0,
+    "rmsd_threshold_angstrom": 0.01,
+    "energy_gate_kcal_mol": 0.2
+  },
+  "descriptor_sites": {
+    "atoms": [
+      "H1",
+      "Ni",
+      "H2",
+      "N1",
+      "C1",
+      "C2",
+      "N2"
+    ],
+    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261109_nih2_crest_ewin18_gxtb_e6_r001_atom_numbering_results.csv."
+  },
+  "exclude_columns": [
+    "inchi_folder",
+    "inchikey_folder",
+    "inchi",
+    "inchikey",
+    "smiles_noH",
+    "ligand_class",
+    "ligand_type",
+    "n_conformers",
+    "n_conformers_completed",
+    "n_conformer_folders",
+    "all_conformers_completed",
+    "numbering_status",
+    "numbering_notes",
+    "numbering_backend"
+  ],
+  "structure_column_check": {
+    "checked": 60,
+    "agree": 60,
+    "agreement": 1.0,
+    "ok": true,
+    "column": "smiles",
+    "examples": [],
+    "note": null,
+    "results": [
+      {
+        "checked": 60,
+        "agree": 60,
+        "agreement": 1.0,
+        "ok": true,
+        "column": "smiles",
+        "examples": [],
+        "note": null
+      },
+      {
+        "checked": 60,
+        "agree": 60,
+        "agreement": 1.0,
+        "ok": true,
+        "column": "smiles_noH",
+        "examples": [],
+        "note": null
+      }
+    ]
+  }
+}
