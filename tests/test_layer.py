@@ -8877,5 +8877,52 @@ def test_an_nbo_column_says_what_kinds_of_orbital_it_holds_across_the_library():
     assert lib["sentence"] == ("Across the library, this column is CR (core orbital) "
                                "in 4 of 4 conformers.")
 
+
+def test_a_conformer_from_a_pooled_library_is_named_with_its_ensemble():
+    """Each conformer search numbers its own conformers from 1, so in a library
+    that pools several, `conf_8` names a different structure in every one. The
+    label was the last path segment alone, so the pooled nih2 database reported
+    `conf_8` for a value that came from goat_ewin18 while the crest_default
+    database reported `conf_8` for an unrelated structure - which reads as two
+    searches agreeing. The geometry shown was always right; only the name was
+    ambiguous. A library with ONE ensemble keeps the bare name.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+
+    def build(paths):
+        lib = Path(tempfile.mkdtemp()) / "lib"
+        lib.mkdir()
+        rows = [{"path": p, "xyz_name": "g", "inchi": "K", "E": -1.0 - i}
+                for i, p in enumerate(paths)]
+        pd.DataFrame(rows).to_csv(lib / "num.csv", index=False, encoding="utf-8")
+        for p in paths:
+            d = lib / p
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "g.xyz").write_text("1\n\nH 0 0 0\n", encoding="utf-8")
+        (lib / "metadata.json").write_text(json.dumps({
+            "name": "lib", "version": "1", "computation": {}, "provenance": {},
+            "ligand_column": "SMILES",
+            "conformers": {"root": str(lib), "numbering_table": "num.csv",
+                           "key_column": "inchi", "library_key_column": "inchi",
+                           "path_column": "path", "geometry_column": "xyz_name",
+                           "energy_column": "E", "atom_index_base": 1}}),
+            encoding="utf-8")
+        pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"]}).to_csv(
+            lib / "table.csv", index=False, encoding="utf-8")
+        return features.FeatureSet(lib)
+
+    pooled = build(["DATA/searchA/K/conf_1", "DATA/searchB/K/conf_1"])
+    r = conformers.for_descriptor(pooled, "K", "x", "lowE")
+    assert r["status"] == "ok", r["reason"]
+    assert r["conformer"] == "searchB/conf_1", r["conformer"]
+
+    single = build(["DATA/searchA/K/conf_1", "DATA/searchA/K/conf_2"])
+    r = conformers.for_descriptor(single, "K", "x", "lowE")
+    assert r["status"] == "ok", r["reason"]
+    assert r["conformer"] == "conf_2", r["conformer"]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
