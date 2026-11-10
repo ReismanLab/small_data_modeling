@@ -711,10 +711,25 @@ run flags rather than the condense step.** The engine is g-xTB through `xtb
 `mo.truncated: true` means only that xtb elided the middle of a long printed
 table, not that anything was dropped on our side. The SCF had a wavefunction;
 `options` shows no `--molden`, so it was never written. Enabling orbital
-isosurfaces is therefore a cheap re-run with a molden file kept per conformer,
-not a recomputation and not a re-staging of DFT output. The older
+isosurfaces is therefore a re-run with a wavefunction kept per conformer, not a
+recomputation and not a re-staging of DFT output. The older
 `LNiH2_CEC_doyle_reisman_sigman-orca-15_v2` tree does carry 639 `inp.gbw`
 files, but those are from the GOAT conformer search.
+
+**Whether `--gxtb --molden` works together is still open, and two things about
+it are already known.** The pipeline session tested the flag on this laptop and
+could not settle it: `~/xtb/build/xtb` is 6.7.1 and answers `Unknown option
+'--gxtb'`, so it ran plain GFN2 - the trap `gp.check_is_gxtb` guards, from the
+other side - while `~/.local/bin/gxtb`, which does list `--gxtb ... via the
+tblite library`, segfaults on every invocation there including the no-flag
+control, so it says nothing about the flag either. Only the cluster build that
+actually ran these libraries can answer it, on one conformer. What the GFN2 run
+did establish is worth keeping, because both would bite us later: xtb writes
+**`molden.input`**, not `*.molden` (425 kB, 11,304 lines, `[Molden Format]` on
+the first line), so a glob for `*.molden` finds nothing even when the flag
+works; and `--molden [THRESHOLD]` takes an optional energy threshold on
+virtual-orbital printing, default 2 Eh, which is the dial on the file size the
+~1 GB per library estimate was made without.
 
 **A descriptor can also be drawn, and the site it is measured on cannot be
 inferred** (`sites.py`, `schematics.py`, `descriptor_map.py`,
