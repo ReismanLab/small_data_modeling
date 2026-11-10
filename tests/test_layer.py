@@ -6669,6 +6669,59 @@ def test_a_table_for_another_library_is_not_used_for_this_one():
     assert not found["ok"] and "other molecules" in found["reason"]
 
 
+def test_an_angle_is_unsigned_and_a_dihedral_is_not():
+    """The sign is the whole content of a dihedral - it tells one twist from
+    its mirror image - and a three-atom angle does not have one. Reflecting a
+    molecule must therefore leave the angle alone and flip the dihedral; if
+    both were signed or neither were, one of the two would be wrong.
+    """
+    from backend import conformers
+    xyz = "4\nc\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 2.0\n"
+    mirrored = "4\nc\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 -2.0\n"
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "H1", "index": 3}]
+    ang = [conformers._construction(t, {"kind": "angle"}, marks[:3])
+           for t in (xyz, mirrored)]
+    assert abs(ang[0]["value"] - ang[1]["value"]) < 1e-9
+    assert "unsigned" in ang[0]["sign_note"]
+    dih = [conformers._construction(t, {"kind": "dihedral"}, marks)
+           for t in (xyz, mirrored)]
+    assert dih[0]["value"] == -dih[1]["value"] != 0
+    assert "clockwise" in dih[0]["sign_note"]
+    # The arc is what makes an angle a picture rather than two lines: without
+    # it the reader chooses between the angle and its reflex.
+    assert len(ang[0]["arc"]) > 2
+
+
+def test_the_sterimol_substituent_stops_at_the_base_atom():
+    """B1, B5 and L measure the substituent on ONE side of the axis. These are
+    chelates, so the two arms are joined through the metal AND through the
+    backbone: a walk that merely avoids visiting the base atom first comes back
+    round and measures the whole complex. Cutting the base out of the graph is
+    what keeps L the length of an arm.
+    """
+    from backend import sterimol
+    # A four-membered ring: base - a - b - c - base. Walking from `a` without
+    # cutting `base` reaches every atom; cutting it reaches three.
+    els = ["C", "C", "C", "C"]
+    co = [[0, 0, 0], [1.5, 0, 0], [1.5, 1.5, 0], [0, 1.5, 0]]
+    cov = [0.76] * 4
+    assert sterimol.substituent(co, cov, 0, 1) == [1, 2, 3]
+    # Methyl on a carbon: L reaches past the hydrogens, B1 is never wider than
+    # B5, and the base's own side is not counted.
+    els = ["C", "H", "H", "H", "C"]
+    co = [[0, 0, 0], [0, 1.09, 0], [0.94, -0.54, 0], [-0.94, -0.54, 0],
+          [0, 0, -1.5]]
+    v = sterimol.vectors(els, co, 4, 0)
+    assert v["n_substituent_atoms"] == 4
+    assert v["B1"]["value"] <= v["B5"]["value"]
+    assert 2.5 < v["L"]["value"] < 4.0
+    # The vectors are what the drawing needs; a zero-length one would be drawn
+    # as a dot and is a bug, not a thin substituent.
+    for k in ("L", "B1", "B5"):
+        assert v[k]["value"] > 0 and abs(sum(x * x for x in v[k]["direction"]) - 1) < 1e-9
+
+
 def test_a_geometric_descriptor_names_every_atom_it_is_measured_on():
     """`names.axes` takes the FIRST site token and stops, which is right for
     swap groups and wrong for drawing: an angle marked on one of its three

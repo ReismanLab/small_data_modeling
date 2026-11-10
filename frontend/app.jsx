@@ -4529,6 +4529,10 @@ function alignXyz(movText, movIdx, refText, refIdx) {
 
 const SITE_COLOUR = "0xd85436";
 const CONSTRUCTION_COLOUR = "0x1f6fb2";
+// One colour per Sterimol arrow, because three arrows from nearly the same
+// point are otherwise one shape: L along the axis, B5 the widest reach across
+// it, B1 the narrowest.
+const STERIMOL_COLOURS = { L: "0x2e8b57", B5: "0x7d3c98", B1: "0xb9770e" };
 
 function xyzCoords(text) {
   return parseXyz(text).atoms.map(a => ({ x: a.xyz[0], y: a.xyz[1], z: a.xyz[2] }));
@@ -4557,8 +4561,37 @@ function drawConstruction(v, geom, xyz) {
                       color: CONSTRUCTION_COLOUR, dashed: geom.kind === "axis",
                       fromCap: 1, toCap: 1 });
   }
-  const anchor = geom.kind === "sphere" ? at[0]
-    : midpoint(at[0], at[at.length - 1]);
+  // The arc is the angle itself: without it a three-atom angle is two lines and
+  // the reader has to decide which of the two angles between them is meant.
+  (geom.arc || []).forEach((pt, i, all) => {
+    if (i + 1 >= all.length) return;
+    v.addCylinder({ start: { x: pt[0], y: pt[1], z: pt[2] },
+                    end: { x: all[i + 1][0], y: all[i + 1][1], z: all[i + 1][2] },
+                    radius: 0.03, color: CONSTRUCTION_COLOUR, fromCap: 1, toCap: 1 });
+  });
+  const st = geom.sterimol;
+  if (st && !st.error) ["L", "B5", "B1"].forEach(k => {
+    const r = st[k];
+    if (!r) return;
+    const a = { x: r.from[0], y: r.from[1], z: r.from[2] };
+    const b = { x: r.to[0], y: r.to[1], z: r.to[2] };
+    v.addArrow({ start: a, end: b, radius: 0.07, radiusRatio: 2.2,
+                 color: STERIMOL_COLOURS[k] });
+    v.addLabel(`${k} ${r.value.toFixed(2)} \u00c5`, {
+      position: b, fontSize: 11, fontColor: "white", inFront: true,
+      backgroundColor: STERIMOL_COLOURS[k], backgroundOpacity: 0.85 });
+  });
+  // The label goes where the construction is not: on the midpoint of the arc
+  // for an angle (pushed out past it), on the line for everything else. Put on
+  // the chord instead it lands on top of the arc it is labelling.
+  const arc = geom.arc || [];
+  let anchor;
+  if (geom.kind === "sphere") anchor = at[0];
+  else if (arc.length) {
+    const m = arc[Math.floor(arc.length / 2)], o = at[1];
+    anchor = { x: o.x + 1.6 * (m[0] - o.x), y: o.y + 1.6 * (m[1] - o.y),
+               z: o.z + 1.6 * (m[2] - o.z) };
+  } else anchor = midpoint(at[0], at[at.length - 1]);
   if (geom.value !== null && geom.value !== undefined)
     v.addLabel(geom.text, { position: anchor, fontSize: 12, fontColor: "white",
                             backgroundColor: CONSTRUCTION_COLOUR,
@@ -4685,7 +4718,22 @@ function ConformerNote({ d }) {
               table, so a disagreement with the value on the card means this is
               not the conformer that value came from.</>}
         {d.geometry.note ? ` ${d.geometry.note}` : ""}
+        {d.geometry.sign_note ? ` ${d.geometry.sign_note}` : ""}
       </p>}
+      {d.geometry && d.geometry.sterimol && !d.geometry.sterimol.error &&
+        <p className="muted" style={{ fontSize: 11 }}>
+          <span style={{ color: "#2e8b57" }}>&#9632;</span> L{" "}
+          {num(d.geometry.sterimol.L.value, 2)} &#8491;{" "}
+          <span style={{ color: "#7d3c98" }}>&#9632;</span> B5{" "}
+          {num(d.geometry.sterimol.B5.value, 2)} &#8491;{" "}
+          <span style={{ color: "#b9770e" }}>&#9632;</span> B1{" "}
+          {num(d.geometry.sterimol.B1.value, 2)} &#8491;; the two cross arrows
+          are {num(d.geometry.sterimol.b1_b5_angle, 0)}&#176; apart, over{" "}
+          {d.geometry.sterimol.n_substituent_atoms} substituent atoms
+          ({d.geometry.sterimol.convention}).{" "}
+          <Info title="These arrows are a construction, not the column">
+            <p className="hint">{d.geometry.sterimol.caveat}</p></Info>
+        </p>}
       {d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.geometry_note}</p>}
       {d.population_note && <p className="muted" style={{ fontSize: 11 }}>

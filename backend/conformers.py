@@ -373,14 +373,15 @@ def _construction(xyz, measure, marks) -> dict | None:
     if kind in ("distance", "axis"):
         d = _norm(_sub(p[1], p[0]))
         if kind == "axis":
-            return {"kind": "axis", "atoms": idx, "labels": labels,
-                    "value": d, "unit": "\u00c5",
-                    "text": (f"measured along the {labels[0]}\u2192{labels[1]} "
-                             f"axis, which is {d:.3f} \u00c5 long"),
-                    "note": ("The line is the axis the Sterimol quantity is "
-                             "measured along, in the order the descriptor names "
-                             "the two atoms. The number beside it is the length "
-                             "of that axis, not the descriptor's own value.")}
+            out = {"kind": "axis", "atoms": idx, "labels": labels,
+                   "value": d, "unit": "\u00c5",
+                   "text": (f"measured along the {labels[0]}\u2192{labels[1]} "
+                            f"axis, which is {d:.3f} \u00c5 long"),
+                   "note": ("The dashed line is the axis the Sterimol quantity "
+                            "is measured along, in the order the descriptor "
+                            "names the two atoms.")}
+            out["sterimol"] = _sterimol_vectors(xyz, idx, labels)
+            return out
         return {"kind": "distance", "atoms": idx, "labels": labels,
                 "value": d, "unit": "\u00c5",
                 "text": f"{labels[0]}\u2013{labels[1]} = {d:.3f} \u00c5"}
@@ -391,7 +392,17 @@ def _construction(xyz, measure, marks) -> dict | None:
         a = math.degrees(math.acos(max(-1.0, min(1.0, _dot(u, v) / (_norm(u) * _norm(v))))))
         return {"kind": "angle", "atoms": idx, "labels": labels,
                 "value": a, "unit": "\u00b0",
-                "text": f"{labels[0]}\u2013{labels[1]}\u2013{labels[2]} = {a:.1f}\u00b0"}
+                "text": f"{labels[0]}\u2013{labels[1]}\u2013{labels[2]} = {a:.1f}\u00b0",
+                "arc": _arc(p[1], u, v),
+                # A three-atom angle has no sign and cannot be given one: it is
+                # the angle between two rays, which is the same number whichever
+                # way round they are taken, and there is no third direction to
+                # call positive. Only the dihedral below has a sign.
+                "sign_note": ("A bond angle runs 0-180 degrees and is unsigned: "
+                              "the two lines meeting at "
+                              f"{labels[1]} are rays, and swapping {labels[0]} "
+                              f"and {labels[2]} gives the same angle. The signed "
+                              "one is the dihedral.")}
     if kind == "dihedral":
         b1, b2, b3 = _sub(p[1], p[0]), _sub(p[2], p[1]), _sub(p[3], p[2])
         n1, n2 = _cross(b1, b2), _cross(b2, b3)
@@ -400,10 +411,21 @@ def _construction(xyz, measure, marks) -> dict | None:
         x = _dot(n1, n2)
         y = _dot(_cross(n1, n2), [c / _norm(b2) for c in b2])
         a = math.degrees(math.atan2(y, x))
+        sense = "clockwise" if a >= 0 else "anticlockwise"
         return {"kind": "dihedral", "atoms": idx, "labels": labels,
                 "value": a, "unit": "\u00b0",
                 "text": (f"{labels[0]}\u2013{labels[1]}\u2013{labels[2]}"
-                         f"\u2013{labels[3]} = {a:.1f}\u00b0")}
+                         f"\u2013{labels[3]} = {a:+.1f}\u00b0"),
+                # The sign is the whole content of a dihedral - it is what
+                # distinguishes one enantiomeric twist from the other - so the
+                # convention it is measured under is stated rather than assumed.
+                "sign_note": (
+                    f"Positive is clockwise (IUPAC): looking along "
+                    f"{labels[1]}\u2192{labels[2]}, this one turns {sense} from "
+                    f"{labels[0]} to {labels[3]}, so it is "
+                    f"{'positive' if a >= 0 else 'negative'}. Reversing the "
+                    f"order of the four atoms leaves the sign unchanged; "
+                    f"reflecting the molecule flips it.")}
     return None
 
 
@@ -735,3 +757,94 @@ def save(fs, cfg: dict | None) -> dict:
 def features_reload(fs):
     from . import features
     return features.get_set(fs.key)
+
+
+def _arc(vertex, u, v, n: int = 24, fraction: float = 0.45) -> list[list[float]]:
+    """Points along the arc between two rays, for drawing the angle itself.
+
+    Drawn at a fraction of the shorter ray so it sits inside the angle rather
+    than crossing the bonds. Computed here and not in the browser because it is
+    the same arithmetic as the angle it annotates, and two copies of it could
+    disagree.
+    """
+    lu, lv = _norm(u), _norm(v)
+    if not lu or not lv:
+        return []
+    r = fraction * min(lu, lv)
+    a = [x / lu for x in u]
+    b = [x / lv for x in v]
+    cos = max(-1.0, min(1.0, _dot(a, b)))
+    theta = math.acos(cos)
+    # Gram-Schmidt: the component of b perpendicular to a, which with a spans
+    # the plane the angle lies in.
+    perp = [b[i] - cos * a[i] for i in range(3)]
+    lp = _norm(perp)
+    if not lp:
+        return []
+    perp = [x / lp for x in perp]
+    out = []
+    for k in range(n + 1):
+        t = theta * k / n
+        out.append([vertex[i] + r * (math.cos(t) * a[i] + math.sin(t) * perp[i])
+                    for i in range(3)])
+    return out
+
+
+def _sterimol_vectors(xyz: str, idx: list[int], labels: list[str]) -> dict | None:
+    """L, B1 and B5 as drawable vectors - ours, not the table's.
+
+    `sterimol.py` says why these are recomputed rather than read: the columns
+    carry three numbers and no directions, and the direction is the thing a
+    picture adds. The lengths come back with them so the drawing can be checked
+    against the column, NOT so it can be passed off as it - the radii and the
+    substituent rule differ between the two implementations that wrote these
+    libraries, and the B1 direction differs more than that.
+    """
+    from . import sterimol as _sterimol
+    lines = str(xyz).splitlines()
+    try:
+        n = int(lines[0].split()[0])
+    except (IndexError, ValueError):
+        return None
+    els, co = [], []
+    for line in lines[2:2 + n]:
+        f = line.split()
+        if len(f) < 4:
+            return None
+        els.append(f[0])
+        co.append([float(f[1]), float(f[2]), float(f[3])])
+    try:
+        v = _sterimol.vectors(els, co, idx[0], idx[1])
+    except Exception as exc:                                    # noqa: BLE001
+        return {"error": f"The Sterimol vectors could not be computed: {exc}"}
+    if not v:
+        return None
+
+    def ray(block, start):
+        return {"value": block["value"],
+                "from": list(start),
+                "to": [start[i] + block["value"] * block["direction"][i]
+                       for i in range(3)]}
+
+    return {
+        "L": ray(v["L"], v["origin"]),
+        "B1": ray(v["B1"], v["B1"]["from"]),
+        "B5": ray(v["B5"], v["B5"]["from"]),
+        "b1_b5_angle": v["B1_B5_angle"],
+        "n_substituent_atoms": v["n_substituent_atoms"],
+        "labels": labels,
+        "convention": v["convention"],
+        "caveat": (
+            "These three arrows are recomputed from the geometry on screen so "
+            "that the directions can be seen; the lengths beside them are this "
+            "construction's, not the column's. The libraries connected here "
+            "were written by two different Sterimol implementations - morfeus "
+            "for Sterimol_*_L/Bmin/Bmax, DescriPyTor for L_/B1_/B5_ - which use "
+            "different radii, so expect agreement to a tenth of an angstrom or "
+            "so on L and B5, and a constant offset on L. The B1 DIRECTION "
+            "differs by more: this one is the true narrowest direction over the "
+            "whole plane, while the B1-B5_angle_* column restricts B1 to the "
+            "axes of a scanned frame. On a real conformer the two angles were "
+            "104 and 24 degrees, so read the arrows as the construction and the "
+            "column as the number."),
+    }
