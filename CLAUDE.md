@@ -640,6 +640,82 @@ sphere in `Buried_Sterimol_*`, and the first version said "buried volume" for
 both. A file column, a one-hot indicator or a fingerprint bit gets the honest
 short answer instead of a computation record it does not have.
 
+**The construction behind a geometric descriptor is drawn, and for Sterimol it
+is OURS and does not reproduce the column** (`names.measurement`,
+`conformers._construction`, `sterimol.py`). Every atom the quantity is measured
+on is marked - `names.axes` takes the first site token and stops, which is right
+for swap groups and wrong for drawing, since an angle marked on one of its three
+atoms is a picture of a different descriptor. Distances get a line, angles two
+lines plus the arc of the angle actually measured, dihedrals three lines, a
+buried volume a wireframe sphere of its stated radius. The value shown is
+recomputed from the coordinates on screen, which is the point: on `_lowE`,
+`_min` and `_max` it must equal the column, so a disagreement says the reader is
+on the wrong conformer. Verified against the library's own columns on a real
+g-xTB conformer - 1.9921508 vs 1.992, 81.80019 vs 81.8, 2.50607 vs 2.5.
+
+A **sign** is drawn only where there is one. A three-atom angle is the angle
+between two rays: 0-180, unchanged by swapping the outer atoms, and there is no
+third direction to call positive, so the card says it is unsigned rather than
+inventing a convention. A dihedral has one and it is the chemistry - it is what
+tells a twist from its mirror image - so it is printed with its sign and the
+IUPAC convention it is measured under. The regression test reflects a molecule
+and asserts the angle does not move while the dihedral flips.
+
+**Sterimol is the exception and the discrepancy is expected.** L, B1 and B5 have
+directions that no table carries, so `sterimol.py` recomputes the whole
+construction: the substituent is what stays attached to the second atom once
+the axis bond is **cut** - these are chelates, whose two arms are joined through
+the backbone as well as through the metal, so a walk that merely avoids
+visiting the base atom first comes back round and measures the entire complex -
+then L along the axis, B5 the widest reach across it, B1 the narrowest over a
+scan of the perpendicular plane, with RDKit's own radii. Three implementations,
+one conformer, measured:
+
+| | L | B1 | B5 | B1-B5 angle |
+|---|---|---|---|---|
+| ours (drawn) | 7.46 | 2.62 | 7.04 | 104° |
+| morfeus (`Sterimol_*_L/Bmin/Bmax`) | 7.83 | 2.56 | 6.94 | - |
+| DescriPyTor (`L_`/`B1_`/`B5_`/`B1-B5_angle_`) | 7.31 | 2.44 | 6.84 | 24° |
+
+So **L differs by a constant offset** (a Verloop origin convention) and B1/B5 by
+the radii convention, both of which are small and harmless. **The B1-B5 angle
+differs by a lot and that is not a bug**: DescriPyTor restricts B1 to the four
+axes of a scanned frame (`sterimol_standalone.py`, `b1_coords` is one of
+`(max_x,0)`, `(min_x,0)`, `(0,max_y)`, `(0,min_y)`) while ours takes the true
+minimum over the plane. The arrows are therefore captioned as a construction
+and the column as the number, and the caveat is served from the payload so the
+interface cannot restate it differently. `morfeus` is **not** a dependency -
+installing it was refused in this environment - but it is the one change that
+would make the drawn numbers reproduce the `Sterimol_*` columns exactly, since
+it is the code that wrote them.
+
+**The reactivity map is the charge-difference Fukui, because that is what the
+columns are** (`fukui.py`, in the conformer payload). `orca_condensed.json`
+holds two: xtb's own `--vfukui` output under `gxtb.fukui`, and the differences
+of Mulliken charges over the neutral, cation and anion states it also stores.
+They are not the same number - the metal came out 0.276 against 0.315 on a real
+conformer - and the library's `fplus_/fminus_/fzero_mulliken_*` columns are the
+**second**, checked on seven labelled sites of one conformer where all seven
+match to three decimals. So the map draws that one and carries xtb's under
+`alternative`, named. It is drawn as coloured atoms and never as a surface: a
+condensed Fukui index is one number per atom, and there is no density in the
+file to make an isosurface from. The scale is diverging, symmetric about zero
+(the sign is the chemistry) and shared across both structures on screen. Note
+the metal usually dominates it: `f0` on Ni was 0.315 against 0.05 or less for
+most of the ligand.
+
+**There is no wavefunction for the eight g-xTB libraries, and the cause is the
+run flags rather than the condense step.** The engine is g-xTB through `xtb
+6.7.1` (~0.5 s per state), the conformer folder holds four small files, and
+`gxtb_parse.orbitals` reads the orbital table **out of stdout** - so
+`mo.truncated: true` means only that xtb elided the middle of a long printed
+table, not that anything was dropped on our side. The SCF had a wavefunction;
+`options` shows no `--molden`, so it was never written. Enabling orbital
+isosurfaces is therefore a cheap re-run with a molden file kept per conformer,
+not a recomputation and not a re-staging of DFT output. The older
+`LNiH2_CEC_doyle_reisman_sigman-orca-15_v2` tree does carry 639 `inp.gbw`
+files, but those are from the GOAT conformer search.
+
 **A descriptor can also be drawn, and the site it is measured on cannot be
 inferred** (`sites.py`, `schematics.py`, `descriptor_map.py`,
 `GET /api/runs/{id}/descriptor-map`). The click on a descriptor now opens two

@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import fukui as _fukui
 from . import names, sites
 
 BLOCK = "conformers"
@@ -178,6 +179,7 @@ def for_descriptor(fs, key_value: str, column: str,
            "relative_energy_kcal": None, "weight": None, "n_conformers": 0,
            "n_for_90_percent": None, "site_atom": None, "is_placeholder": False,
            "population_note": None, "site_atoms": [], "geometry": None,
+           "folder": None, "fukui": None,
            "geometry_note": None}
     cfg, _ = source(fs)
     if not cfg:
@@ -281,6 +283,13 @@ def for_descriptor(fs, key_value: str, column: str,
             f"({geo})."))
         return out
     out["xyz"] = geo.read_text(encoding="utf-8")
+    # The reactivity map of the SAME conformer, from the calculation that is
+    # already open beside it. Read here rather than behind a route of its own
+    # because it is one small file in the folder the geometry just came from,
+    # and a second round trip would let the two drift apart - a Fukui map drawn
+    # on a different conformer from the structure under it would be invisible.
+    out["folder"] = str(row[cfg["path_column"]]).strip("/")
+    out["fukui"] = _fukui.read(geo.parent)
 
     # The numbering table gives the site atom per conformer, which is exact -
     # it is what the descriptor was computed against, not a SMARTS guess.
@@ -375,6 +384,9 @@ def _construction(xyz, measure, marks) -> dict | None:
         if kind == "axis":
             out = {"kind": "axis", "atoms": idx, "labels": labels,
                    "value": d, "unit": "\u00c5",
+                   # Short, because it is drawn ON the picture next to three
+                   # arrow labels; the sentence goes in the prose below it.
+                   "label": f"{labels[0]}\u2192{labels[1]} axis",
                    "text": (f"measured along the {labels[0]}\u2192{labels[1]} "
                             f"axis, which is {d:.3f} \u00c5 long"),
                    "note": ("The dashed line is the axis the Sterimol quantity "

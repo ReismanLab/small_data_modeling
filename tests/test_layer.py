@@ -6669,6 +6669,58 @@ def test_a_table_for_another_library_is_not_used_for_this_one():
     assert not found["ok"] and "other molecules" in found["reason"]
 
 
+def test_the_fukui_map_is_the_definition_the_columns_use():
+    """The conformer file holds TWO Fukui estimates - xtb's own `--vfukui`
+    numbers and the differences of the Mulliken charges it also stores - and
+    they disagree by a few hundredths. The library's own fzero_mulliken_*
+    columns are the charge differences, so that is what may be drawn beside
+    them; drawing the other would put one quantity under a picture of another.
+    Also guards the direction of the redox states: `oxidation` is the cation,
+    so mixing them up would swap f+ with f-.
+    """
+    import json
+    import tempfile
+    from backend import fukui
+    folder = Path(tempfile.mkdtemp())
+    (folder / fukui.FILENAME).write_text(json.dumps({
+        "molecule": {"atoms": [{"atom": "Ni"}, {"atom": "N"}]},
+        "states": {
+            "singlepoint": {"charges": {"mulliken": [0.50, -0.30]}},
+            "oxidation": {"charges": {"mulliken": [0.80, -0.20]}},
+            "reduction": {"charges": {"mulliken": [0.10, -0.45]}}},
+        "gxtb": {"fukui": [{"f_plus": 9.0, "f_minus": 9.0, "f_zero": 9.0},
+                           {"f_plus": 9.0, "f_minus": 9.0, "f_zero": 9.0}]},
+    }), encoding="utf-8")
+    d = fukui.read(folder)
+    assert d["ok"] and d["elements"] == ["Ni", "N"]
+    assert abs(d["f_plus"][0] - 0.40) < 1e-12      # q(neutral) - q(anion)
+    assert abs(d["f_minus"][0] - 0.30) < 1e-12     # q(cation) - q(neutral)
+    assert abs(d["f_zero"][0] - 0.35) < 1e-12
+    # xtb's own numbers are kept, apart and named - never averaged in.
+    assert d["alternative"]["f_zero"][0] == 9.0
+    assert 9.0 not in d["f_zero"]
+
+
+def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
+    """Half a tree is an ordinary state. Without the cation and anion there is
+    no Fukui index to form, and that must read as "not available, because",
+    leaving the rest of the 3D view working.
+    """
+    import json
+    import tempfile
+    from backend import fukui
+    folder = Path(tempfile.mkdtemp())
+    (folder / fukui.FILENAME).write_text(json.dumps({
+        "molecule": {"atoms": [{"atom": "C"}]},
+        "states": {"singlepoint": {"charges": {"mulliken": [0.1]}}}}),
+        encoding="utf-8")
+    d = fukui.read(folder)
+    assert d["ok"] is False
+    assert "oxidation" in d["reason"] and "reduction" in d["reason"]
+    assert fukui.read(Path(tempfile.mkdtemp()))["reason"].endswith(
+        "cannot be read.")
+
+
 def test_an_angle_is_unsigned_and_a_dihedral_is_not():
     """The sign is the whole content of a dihedral - it tells one twist from
     its mirror image - and a three-atom angle does not have one. Reflecting a

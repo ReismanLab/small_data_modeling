@@ -4534,6 +4534,30 @@ const CONSTRUCTION_COLOUR = "0x1f6fb2";
 // it, B1 the narrowest.
 const STERIMOL_COLOURS = { L: "0x2e8b57", B5: "0x7d3c98", B1: "0xb9770e" };
 
+/* --- the reactivity map ----------------------------------------------------
+
+   A condensed Fukui index is ONE NUMBER PER ATOM, so it is drawn as a coloured
+   atom and never as a surface: a smooth isosurface would claim a resolution
+   the number does not have, and there is no density in the file to make one
+   from. The scale is diverging and symmetric about zero - white is zero, and
+   the two signs are different colours - because the sign is the chemistry: a
+   positive f+ is where the molecule accepts an electron and a negative value
+   is the opposite behaviour, not merely a smaller one. Symmetric so that the
+   colour of a value does not depend on how extreme the other end happens to
+   be on this particular molecule. */
+const FUKUI_KINDS = [["f_zero", "f\u2070"], ["f_plus", "f\u207a"], ["f_minus", "f\u207b"]];
+
+function fukuiColour(v, vmax) {
+  if (v === null || v === undefined || !vmax) return "0xcccccc";
+  const t = Math.max(-1, Math.min(1, v / vmax));
+  // white -> red for positive, white -> blue for negative.
+  const mix = (a, b) => Math.round(a + (b - a) * Math.abs(t));
+  const [r, g, bl] = t >= 0
+    ? [255, mix(255, 60), mix(255, 40)]
+    : [mix(255, 40), mix(255, 90), 255];
+  return "0x" + [r, g, bl].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
 function xyzCoords(text) {
   return parseXyz(text).atoms.map(a => ({ x: a.xyz[0], y: a.xyz[1], z: a.xyz[2] }));
 }
@@ -4593,7 +4617,7 @@ function drawConstruction(v, geom, xyz) {
                z: o.z + 1.6 * (m[2] - o.z) };
   } else anchor = midpoint(at[0], at[at.length - 1]);
   if (geom.value !== null && geom.value !== undefined)
-    v.addLabel(geom.text, { position: anchor, fontSize: 12, fontColor: "white",
+    v.addLabel(geom.label || geom.text, { position: anchor, fontSize: 12, fontColor: "white",
                             backgroundColor: CONSTRUCTION_COLOUR,
                             backgroundOpacity: 0.8, inFront: true });
 }
@@ -4619,7 +4643,8 @@ function MolCanvas({ models, height = 250, onPick }) {
   const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity,
                                                !!m.pickable, m.geometry || null,
                                                m.marks || null]));
-  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.marks || [], m.picks || []]));
+  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.marks || [],
+                                               m.picks || [], m.fukui || null]));
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -4634,6 +4659,12 @@ function MolCanvas({ models, height = 250, onPick }) {
     // Atoms are selected on `index` and not `serial`: 3Dmol numbers an xyz
     // model's atoms from 0, so the 1-based serial marks the atom AFTER the one
     // meant.
+    // The reactivity map colours EVERY atom, so it goes on before the site
+    // marking: the site is still the thing the descriptor names and must stay
+    // the largest sphere on the picture.
+    if (m.fukui) m.fukui.values.forEach((v, ai) => gm.setStyle({ index: ai },
+      { ...base, sphere: { ...base.sphere, scale: 0.3,
+                           color: fukuiColour(v, m.fukui.max) } }));
     // Every atom the quantity is measured on, not only the first: an angle is
     // three atoms and marking one of them describes a different descriptor.
     const sites = (m.marks && m.marks.length)
@@ -4752,6 +4783,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const [data, setData] = useState({});
   const [mode, setMode] = useState("side");
   const [picks, setPicks] = useState({});
+  // Off by default: the map recolours every atom, so leaving it on would hide
+  // the element colouring a chemist reads the structure by.
+  const [fukuiKind, setFukuiKind] = useState(null);
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -4798,6 +4832,25 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     }
   }
 
+  // One scale for both structures, so two molecules side by side are
+  // comparable: a per-molecule maximum would colour a flat molecule as
+  // strongly as a reactive one.
+  const fukuiMax = (() => {
+    if (!fukuiKind) return 0;
+    let m = 0;
+    shown.forEach(smi => ((data[smi].fukui || {})[fukuiKind] || [])
+      .forEach(v => { if (Math.abs(v) > m) m = Math.abs(v); }));
+    return m;
+  })();
+  const fukuiFor = smi => {
+    const f = data[smi] && data[smi].fukui;
+    if (!fukuiKind || !f || !f.ok || !fukuiMax) return null;
+    return { values: f[fukuiKind], max: fukuiMax, kind: fukuiKind };
+  };
+  const anyFukui = shown.some(smi => (data[smi].fukui || {}).ok);
+  const fukuiReason = shown.map(smi => (data[smi].fukui || {}).reason)
+    .find(Boolean);
+
   const atomLabel = (smi, ai) => {
     const at = parseXyz(data[smi].xyz).atoms[ai];
     return at ? `${at.el}${ai + 1}` : `#${ai + 1}`;
@@ -4831,6 +4884,45 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
           Choose a second molecule in the gallery below to compare two structures,
           or to overlay them.</p>}
 
+      {(anyFukui || fukuiReason) &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Colour by reactivity:</span>
+          {[["", "off"]].concat(FUKUI_KINDS).map(([k, label]) =>
+            <button type="button" key={k || "off"} disabled={!anyFukui && !!k}
+                    onClick={() => setFukuiKind(k || null)}
+                    className={`tag ${(fukuiKind || "") === k ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              {label}</button>)}
+          <Info title="Condensed Fukui indices">
+            <p className="hint">
+              Where the molecule reacts, one number per atom:
+              f&#8314; where it accepts an electron (the electrophilic site),
+              f&#8315; where it gives one up (the nucleophilic site),
+              f&#8304; their mean (the radical site).
+              {anyFukui ? ` ${(data[shown[0]].fukui || {}).definition}` : ""}
+              {" "}They are drawn as coloured atoms and not as a surface,
+              because a condensed index is a per-atom number: an isosurface
+              would show a resolution the data does not have. The scale is
+              symmetric about zero and shared by both structures, so a colour
+              means the same thing on each.
+              {anyFukui && (data[shown[0]].fukui || {}).alternative
+                ? ` ${(data[shown[0]].fukui || {}).alternative.note}` : ""}
+            </p></Info>
+          {fukuiKind && fukuiMax
+            ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                <span style={{ display: "inline-block", width: 120, height: 10,
+                               verticalAlign: "middle", marginRight: 6,
+                               background: "linear-gradient(to right, #285afa, #fff, #e63c28)",
+                               border: "1px solid #ddd" }} />
+                {num(-fukuiMax, 3)} &#8230; 0 &#8230; {num(fukuiMax, 3)} e,
+                over every atom of {shown.length === 1 ? "this structure" : "both structures"}.
+              </div>
+            : null}
+          {!anyFukui && fukuiReason
+            ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{fukuiReason}</div>
+            : null}
+        </div>}
+
       {mode === "overlay" && shown.length === 2
         ? <>
             <MolCanvas height={320} models={[
@@ -4850,6 +4942,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               {" "}&nbsp;
               <span style={{ color: "#cc7722" }}>&#9632;</span> {data[b].conformer}.
               {" "}Both drawn translucent so the one behind stays visible.
+              {" "}The reactivity map is not drawn here: the flat colour per
+              molecule is what tells the two apart, and a per-atom colour would
+              take it away. It is on each structure under "Side by side".
               {overlay
                 ? ` Aligned on ${nPairs} pairs of atoms, which sit ${num(overlay.rmsd, 3)} \u00c5 apart on average after the fit. That is over the picked atoms alone and says nothing about the rest of the molecule: it falls to zero only where the picked atoms are arranged congruently, so a large value means the atoms were paired with ones that do not correspond.`
                 : ""}
@@ -4866,6 +4961,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                     ? <>
                         <MolCanvas models={[{ xyz: d.xyz, siteAtom: d.site_atom,
                                               marks: d.site_atoms, geometry: d.geometry,
+                                              fukui: fukuiFor(smi),
                                               picks: pickOf(smi), pickable: true }]}
                                    onPick={(_, ai) => addPick(smi, ai)} />
                         <div className="muted" style={{ fontSize: 11 }}>
