@@ -1,5 +1,5 @@
 /* Ligand correlation workbench - single-file interface, no build step. */
-const { useState, useEffect, useRef, useCallback } = React;
+const { useState, useEffect, useRef, useCallback, useContext } = React;
 
 /* ------------------------------------------------------------------ api --- */
 async function api(path, opts = {}) {
@@ -259,8 +259,15 @@ function Err({ e, onClose }) {
    visible; the children are the reasons, shown only when asked. The cards had
    grown a paragraph each, and a chemist scanning for the control did not need
    the rationale in front of it every time. */
+/* True while a page is being laid out for print. An explanation nobody expanded
+   is still part of the record, so printing opens every one of them: a PDF whose
+   caveats are hidden behind a control that no longer exists would state the
+   numbers without the reasons they are qualified. */
+const PrintContext = React.createContext(false);
+
 function Info({ lead, title, level: Heading = "h3", children, open: startOpen = false }) {
-  const [open, setOpen] = useState(startOpen);
+  const [open_, setOpen] = useState(startOpen);
+  const open = open_ || useContext(PrintContext);
   const btn = <button type="button" className={`info-btn ${open ? "on" : ""}`}
                       title={open ? "Hide the explanation" : "Why, and what to watch for"}
                       aria-label="More information" onClick={() => setOpen(!open)}>i</button>;
@@ -3479,9 +3486,20 @@ function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
   const q = new URLSearchParams({ kind });
   if (candidateId) q.set("candidate_id", candidateId);
   if (workflowId) q.set("workflow_id", workflowId);
+  // A plot the run cannot draw - `refinement_trials` where no swap was ever
+  // tried, for instance - answers with a 500, and the browser's broken-image
+  // icon says nothing about why. Say which plot and that the model is fine.
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [runId, kind, candidateId, workflowId]);
+  if (failed) return (
+    <p className="hint" style={{ marginTop: 10 }}>
+      No <b>{(PLOT_KINDS.find(p => p[0] === kind) || [, kind])[1]}</b> plot for
+      this model - there was nothing for it to draw.</p>
+  );
   return (
     <div style={{ marginTop: 10 }}>
-      <img className="plot" alt={kind} src={`/api/runs/${runId}/plot?${q.toString()}`} />
+      <img className="plot" alt={kind} onError={() => setFailed(true)}
+           src={`/api/runs/${runId}/plot?${q.toString()}`} />
       {caption && <div className="muted" style={{ marginTop: 4 }}>{caption}</div>}
     </div>
   );
@@ -3541,7 +3559,11 @@ function CobraPanel({ c, runId, candidateId }) {
   const ys = c.y_scrambling || {};
   const l = c.leave_one_out || {};
   const pcs = c.pcs || {};
-  const [radar, setRadar] = useState(false);
+  // Hidden behind a toggle on screen; always drawn on paper, where there is no
+  // toggle to press and the twelve metrics are the point of the section.
+  const [radar_, setRadar] = useState(false);
+  const printing = useContext(PrintContext);
+  const radar = radar_ || printing;
   const n_have = COBRA_METRICS.filter(([k]) =>
     pcs[k] !== null && pcs[k] !== undefined).length;
 
@@ -3582,9 +3604,9 @@ function CobraPanel({ c, runId, candidateId }) {
         </table>
       </div>
 
-      {runId && candidateId && <div className="row" style={{ marginTop: 10 }}>
-        <button className="ghost" onClick={() => setRadar(!radar)}>
-          {radar ? "Hide the radar" : "Show COBRA's radar"}</button>
+      {runId && candidateId && <div className="row noprint" style={{ marginTop: 10 }}>
+        <button className="ghost" onClick={() => setRadar(!radar_)}>
+          {radar_ ? "Hide the radar" : "Show COBRA's radar"}</button>
       </div>}
       {radar && runId && candidateId && <>
         <PlotBox runId={runId} kind="cobra_radar" candidateId={candidateId} />
@@ -4906,6 +4928,73 @@ function DescriptorView({ runId, name, candidateId, setError, onClose }) {
   );
 }
 
+// The settings the estimator itself was given, which until now appeared only
+// inside the equation caption - so a model family with no equation (kNN, a
+// tree, a Gaussian process) showed its hyperparameters nowhere on this card.
+function ModelSettings({ model, metric }) {
+  const chosen = Object.entries(model.hyperparameters || {});
+  const also = model.hyperparameters_also_tried || [];
+  return (
+    <>
+      <Info title="Settings" level="h3"
+            lead={chosen.length
+              ? `${chosen.length} setting(s) on the estimator itself.`
+              : null}>
+        <p>These are the estimator&rsquo;s own hyperparameters, not the
+          descriptors and not the workflow. They are not tuned in an inner loop:
+          the whole grid is scored and then ranked by the same cross-validated
+          figure it reports, so the winning setting carries a winner&rsquo;s
+          curse. Judge the model on the hold-out and the p-value, and treat a
+          grid whose members score far apart as a sign the setting matters more
+          than the chemistry.</p>
+        <p>Scaling is not one of these. It belongs to the preprocessing recipe
+          and is fitted inside each fold; a model that needs it cannot be run
+          with the &ldquo;no preprocessing&rdquo; recipe at all.</p>
+      </Info>
+      {chosen.length > 0
+        ? <table className="grid"><tbody>
+            {chosen.map(([k, v]) => <tr key={k}>
+              <td>{k}</td><td><b>{String(v)}</b></td></tr>)}
+          </tbody></table>
+        : <p className="muted">None - {model.model_label} is fitted directly, so
+          nothing here was tuned and nothing could have been chosen
+          differently.</p>}
+      {also.length > 0 && <>
+        <p className="hint">The rest of the grid: same family and the same
+          descriptors, other settings, each scored and folded into this one.</p>
+        <table className="grid">
+          <thead><tr><th>settings</th><th>CV R&sup2;</th>
+            <th title="Negative means this setting scored worse than the one kept.">
+              against the one kept</th></tr></thead>
+          <tbody>{also.map((h, i) => {
+            const d = (h.cv_r2 !== undefined && h.cv_r2 !== null
+                       && model.cv_r2 !== undefined && model.cv_r2 !== null)
+              ? h.cv_r2 - model.cv_r2 : null;
+            return <tr key={i}>
+              <td>{Object.entries(h.hyperparameters || {})
+                     .map(([k, v]) => `${k}=${v}`).join(", ") || "defaults"}</td>
+              <td>{h.cv_r2 !== undefined && h.cv_r2 !== null
+                     ? num(h.cv_r2, 3) : <span className="muted">unscored</span>}</td>
+              <td className="muted">{d === null ? "-"
+                : `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(3)}`}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+        <p className="hint">Ranked on {metric}; the CV R&sup2; is shown beside it
+          because that is the figure the rest of this card reports.</p>
+      </>}
+    </>
+  );
+}
+
+const PLOT_KINDS = [
+  ["parity", "predicted vs measured"],
+  ["residuals", "residuals"],
+  ["permutation_null", "y-randomisation"],
+  ["descriptor_correlation", "descriptor correlation"],
+  ["refinement_trials", "descriptor swaps"],
+];
+
 function ModelCard({ res, model, runId, onSaved, setError, startOpen,
                     onRefresh }) {
   // Closed unless the page is about this one model: the detail of the
@@ -4914,6 +5003,7 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
   const [open, setOpen] = useState(!!startOpen);
   const [plot, setPlot] = useState("parity");
   const [interactive, setInteractive] = useState(false);
+  const printing = useContext(PrintContext);
   // Pre-filled, not forced: the placeholder used to be an example nobody could
   // act on, so every saved model was called whatever was quickest to type.
   const suggested = defaultModelName(res, model);
@@ -4973,13 +5063,20 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
 
       {open && <>
         <h3>Look at it</h3>
+        {/* On screen one plot at a time, chosen; on paper all of them, because a
+            PDF cannot be re-pointed at the others later. The interactive parity
+            plot is a canvas and prints unreliably, so print takes the static
+            one the run already wrote. */}
+        {printing
+          ? PLOT_KINDS.map(([k, label]) => <div key={k} className="printplot">
+              <p className="hint">{label}</p>
+              <PlotBox runId={runId} kind={k} candidateId={model.candidate_id} />
+            </div>)
+          : <>
         <div className="row">
           <select value={plot} onChange={e => setPlot(e.target.value)}>
-            <option value="parity">predicted vs measured</option>
-            <option value="residuals">residuals</option>
-            <option value="permutation_null">y-randomisation</option>
-            <option value="descriptor_correlation">descriptor correlation</option>
-            <option value="refinement_trials">descriptor swaps</option>
+            {PLOT_KINDS.map(([k, label]) =>
+              <option key={k} value={k}>{label}</option>)}
           </select>
           {plot === "parity" &&
             <Pick on={interactive} onClick={() => setInteractive(!interactive)}
@@ -4991,6 +5088,7 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
           ? <BokehBox path={`/api/runs/${runId}/interactive?candidate_id=${model.candidate_id}`}
               caption="Hover for the molecule and its structure; the legend toggles each set." />
           : <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />}
+        </>}
 
         <div className="metrics">
           {/* Lead with the honest number. Where descriptor swapping fired, the
@@ -5124,13 +5222,6 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
         {desc && <DescriptorView runId={runId} name={desc} setError={setError}
                                  candidateId={model.candidate_id}
                                  onClose={() => setDesc(null)} />}
-        {(model.hyperparameters_also_tried || []).length > 0 && <p className="muted">
-          Same family and descriptors, other settings, folded into this one:{" "}
-          {model.hyperparameters_also_tried.map((h, i) => <span key={i}>
-            {i > 0 && "; "}{Object.entries(h.hyperparameters || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "defaults"}
-            {" "}({h.cv_r2 !== undefined && h.cv_r2 !== null ? `CV R2 ${num(h.cv_r2, 3)}` : "unscored"})
-          </span>)}.
-        </p>}
         {sel && sel.warning && <div className="issue warning">
           <b>Not the descriptor list you ticked.</b>
           <div className="fix">{sel.warning}</div>
@@ -5146,6 +5237,8 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
         {model.importances && <pre className="eq">{Object.entries(model.importances)
           .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
           .join("\n")}</pre>}
+
+        <ModelSettings model={model} metric={res.metric_label || res.metric} />
 
         <h3>Checks</h3>
         {v.checks.map((c, i) => (
@@ -5215,6 +5308,21 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
 
         <AlternativesPanel runId={runId} model={model} setError={setError}
                            onRefresh={onRefresh} />
+
+        <h3>Take it elsewhere</h3>
+        <div className="row">
+          <a className="link"
+             href={`/api/runs/${runId}/model-table?candidate_id=${model.candidate_id}`}>
+            download this model's table (CSV)</a>
+        </div>
+        <p className="muted">One row per modelled row: a name, the SMILES, the
+          {" "}{outcomeLabel(res.outcome)} being modelled, and the{" "}
+          {model.n_features} descriptors this model uses &mdash; nothing else.
+          Ready for ROBERT/CheckML as <code>--names name --y {res.outcome}</code>.
+          The descriptor values are raw, before this run's preprocessing, so the
+          other tool scales them itself; the headers are the descriptor names made
+          ASCII-safe, since a real one contains commas. Training and hold-out rows
+          are both here, in the run's own order.</p>
 
         <h3>Keep this model</h3>
         <div className="row">
@@ -5506,6 +5614,13 @@ function StepResults({ runId, setError, openRun }) {
       <div className="card">
         <div className="spread">
           <div>
+            {/* Opening a run from the picker replaced it with no way back, so
+                the only route to another run was reloading the page. */}
+            <p className="muted" style={{ margin: "0 0 4px" }}>
+              <button className="link" onClick={() => openRun(null)}>
+                &larr; all runs</button>
+              {" "}&middot; {res.run_id}
+            </p>
             <h2>{res.models.length} models kept out of {res.n_candidates} tried</h2>
             <p className="hint">Modelling {outcomeLabel(res.outcome)} for
               {" "}{res.dataset.n_ligands} {resNoun(res, res.dataset.n_ligands)}
@@ -6359,14 +6474,60 @@ function ModelDetailPage({ runId, candidateId }) {
       `#${model.rank} ${model.model_label} - ${runId}`;
   }, [model]);
 
+  // Printing is a render, not a stylesheet trick: every explanation has to be
+  // in the DOM before the dialog opens, and the browser prints whatever is
+  // there when `print()` returns. The wait is a timeout rather than two
+  // animation frames because a background or hidden tab is not given frames at
+  // all - there the dialog simply never opened. `afterprint` puts the page back
+  // however the dialog ended, including Cancel.
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    const done = () => setPrinting(false);
+    window.addEventListener("afterprint", done);
+    return () => window.removeEventListener("afterprint", done);
+  }, []);
+  const toPdf = () => {
+    setPrinting(true);
+    // The plots are <img>s the server draws on request, and printing before one
+    // has decoded puts a blank where a figure should be - measured here: four
+    // of the five were ready at 120 ms and the fifth was not. So wait for them,
+    // with a ceiling, because one plot that never arrives must not cost the
+    // whole document.
+    // Count the blocks, not the images: a plot that failed renders a line of
+    // text and no <img> at all, so waiting for five images waited for ever.
+    // Then wait for every figure on the page, not only those five - the COBRA
+    // radar is drawn by the same print pass and is fetched from the server like
+    // the rest, so leaving it out of the wait is how it would arrive blank.
+    const ready = () => {
+      const blocks = [...document.querySelectorAll(".printplot")];
+      if (blocks.length < PLOT_KINDS.length) return false;
+      return [...document.querySelectorAll("img.plot")].every(i => i.complete);
+    };
+    const t0 = Date.now();
+    const poll = () => {
+      if (ready() || Date.now() - t0 > 8000) window.print();
+      else setTimeout(poll, 120);
+    };
+    setTimeout(poll, 120);
+  };
+
   return (
-    <>
+    <PrintContext.Provider value={printing}>
       <header className="top">
         <h1>{model ? `#${model.rank} ${model.model_label}` : "Model detail"}</h1>
         <span className="muted">
           {res ? `${outcomeLabel(res.outcome)} - ${res.spec.project_name || runId}`
                : runId}</span>
         <div className="env">
+          <button className="link noprint" onClick={toPdf}
+                  title="Opens the browser's own dialog. Set the destination to
+'Save as PDF' and it writes a file; a printer is only involved if you choose one
+there. A page cannot write the file without this dialog - the destination is
+yours to pick, not the page's. Every explanation here is expanded first and all
+five plots are included, so the PDF carries the caveats and not only the
+numbers.">
+            save as PDF&hellip;</button>
+          {" · "}
           <a className="link" href={`/api/runs/${runId}/manifest`} target="_blank">
             full provenance record</a>
         </div>
@@ -6395,7 +6556,7 @@ function ModelDetailPage({ runId, candidateId }) {
           </div>
         </>}
       </main>
-    </>
+    </PrintContext.Provider>
   );
 }
 

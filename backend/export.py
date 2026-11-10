@@ -194,3 +194,73 @@ def _png_bytes(smiles: str) -> bytes | None:
         return None
     import base64
     return base64.b64decode(uri.split(",", 1)[1])
+
+
+# --------------------------------------------------------------------------- #
+# one model's own table, ready for another ML tool
+# --------------------------------------------------------------------------- #
+CHECKML_NAME_COLUMN = "name"
+CHECKML_SMILES_COLUMN = "SMILES"
+
+
+def model_table(model: dict, outcome: str, table: "pd.DataFrame",
+                X_raw: "pd.DataFrame") -> tuple["pd.DataFrame", dict]:
+    """The rows this model was built on, as a CSV another ML tool can read.
+
+    Columns in reading order: a name, the SMILES, the outcome, then the
+    descriptors the model actually uses. That is the shape ROBERT and its
+    CheckML module expect (`--names name --y <outcome>`, the structure column
+    ignored), and it is the shape of the handoff `robert_io.prepare` writes.
+
+    Two deliberate choices:
+
+    * **The descriptor values are raw**, as they came out of the database - not
+      this run's per-fold preprocessing. A tool asked to check the model does
+      its own curation and scaling, and handing it already-standardised columns
+      would make it scale them twice and describe a different matrix.
+    * **Names are sanitised** through `NameMap`, for the reason `names.py`
+      exists: a real descriptor is called `%Vbur_Ni_octant_-,+,-_min`, and a
+      comma in a CSV header is an invitation to silent corruption downstream.
+
+    `table` and `X_raw` are the run's two artifacts and are row-aligned, so no
+    join is needed or attempted.
+    """
+    from .names import NameMap
+
+    features = list(model.get("features") or [])
+    missing = [c for c in features if c not in X_raw.columns]
+    if missing:
+        raise KeyError(
+            f"{len(missing)} of this model's descriptors are not in the run's "
+            f"descriptor matrix - "
+            f"{', '.join(c.split('::')[-1] for c in missing[:3])}. The run's "
+            f"artifacts may be from an older version of the app.")
+
+    if "ligand_name" in table.columns:
+        names = table["ligand_name"].astype(str)
+        name_source = "the name column of your table"
+    else:
+        names = pd.Series([f"row_{i + 1}" for i in range(len(table))])
+        name_source = ("no name column was annotated, so the rows are numbered "
+                       "row_1, row_2, ...")
+
+    name_map = NameMap.build(features)
+    out = pd.DataFrame({
+        CHECKML_NAME_COLUMN: names.to_numpy(),
+        CHECKML_SMILES_COLUMN: table["ligand_smiles"].astype(str).to_numpy(),
+        outcome: table[outcome].to_numpy(),
+    })
+    for col in features:
+        out[name_map.safe(col)] = X_raw[col].to_numpy()
+
+    record = {
+        "n_rows": int(len(out)),
+        "n_descriptors": len(features),
+        "name_column": CHECKML_NAME_COLUMN,
+        "structure_column": CHECKML_SMILES_COLUMN,
+        "target_column": outcome,
+        "name_source": name_source,
+        "descriptor_names": {name_map.safe(c): c for c in features},
+        "values": "raw descriptor values, before this run's preprocessing",
+    }
+    return out, record

@@ -7153,5 +7153,39 @@ def test_the_adopt_route_is_a_post_on_its_own_function():
         assert not ep.__name__.startswith("_"), f"{path} lands on a helper"
 
 
+def test_a_models_own_table_carries_raw_descriptors_under_safe_names():
+    """The CSV handed to another ML tool must be *this* model's descriptors at
+    their raw values. Preprocessed values would be scaled twice by whatever
+    reads it, and a header carrying a comma - `%Vbur_Ni_octant_-,+,-_min` is a
+    real name - corrupts the file silently."""
+    import pandas as pd
+    from backend import export
+    table = pd.DataFrame({
+        "ligand_smiles": ["CCO", "CCN", "CCC"],
+        "ligand_name": ["L1", "L2", "L3"],
+        "ddg": [0.5, -0.2, 1.1],
+    })
+    X = pd.DataFrame({
+        "ligand_smiles": ["CCO", "CCN", "CCC"],
+        "set::%Vbur_Ni_octant_-,+,-_min": [1000.0, 2000.0, 3000.0],
+        "set::unused": [0.0, 0.0, 0.0],
+    })
+    frame, rec = export.model_table(
+        {"features": ["set::%Vbur_Ni_octant_-,+,-_min"]}, "ddg", table, X)
+    assert list(frame.columns)[:3] == ["name", "SMILES", "ddg"]
+    assert frame["name"].tolist() == ["L1", "L2", "L3"]
+    safe = list(frame.columns)[3]
+    assert "," not in safe and "%" not in safe
+    assert rec["descriptor_names"][safe] == "set::%Vbur_Ni_octant_-,+,-_min"
+    assert frame[safe].tolist() == [1000.0, 2000.0, 3000.0]   # raw, not scaled
+    assert "set::unused" not in rec["descriptor_names"].values()
+    try:
+        export.model_table({"features": ["set::gone"]}, "ddg", table, X)
+    except KeyError as e:
+        assert "older version" in str(e)
+    else:
+        raise AssertionError("a descriptor missing from the matrix must refuse")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

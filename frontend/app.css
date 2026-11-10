@@ -253,3 +253,69 @@ button.info-btn.on { background: var(--blue); color: #fff; }
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; margin: 0; }
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; }
+
+/* ------------------------------------------------------------------ print ---
+   "Save as PDF" on a model page is the browser's own print dialog, so the only
+   thing between a usable record and a mangled one is this block. The page is
+   re-rendered first (every explanation expanded, all five plots drawn); these
+   rules take away the parts of an application that mean nothing on paper and
+   stop the parts that matter from being cut in half. */
+@media print {
+  @page { margin: 14mm; }
+
+  /* Controls that cannot be used from paper. The nav, the buttons that run
+     something, and anything explicitly marked. */
+  nav.steps, .noprint, button.primary, button.ghost, .info-btn,
+  button.link, select, input, .savebox { display: none !important; }
+
+  body { background: #fff; color: #000; font-size: 11px; }
+  header.top { border: 0; padding: 0 0 6px; margin-bottom: 8px;
+               border-bottom: 1px solid #000; }
+  header.top .env { display: none; }
+  main { max-width: none; padding: 0; margin: 0; }
+
+  /* Cards are screen furniture: on paper they are just sections. */
+  .card { box-shadow: none; border: 0; padding: 0; margin: 0 0 10px; }
+  .card h3 { margin-top: 12px; }
+
+  /* The colour IS the information here: ok against failed, pass against
+     borderline. Browsers drop backgrounds when printing unless asked, and the
+     "Background graphics" box in the dialog is off by default - so ask
+     explicitly. Where a browser ignores it the coloured left rule survives,
+     which is why the border is set as well as the fill and never relies on it. */
+  .issue, .tag, .metric, body {
+    -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  /* Literal, not var(--line): a custom property inside a `border` shorthand is
+     a pending substitution, which is fine at paint time but impossible to read
+     back, and this rule is the fallback when the fill is dropped. */
+  .issue { border: 1px solid #dfe5ee; border-left-width: 3px;
+           padding: 6px 9px; }
+  .issue.error { background: var(--red-soft) !important;
+                 border-left-color: var(--red) !important; }
+  .issue.warning { background: var(--amber-soft) !important;
+                   border-left-color: var(--amber) !important; }
+  .issue.info { background: var(--blue-soft) !important;
+                border-left-color: var(--blue) !important; }
+  /* A verdict reads as a word, not a colour, when the pill goes grey. */
+  .tag.pass { background: var(--green-soft) !important; color: var(--green) !important; }
+  .tag.borderline { background: var(--amber-soft) !important; color: var(--amber) !important; }
+  .tag.fail { background: var(--red-soft) !important; color: var(--red) !important; }
+  .info-body { border-left: 2px solid #ccc; padding-left: 8px; }
+
+  /* Nothing that matters should straddle a page break. */
+  h2, h3 { break-after: avoid; page-break-after: avoid; }
+  .issue, .metric, pre.eq, .printplot, table.grid tr {
+    break-inside: avoid; page-break-inside: avoid; }
+  .printplot { margin: 0 0 10px; }
+  .printplot p.hint { margin: 0 0 2px; font-weight: 600; color: #000; }
+
+  /* On screen a long descriptor name is truncated to protect the columns to its
+     right; on paper there is no scrolling to recover it, so let it wrap. */
+  table.grid td, table.grid th {
+    white-space: normal !important; max-width: none !important;
+    overflow: visible !important; }
+  pre.eq { white-space: pre-wrap; border: 1px solid #ccc; }
+
+  img, canvas { max-width: 100% !important; height: auto !important; }
+  a { color: #000; text-decoration: none; }
+}
