@@ -6721,6 +6721,52 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_the_two_warnings_under_a_structure_cannot_be_switched_off():
+    """The prose under a 3D structure is behind a toggle and off by default,
+    which is right for an explanation and wrong for a warning. Two of those
+    paragraphs are warnings: a Boltzmann or mean value has NO structure and the
+    one shown is a stand-in, and a min or max is often reached in a conformer
+    nothing populates. `conformers.py` exists in the shape it does because a
+    reader shown an unlabelled geometry beside an averaged number reads it as
+    the structure the number came from - so those two must not be gated on the
+    toggle, while the explanations must be.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    fn = re.search(r"function ConformerNote\(.*?\n}", src, re.S)
+    assert fn, "ConformerNote is gone from app.jsx"
+    body = fn.group(0)
+
+    def gated(marker):
+        """Whether the paragraph carrying `marker` is behind `verbose`.
+
+        Looks at the condition written in front of the paragraph's own `<p`,
+        which is where the gate goes in this file.
+        """
+        i = body.find(marker)
+        assert i != -1, f"{marker!r} is no longer in ConformerNote"
+        opening = body.rfind("<p", 0, i)
+        assert opening != -1, f"{marker!r} is not inside a paragraph"
+        # The two lines up to the `<p`: the gate is written either on the same
+        # line or on the one above when the condition is long. A fixed window
+        # of characters instead reaches into the paragraph before.
+        back = body.rfind("\n", 0, body.rfind("\n", 0, opening))
+        return "verbose" in body[back:opening]
+
+    # The warnings: always shown.
+    assert not gated("This is not the structure the number came from")
+    # The paragraph's CONTENT, not its condition: `{d.population_note && <p`
+    # mentions the same name one paragraph earlier.
+    assert not gated("{d.population_note}</p>")
+    # The explanations: behind the toggle.
+    assert gated("Showing {d.basis}")
+    assert gated("how the number is constructed")
+    assert gated("d.geometry.sterimol.n_substituent_atoms} substituent atoms")
+    # And the toggle starts off, or "not by default" is not true.
+    panel = re.search(r"const \[show, setShow\] = useState\(\{.*?\}\);", src, re.S)
+    assert panel and re.search(r"notes:\s*false", panel.group(0))
+
+
 def test_aligned_panels_share_one_camera_and_the_links_are_rebuilt():
     """Aligning the coordinates is only half of putting structures in one
     frame: each canvas is its own viewer with its own camera, and each

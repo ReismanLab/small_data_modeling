@@ -4979,11 +4979,22 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
 }
 
 /* What the payload says about one conformer, in one line. */
-function ConformerNote({ d }) {
+/* What the payload says about one conformer.
+
+   `verbose` is off by default and hides the explanation: how the construction
+   is built, which conformer this is and what the Sterimol convention was. It
+   does NOT hide the two warnings below, and that is deliberate. "This is not
+   the structure the number came from" and the population note are not
+   explanations of the picture, they are the reasons the picture would be
+   misread without them - a Boltzmann value has no structure and a min or max
+   is often reached in a conformer nothing populates. Hiding those by default
+   would put the app back where `conformers.py` was written to stop it being.
+   A refusal always shows, since there is nothing else on screen then. */
+function ConformerNote({ d, verbose = false }) {
   if (d.status !== "ok") return <p className="muted" style={{ fontSize: 11 }}>{d.reason}</p>;
   return (
     <>
-      <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+      {verbose && <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
         Showing {d.basis}.{" "}
         {d.n_conformers} conformer{d.n_conformers === 1 ? "" : "s"};
         this one carries {num(100 * (d.weight || 0), 0)}% of the Boltzmann weight
@@ -4994,8 +5005,8 @@ function ConformerNote({ d }) {
         {(d.site_atoms || []).length
           ? ` The ${(d.site_atoms || []).length === 1 ? "site atom is the large red one" : "site atoms are the large red ones"}, labelled ${(d.site_atoms || []).map(x => x.label).join(", ")}, taken from the numbering the descriptors were computed against.`
           : ""}
-      </p>
-      {d.geometry && <p className="muted" style={{ fontSize: 11 }}>
+      </p>}
+      {verbose && d.geometry && <p className="muted" style={{ fontSize: 11 }}>
         {d.geometry.kind === "sphere"
           ? <>The blue wireframe is {d.geometry.text} - the sphere the buried
               volume is the fraction of.</>
@@ -5012,7 +5023,7 @@ function ConformerNote({ d }) {
         {d.geometry.note ? ` ${d.geometry.note}` : ""}
         {d.geometry.sign_note ? ` ${d.geometry.sign_note}` : ""}
       </p>}
-      {d.geometry && d.geometry.sterimol && !d.geometry.sterimol.error &&
+      {verbose && d.geometry && d.geometry.sterimol && !d.geometry.sterimol.error &&
         <p className="muted" style={{ fontSize: 11 }}>
           <span style={{ color: "#2e8b57" }}>&#9632;</span> L{" "}
           {num(d.geometry.sterimol.L.value, 2)} &#8491;{" "}
@@ -5026,7 +5037,7 @@ function ConformerNote({ d }) {
           <Info title="These arrows are a construction, not the column">
             <p className="hint">{d.geometry.sterimol.caveat}</p></Info>
         </p>}
-      {d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
+      {verbose && d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.geometry_note}</p>}
       {d.population_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.population_note}</p>}
@@ -5054,6 +5065,11 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const [show, setShow] = useState({
     atoms: true, labels: true, drops: true,
     wedge: /angle/i.test(String(name).split("::").pop()),
+    // The explanation of the picture, off by default: it is several
+    // paragraphs under every structure and with six of them on screen it is
+    // most of the page. The warnings that stop the picture being misread are
+    // not part of it and stay - see ConformerNote.
+    notes: false,
   });
   const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
   // Side by side the alignment is opt-in: it is applied to the drawing, so
@@ -5198,7 +5214,8 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
         <div style={{ margin: "6px 0" }}>
           <span style={{ fontSize: 12, marginRight: 6 }}>Show:</span>
           {[["atoms", "atoms involved"], ["labels", "labels"],
-            ["drops", "perpendiculars"], ["wedge", "angle between axes"]]
+            ["drops", "perpendiculars"], ["wedge", "angle between axes"],
+            ["notes", "explanation"]]
             .map(([k, text]) =>
               <button type="button" key={k} onClick={() => toggle(k)}
                       className={`tag ${show[k] ? "blue" : ""}`}
@@ -5219,7 +5236,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               than assumed. It starts on only for a descriptor that is itself
               an angle. The sector lies in the plane across the axis, so from
               the opening view it is often edge-on and reads as a line: turn
-              the molecule to look down the axis and it opens out.
+              the molecule to look down the axis and it opens out.{" "}
+              <b>Explanation</b> is the prose under each structure - which
+              conformer it is, how the construction is built, what the Sterimol
+              convention was. It is off to start with. The two warnings stay
+              whatever this is set to: that an ensemble average has no structure
+              and this is a stand-in, and that a min or max can come from a
+              conformer nothing populates. Those are not explanations of the
+              picture, they are what stops it being read as something it is not.
             </p></Info>
         </div>}
 
@@ -5288,7 +5312,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               molecule is what tells them apart, and a per-atom colour would
               take it away. It is on each structure under "Side by side".
             </p>
-            {shown.slice(1).map(smi => {
+            {show.notes && shown.slice(1).map(smi => {
               const f = fits[smi];
               return <p key={smi} className="muted" style={{ fontSize: 11 }}>
                 {data[smi].conformer}:{" "}
@@ -5325,13 +5349,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                                               picks: pickOf(smi), pickable: true }]}
                                    show={show} link={link} linkId={smi}
                                    onPick={(_, ai) => addPick(smi, ai)} />
-                        {useFit(smi) &&
+                        {useFit(smi) && show.notes &&
                           <div className="muted" style={{ fontSize: 11 }}>
                             Drawn in {(data[ref] || {}).conformer || "the first"}'s
                             frame, and turned with it: {useFit(smi).fixes}{" "}
                             The picked atoms sit {num(useFit(smi).rmsd, 3)} &#8491;
                             apart after the fit.
                           </div>}
+                        {(show.notes || pickOf(smi).length > 0) &&
                         <div className="muted" style={{ fontSize: 11 }}>
                           Alignment atoms, in the order picked:{" "}
                           {pickOf(smi).length
@@ -5344,10 +5369,10 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                                          onClick={() => setPicks(p => ({ ...p, [smi]: [] }))}>
                                   clear</button></>
                             : null}
-                        </div>
+                        </div>}
                       </>
                     : null}
-                  <ConformerNote d={d} />
+                  <ConformerNote d={d} verbose={show.notes} />
                 </div>
               );
             })}
