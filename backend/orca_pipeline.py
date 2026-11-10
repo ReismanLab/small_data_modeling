@@ -369,6 +369,55 @@ def vbur_frames(spec: dict) -> dict:
         }
     return out
 
+
+def handedness_frame(spec: dict) -> dict:
+    """The axis convention behind the octant and quadrant columns, and the N1/N2 rule.
+
+    These columns are the only ones whose value depends on the ligand's handedness,
+    and `features.handed_columns` blanks them for a mirror-resolved ligand rather than
+    relabelling them - because reflection permutes the octant labels and the permutation
+    depends on the axis frame, which a SMILES cannot carry. The frame IS knowable here:
+    the spec states it. Recording it is what makes the blanking a deliberate choice
+    rather than a permanent one.
+
+    Note what the column NAMES do not carry: the sphere radius. `%Vbur_Ni_octant_+,+,+`
+    says nothing about 5.0 A, so `names.axes` reports no radius for it and this block is
+    the only place the number survives. The deciding radius for N1/N2 is a DIFFERENT
+    number again (6.5 A) and is recorded beside it for the same reason.
+    """
+    xyz = (((spec.get("descriptors") or {}).get("orca") or {}).get("xyz") or {})
+    frames = []
+    for q in (xyz.get("quadrants") or []):
+        if isinstance(q, dict):
+            atoms = list(q.get("atoms") or [])
+            frames.append({
+                "label": q.get("label") or (atoms[0] if atoms else None),
+                "centre": atoms[0] if atoms else None,
+                "z_axis_atoms": atoms[1:3],
+                "xz_plane_atoms": atoms[3:],
+                "excluded_atoms": list(q.get("exclude") or []),
+                "radius_angstrom": q.get("radius"),
+            })
+        else:
+            frames.append({"label": "_".join(q), "centre": q[0] if q else None,
+                           "z_axis_atoms": list(q[1:3]), "xz_plane_atoms": list(q[3:]),
+                           "excluded_atoms": [], "radius_angstrom": None})
+    hemi = dict(spec.get("hemisphere") or {})
+    return {
+        "octant_frames": frames,
+        "donor_labelling": ({
+            "rule": "buried-volume hemispheres: the bulkier donor is the second label",
+            "decided_on": "each molecule's lowest-energy conformer, applied to all of them",
+            "radius_angstrom": hemi.get("radius"),
+            "pairs_swapped_together": [list(x) for x in (hemi.get("pairs") or [])],
+            "excluded_atoms": list(hemi.get("exclude") or []),
+            "classes_keeping_their_own_convention": list(hemi.get("skip_classes") or []),
+        } if hemi.get("enabled") else {
+            "rule": "the numbering SMARTS match order; no steric convention was applied",
+        }),
+    }
+
+
 def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
     """A metadata.json from what the spec actually says.
 
@@ -437,6 +486,8 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
         # `conformers._classify` otherwise only knows the usual SCF spellings.
         "conformer_energy_column": energy_column,
         "conformer_pruning": dict(spec.get("prune") or {}),
+        # Which axis frame the handed columns are in, and how N1/N2 were decided.
+        "handedness": handedness_frame(spec),
         "descriptor_sites": {
             "atoms": lib["atoms"],
             "_note": (

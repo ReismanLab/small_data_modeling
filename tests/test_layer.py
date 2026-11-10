@@ -8980,5 +8980,60 @@ def test_a_connected_pipeline_declares_its_empty_group_map_with_the_reason():
     assert "_matching" in body
 
 
+def test_the_handed_columns_record_the_axis_frame_they_are_in():
+    """A `%Vbur_Ni_octant_+,+,+` column is the only kind whose value depends on the
+    ligand's handedness, and `features.handed_columns` blanks it for a mirror-resolved
+    ligand rather than relabelling it - because reflection permutes the octant labels
+    and the permutation depends on an axis frame no SMILES carries. For a pipeline
+    library the frame IS knowable: the spec states it. It was not recorded, so the
+    blanking looked permanent rather than chosen.
+
+    Note the second number. The column name carries no radius - `names.axes` reports
+    `radius: None` for it - so the 5.0 A sphere survives nowhere else, and the radius
+    that decided N1/N2 is a different one again (6.5 A).
+    """
+    from backend import names, orca_pipeline
+
+    spec = {
+        "descriptors": {"orca": {"xyz": {"quadrants": [
+            {"label": "Ni", "atoms": ["Ni", "N1", "N2", "N2"],
+             "exclude": ["H1", "H2"], "radius": 5.0}]}}},
+        "hemisphere": {"enabled": True, "radius": 6.5, "exclude": ["H1", "H2"],
+                       "pairs": [["N1", "N2"], ["C1", "C2"]], "skip_classes": ["pyox"]},
+    }
+    got = orca_pipeline.handedness_frame(spec)
+    frame = got["octant_frames"][0]
+    assert frame["centre"] == "Ni" and frame["z_axis_atoms"] == ["N1", "N2"]
+    assert frame["xz_plane_atoms"] == ["N2"] and frame["excluded_atoms"] == ["H1", "H2"]
+    assert frame["radius_angstrom"] == 5.0
+    assert got["donor_labelling"]["radius_angstrom"] == 6.5, "the deciding sphere is not the descriptor one"
+    assert got["donor_labelling"]["classes_keeping_their_own_convention"] == ["pyox"]
+
+    # the premise: the name cannot carry either number
+    assert names.axes("%Vbur_Ni_octant_+,+,+_min").get("radius") is None
+
+    # a spec that applied no steric convention says so rather than going quiet
+    plain = orca_pipeline.handedness_frame({})
+    assert plain["octant_frames"] == []
+    assert "SMARTS match order" in plain["donor_labelling"]["rule"]
+
+
+def test_an_octant_column_is_handed_and_keeps_its_site():
+    """Two fixed tables decide what happens to a new column, and both were written
+    before these libraries had octants: `features.HANDED_DESCRIPTOR`, which decides
+    whether a mirror-resolved ligand has it blanked, and `names.SITES`, which gives it
+    a site and therefore its swap groups. A site token missing from that tuple gets no
+    groups and no site resolution, silently.
+    """
+    from backend import names
+    from backend.features import HANDED_DESCRIPTOR
+
+    for col in ("%Vbur_Ni_octant_+,+,+_min", "%Vbur_Ni_quadrant_+,\u2013_boltz"):
+        assert HANDED_DESCRIPTOR.search(col), col
+        assert names.axes(col)["site"] == "Ni", col
+    # the ordinary buried volume is not handed: a sphere has no sign
+    assert not HANDED_DESCRIPTOR.search("%Vbur_Ni_radius_5.0_min")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
