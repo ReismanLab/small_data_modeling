@@ -1450,6 +1450,133 @@ function ConnectStore({ onDone, setError }) {
    the tables itself - a calculation folder holds tables for several libraries,
    so each candidate is matched against THIS database rather than taken on the
    shape of its header. */
+function DescriptorSpreadStore({ fs, sessionId, setError }) {
+  const [state, setState] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [pick, setPick] = useState(null);
+
+  const load = async () => {
+    setBusy(true); setError(null);
+    try {
+      setState(await api(`/api/features/${fs.key}/spread`
+        + (sessionId ? `?session_id=${sessionId}` : "")));
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const show = () => { setOpen(!open); if (!open && !state) load(); };
+
+  if (!fs.usable) return null;
+  const sum = state && state.summary;
+  const bands = (sum && sum.bands) || {};
+  return (
+    <div style={{ marginTop: 8, borderTop: "1px solid #eef1f6", paddingTop: 8 }}
+         onClick={e => e.stopPropagation()}>
+      <div className="spread" style={{ alignItems: "baseline" }}>
+        <b style={{ fontSize: 12 }}>Conformer spread</b>
+        <button className="link" type="button" onClick={show} disabled={busy}>
+          {busy ? "measuring..." : open ? "hide" : "check these descriptors"}</button>
+      </div>
+      {open && <>
+        <Info lead={"Does a descriptor separate your molecules by more than its "
+                  + "own conformers scatter? Where it does not, the condensed "
+                  + "value is mostly a statement about which conformers the "
+                  + "search happened to find."}>
+          <p>Each condensed descriptor - <code>_Boltz</code>, <code>_low_E</code>,{" "}
+            <code>_min</code>, <code>_max</code> - is one number standing in for
+            a whole ensemble. The spread between molecules is the part a model
+            can learn from; the spread within one molecule&rsquo;s conformers is
+            a property of the conformer search. Their ratio is the intraclass
+            correlation, and a descriptor below{" "}
+            {sum ? num(sum.thresholds.marginal, 2) : "0.5"} scatters further
+            inside one molecule than it does between molecules.</p>
+          <p>The two are weighted differently per condensation and that is not a
+            detail: a Boltzmann average never saw the unpopulated conformers, so
+            their scatter is not charged to it, while a <code>_min</code> or{" "}
+            <code>_max</code> is usually reached in exactly such a conformer.</p>
+          <p>Nothing is excluded by this. It is a flag that says where to look
+            first, and a descriptor flagged here can still turn out to carry
+            real signal.</p>
+        </Info>
+        {state && !state.ok && <p className="muted">{state.reason}</p>}
+        {state && state.ok && sum && <>
+          <p className="hint">
+            {sum.n_descriptors} descriptor(s) over {state.n_molecules} molecule(s)
+            and {state.n_conformers} conformer(s) of theirs
+            {state.restricted
+              ? ` (of the ${state.restricted.n_requested} in this dataset, `
+                + `${state.restricted.n_not_in_database} are not in this database)`
+              : ", over the whole database"}.
+            {" "}Condensations judged: {(sum.condensations || []).join(", ")}.
+          </p>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <span className="tag pass">{bands.resolved || 0} vary between molecules</span>
+            <span className="tag borderline">{bands.marginal || 0} part conformer noise</span>
+            <span className="tag fail">{bands.conformer_dominated || 0} conformer-dominated</span>
+            {bands.unavailable ? <span className="tag untested">
+              {bands.unavailable} constant here</span> : null}
+          </div>
+          {sum.worst.length > 0 && <>
+            <p className="hint" style={{ marginTop: 8 }}>
+              Worst first - click one to see the conformers behind it:</p>
+            <div className="scroll">
+              <table className="grid">
+                <thead><tr><th>descriptor</th><th>worst condensation</th>
+                  <th>ICC</th><th></th></tr></thead>
+                <tbody>
+                  {sum.worst.map(w => (
+                    <tr key={w.descriptor}>
+                      <td className="wrap">{w.descriptor}</td>
+                      <td>_{w.condensation}</td>
+                      <td>{num(w.icc, 2)}</td>
+                      <td><button className="link" type="button"
+                              onClick={() => setPick(pick && pick.descriptor === w.descriptor
+                                ? null : w)}>
+                        {pick && pick.descriptor === w.descriptor ? "hide" : "show"}</button></td>
+                    </tr>))}
+                </tbody>
+              </table>
+            </div></>}
+          {pick && <LibrarySpreadPlot fs={fs} name={pick.descriptor}
+                                      condensation={pick.condensation}
+                                      sessionId={sessionId} setError={setError} />}
+        </>}
+      </>}
+    </div>
+  );
+}
+
+/* One descriptor's conformer strips, from the Descriptors step - the same plot
+   the model card shows, before a model exists to put it on. */
+function LibrarySpreadPlot({ fs, name, condensation, sessionId, setError }) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    setData(null);
+    api(`/api/features/${fs.key}/spread-plot?name=${encodeURIComponent(name)}`
+      + (condensation ? `&condensation=${encodeURIComponent(condensation)}` : "")
+      + (sessionId ? `&session_id=${sessionId}` : ""))
+      .then(setData).catch(e => setError(e.message));
+  }, [fs.key, name, condensation, sessionId]);
+  if (!data) return <p className="muted">Loading {name}...</p>;
+  if (data.ok === false) return <p className="muted">{data.reason}</p>;
+  const p = data.profile || {};
+  return (
+    <div style={{ marginTop: 8 }}>
+      <div className="spread" style={{ alignItems: "baseline" }}>
+        <b style={{ fontSize: 12 }}>{name}{condensation ? `_${condensation}` : ""}</b>
+        <SpreadBadge spread={p} />
+      </div>
+      <p className="muted">{p.note}</p>
+      {p.search_size_note && <p className="muted"><b>Also:</b> {p.search_size_note}</p>}
+      <BokehBox payload={data} />
+      <p className="muted">
+        One row per molecule: the bar is the range its conformers span, each dot
+        is one conformer sized by Boltzmann weight, the red diamond is the
+        _{data.condensation} value shipped.
+        {data.omitted_note ? ` ${data.omitted_note}` : ""}</p>
+    </div>
+  );
+}
+
 function StructureStore({ fs, setError }) {
   const [state, setState] = useState(null);
   const [open, setOpen] = useState(false);
@@ -2213,6 +2340,8 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             {/* also offered for an empty store: the first batch has to get in
                 somehow, and that is exactly when the set is not yet usable */}
             <StructureStore fs={fs} setError={setError} />
+            <DescriptorSpreadStore fs={fs} sessionId={session.session_id}
+                                   setError={setError} />
             <AddBatch fs={fs} setError={setError}
               onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
             <RemoveSet fs={fs} setError={setError}
@@ -4101,10 +4230,13 @@ function AlternativesPanel({ runId, model, setError, onRefresh }) {
 
       {data && data.descriptors.map(d => (
         <div key={d.descriptor} style={{ marginTop: 12 }}>
-          <h4>In place of {short(d.descriptor)}</h4>
+          <h4 className="with-info">In place of {short(d.descriptor)}{" "}
+            <SpreadBadge spread={d.spread} /></h4>
           <p className="hint">{d.n_correlated} descriptor(s) correlate at |r| &ge;{" "}
             {data.min_r}, {d.n_pruned_twins} of them pruned as its twin.
             {d.omitted_note ? ` ${d.omitted_note}` : ""}</p>
+          {d.spread && d.spread.verdict !== "unavailable" &&
+            <p className="hint">{d.spread.note}</p>}
           {!d.candidates.length && <p className="muted">Nothing is measuring the
             same thing as this descriptor, so there is no reading of it to
             substitute.</p>}
@@ -4124,7 +4256,7 @@ function AlternativesPanel({ runId, model, setError, onRefresh }) {
           {d.candidates.length > 0 && <div className="scroll">
             <table className="grid">
               <thead><tr>
-                <th>alternative</th><th>r</th><th>source</th>
+                <th>alternative</th><th>r</th><th>source</th><th>conformers</th>
                 {data.scored && <><th>CV {metric.toUpperCase()}</th>
                   <th>change</th><th>hold-out R&sup2;</th></>}
               </tr></thead>
@@ -4136,6 +4268,7 @@ function AlternativesPanel({ runId, model, setError, onRefresh }) {
                     <td>{c.pruned_twin ? "pruned as its twin"
                       : c.pruned_twin_of_another ? "pruned, as another's twin"
                         : "kept, correlated"}</td>
+                    <td><SpreadBadge spread={c.spread} /></td>
                     {data.scored && <>
                       <td>{c.error ? "-" : num(c[`cv_${metric}`], 3)}</td>
                       <td>{c.error ? c.error : c.delta === null
@@ -5576,16 +5709,92 @@ function DescriptorStructures({ runId, name, candidateId, setError }) {
   );
 }
 
-/* The two views of one descriptor, behind one click on its name: the numbers
-   (where the molecules sit along it) and the chemistry (what it is and where on
-   the molecule it is measured). */
+/* How much of a descriptor's variation across molecules is the molecules, and
+   how much is which conformer the search happened to find. The band comes from
+   the backend's ICC; the wording does too, so the interface cannot describe a
+   verdict the decomposition did not reach. */
+const SPREAD_BAND = {
+  resolved: { cls: "pass", label: "varies between molecules" },
+  marginal: { cls: "borderline", label: "part conformer noise" },
+  conformer_dominated: { cls: "fail", label: "conformer-dominated" },
+  unavailable: { cls: "untested", label: "no conformer data" },
+};
+
+function SpreadBadge({ spread, withIcc = true }) {
+  if (!spread) return null;
+  const band = SPREAD_BAND[spread.verdict] || SPREAD_BAND.unavailable;
+  return (
+    <span className={`tag ${band.cls}`} title={spread.note || ""}>
+      {band.label}
+      {withIcc && spread.icc != null ? ` - ICC ${num(spread.icc, 2)}` : ""}
+    </span>
+  );
+}
+
+/* The conformer view of one of a model's descriptors. One strip per molecule,
+   so the ICC above it is readable rather than taken on trust. */
+function ConformerSpread({ runId, name, setError }) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    setData(null);
+    api(`/api/runs/${runId}/descriptor-spread?name=${encodeURIComponent(name)}`)
+      .then(setData).catch(e => setError(e.message));
+  }, [runId, name]);
+  if (!data) return <p className="muted">Measuring the conformer spread of {name.split("::").pop()}...</p>;
+  if (!data.ok) return <p className="muted">{data.reason}</p>;
+  const p = data.profile || {};
+  const plot = data.plot || {};
+  return (
+    <div>
+      <div className="spread" style={{ alignItems: "baseline" }}>
+        <h4 style={{ margin: "4px 0" }}>{name.split("::").pop()}</h4>
+        <SpreadBadge spread={p} />
+      </div>
+      <p className="muted">{p.note}</p>
+      {p.search_size_note && <p className="muted"><b>Also:</b> {p.search_size_note}</p>}
+      <Info lead={`Measured over ${data.n_molecules} molecule(s) of this run and ${data.n_conformers} conformer(s) of theirs.`}>
+        <p>A condensed descriptor is one number standing in for a whole conformer
+          ensemble. Two spreads compete inside it: how far apart different
+          molecules sit (the part a model can learn from) and how far one
+          molecule's own conformers scatter (a property of the conformer search).
+          Their ratio is the intraclass correlation,
+          ICC = s&sup2;<sub>between</sub> / (s&sup2;<sub>between</sub> + s&sup2;<sub>within</sub>).
+          At or above {num(data.thresholds.resolved, 2)} the condensed value is a
+          property of the molecule; below {num(data.thresholds.marginal, 2)} it
+          says more about which conformers were found.</p>
+        <p>This is a flag, not a verdict on the model. A conformer-dominated
+          descriptor that still survives the permutation test is a finding - it
+          is a reason to look here first, not a reason to delete it.</p>
+      </Info>
+      {plot.script
+        ? <>
+            <BokehBox payload={plot} />
+            <p className="muted">
+              Each row is one molecule: the bar is the full range its conformers
+              span, each dot is one conformer with its area set by Boltzmann
+              weight, and the red diamond is the _{p.condensation} value the
+              database ships. If the bars are longer than the staircase the
+              diamonds climb, the condensation is mostly conformer noise.
+              {plot.omitted_note ? ` ${plot.omitted_note}` : ""}
+            </p>
+          </>
+        : <p className="muted">{plot.reason}</p>}
+    </div>
+  );
+}
+
+/* The three views of one descriptor, behind one click on its name: the numbers
+   (where the molecules sit along it), the chemistry (what it is and where on
+   the molecule it is measured), and the conformers (how much of the first view
+   is the molecules rather than the ensemble each point was condensed from). */
 function DescriptorView({ runId, name, candidateId, setError, onClose }) {
   const [tab, setTab] = useState("distribution");
   return (
     <div className="card" style={{ marginTop: 10, background: "#fafbfc" }}>
       <div className="spread">
         <div>
-          {[["distribution", "Distribution"], ["structures", "Structures"]].map(([k, label]) =>
+          {[["distribution", "Distribution"], ["structures", "Structures"],
+            ["conformers", "Conformers"]].map(([k, label]) =>
             <button type="button" key={k} onClick={() => setTab(k)}
                     className={`tag ${tab === k ? "blue" : ""}`}
                     style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
@@ -5595,6 +5804,8 @@ function DescriptorView({ runId, name, candidateId, setError, onClose }) {
       </div>
       {tab === "distribution"
         ? <DescriptorPanel runId={runId} name={name} setError={setError} bare />
+        : tab === "conformers"
+        ? <ConformerSpread runId={runId} name={name} setError={setError} />
         : <DescriptorStructures runId={runId} name={name} candidateId={candidateId}
                                 setError={setError} />}
     </div>

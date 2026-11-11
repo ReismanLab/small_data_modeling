@@ -731,6 +731,76 @@ works; and `--molden [THRESHOLD]` takes an optional energy threshold on
 virtual-orbital printing, default 2 Eh, which is the dial on the file size the
 ~1 GB per library estimate was made without.
 
+**A descriptor's variation across molecules is compared with its variation
+across one molecule's conformers** (`descriptor_spread.py`,
+`GET /api/features/{key}/spread|spread-plot`, `GET /api/runs/{id}/descriptor-spread`,
+the "Conformer spread" panel on the Descriptors step and a third tab on the
+descriptor view). A condensed value is one number standing in for an ensemble;
+the ICC `s2_between / (s2_between + s2_within)` says how much of it is the
+molecule. Bands: resolved >= 0.8, marginal, conformer-dominated < 0.5. **It is a
+flag and never a filter** - a flagged descriptor that still passes the
+permutation test is a finding.
+
+- **It discriminates, which is the only reason to show it.** On
+  `nih2_goat_default_gxtb_e6_r001` (113 molecules, 3,958 conformers, 241
+  descriptors): 111 resolved, 95 marginal, 27 conformer-dominated. The bottom is
+  chemically coherent - the hydride-site Fukui indices and the backbone
+  dihedrals, i.e. the floppy coordinates.
+- **Restricting to the dataset's molecules changes the answer completely, and
+  that is the question worth asking.** The same library over the 21 ligands of
+  one real session: **109 of 241 conformer-dominated against 27 over all 113**.
+  Those ligands are more alike than the library is, so the between-molecule
+  spread collapses while the conformer spread does not. A spread measured over
+  the whole library says nothing about whether a descriptor separates the
+  ligands in front of you, so `session_id` / the run's molecules are passed
+  everywhere.
+- **The within-spread is weighted per condensation and getting it backwards
+  inverts verdicts.** A `_Boltz` never saw the unpopulated conformers, so it is
+  judged against the Boltzmann-weighted spread; a `_min`/`_max` is reached in
+  exactly such a conformer, so it is judged unweighted. Measured:
+  `Dihed_N1_C1_C2_N2` 4.71 unweighted against 3.29 weighted. `BASIS` holds the
+  pairing and the one-line reason, which the interface prints rather than
+  restating.
+- **The weighted variance uses reliability weights and an effective-count
+  guard.** `1 - sum(w^2)` rather than `(n-1)/n`, or the weighted spread is
+  systematically the smaller for no reason but the estimator; and a molecule
+  whose weight sits on one conformer (`n_eff = 1/sum(w^2)` below
+  `MIN_EFFECTIVE`) contributes none, since averaging its ~0 variance in reports
+  every `_Boltz` as better resolved than it is.
+- **A library is judged only on the condensations it ships**
+  (`shipped_condensations`, read off the column names). Scoring every
+  computable condensation put `dipole_z_Ni-N2-N1` top of the worst list on the
+  strength of an `_avg` column that library does not have - and the three BUNNY
+  sets disagree with each other about which they carry.
+- **A `_min`/`_max` of pure noise still varies between molecules**, because the
+  extreme over n draws is itself a random variable - measured in the test at
+  7.5 against 1.7 for the mean. So the verdict is the ratio and never the
+  numerator. Separately, the conformer *range* correlates with the conformer
+  *count* (r = 0.43 for `SASA`), so a `_min` partly reports how hard the search
+  tried; flagged above `RANGE_VS_N_FLAG` as `search_size_note`.
+- **The worst list is stems, and a stem has no verdict.** The per-conformer
+  table holds un-suffixed names, so `summary()["worst"]` carries the worst
+  condensation beside each stem and the plot route takes `condensation`
+  explicitly. Without it the panel answered "this column carries no
+  condensation suffix" about the descriptor it had just ranked worst.
+- **The swap table carries the band** (`alternatives._annotate_spread`), which
+  is the column that decides a swap: on a real model `fzero_mulliken_C2_max`
+  correlates with the chosen `fzero_mulliken_C2_boltz` at **r = 0.98** and sits
+  at **ICC 0.79 against 0.87** - interchangeable by correlation, not
+  interchangeable in fact. It mutates in place and never raises, because most
+  databases ship no per-conformer table and "unavailable" is the ordinary case.
+- **Refuses, with the cause and the fix.** Fewer than `MIN_MOLECULES` (5)
+  molecules or fewer than `MIN_MULTI_CONFORMER` (3) with a second conformer:
+  invariant 7's argument moved onto the descriptor. No per-conformer table (the
+  three BUNNY sets, every MolSSI download): says so and names the `extract`
+  re-run. None of the dataset's molecules in the database: names the Coverage
+  panel. A one-hot level, a fingerprint bit or a file column: no ensemble
+  behind it, and `_library_of` refuses to guess a library out of the prefix.
+- **`names.strip_condensation` is public and is the only way to do it.**
+  `conformers._library_stems` and `main.run_conformer` each had
+  `rsplit("_", 1)` written out by hand, which leaves `..._low` for BUNNY's
+  `_low_E` spelling and silently joins to nothing.
+
 **A descriptor can also be drawn, and the site it is measured on cannot be
 inferred** (`sites.py`, `schematics.py`, `descriptor_map.py`,
 `GET /api/runs/{id}/descriptor-map`). The click on a descriptor now opens two

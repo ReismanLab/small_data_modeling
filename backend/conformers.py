@@ -745,8 +745,7 @@ def _library_stems(fs) -> set[str]:
     except Exception:                                # noqa: BLE001
         return out
     for c in cols:
-        ax = _names.axes(str(c))
-        out.add(str(c).rsplit("_", 1)[0] if ax["condensation"] else str(c))
+        out.add(_names.strip_condensation(str(c)))
     return out
 
 

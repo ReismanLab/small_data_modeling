@@ -7741,5 +7741,174 @@ def test_the_card_says_how_many_conformers_the_descriptors_came_from():
     assert "2 of these 5" in st["pruning_note"]
 
 
+def test_a_descriptor_that_only_moves_with_the_conformer_is_flagged():
+    """The whole point. A descriptor whose conformers scatter further than its
+    molecules do is a statement about the conformer search, not about the
+    ligand - and nothing in the app could say so, because every number a model
+    sees is already condensed. Built so the answer is known: `real` is a step
+    function of the molecule with a whisker of conformer noise, `noise` is the
+    same value in every molecule with the scatter put inside instead.
+    """
+    import numpy as np
+    from backend import descriptor_spread as ds
+    rng = np.random.default_rng(0)
+    rows = []
+    # 20 conformers rather than a handful, so the between-molecule spread of
+    # `noise` is its own sampling error (10/sqrt(20)) and not a third of the
+    # within-molecule spread - with 6 conformers the two are within a factor of
+    # 1.4 of each other by construction, which tests the generator, not the code.
+    for m in range(12):
+        for c in range(20):
+            rows.append({"k": f"M{m}", "E": -1.0 - 0.001 * c,
+                         "real": 10.0 * m + rng.normal(0, 0.2),
+                         "noise": 5.0 + rng.normal(0, 10.0)})
+    out = ds.decompose(pd.DataFrame(rows), "k", "E",
+                       condensations=["Boltz", "min"])
+    real, noise = out["records"]["real"], out["records"]["noise"]
+    assert real["verdict"]["Boltz"] == "resolved", real["icc"]
+    assert noise["verdict"]["Boltz"] == "conformer_dominated", noise["icc"]
+    # and the two spreads are the right way round, not just the label
+    assert real["sd_between"]["Boltz"] > 10 * real["sd_within_weighted"], real
+    assert noise["sd_within_unweighted"] > 2.5 * noise["sd_between"]["avg"], noise
+
+    # And a caveat the measurement itself produced: the `_min` of PURE noise
+    # still varies between molecules - 7.5 here against 1.7 for the mean -
+    # because the smallest of 20 draws is itself a random variable. So a wide
+    # between-molecule spread on a _min is not on its own evidence of
+    # chemistry, which is exactly why the verdict is the ratio and not the
+    # numerator. The verdict gets it right where the raw spread would not.
+    assert noise["sd_between"]["min"] > 4 * noise["sd_between"]["avg"], noise
+    assert noise["verdict"]["min"] == "conformer_dominated", noise["icc"]
+
+
+def test_the_within_molecule_spread_is_weighted_for_boltz_and_not_for_min():
+    """A Boltzmann average never saw the conformers carrying no population, so
+    charging it for their scatter describes an ensemble it did not average; a
+    _min is reached in precisely such a conformer, so there the unweighted
+    spread is the honest one. Getting this backwards makes every _Boltz column
+    of a library with a long tail look like conformer noise.
+
+    Built with one wildly deviant, wildly unpopulated conformer per molecule.
+    """
+    import numpy as np
+    from backend import descriptor_spread as ds
+    rows = []
+    for m in range(10):
+        for c in range(5):
+            rows.append({"k": f"M{m}", "E": -1.0 - 0.002 * c,
+                         "x": 1.0 * m + 0.01 * c})
+        rows.append({"k": f"M{m}", "E": -1.0 + 0.5, "x": 1.0 * m + 40.0})
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    rec = out["records"]["x"]
+    assert rec["sd_within_unweighted"] > 10 * rec["sd_within_weighted"], rec
+    assert rec["verdict"]["Boltz"] == "resolved"
+    assert rec["verdict"]["max"] == "conformer_dominated"
+    # and each verdict says which spread it was judged against
+    assert ds.profile(rec, "Boltz")["within_weighting"] == "weighted"
+    assert ds.profile(rec, "max")["within_weighting"] == "unweighted"
+
+
+def test_a_library_is_only_judged_on_the_condensations_it_ships():
+    """Every condensation of a stem is computable from the same pass, but a
+    library that ships no `_avg` must not be marked down for the `_avg` of its
+    floppiest descriptor. Measured on the real pyox-style tables: scoring every
+    condensation put `dipole_z_Ni-N2-N1` at the top of the worst list on the
+    strength of an `_avg` column that library does not have.
+    """
+    from backend import descriptor_spread as ds
+    rows = [{"k": f"M{m}", "E": -1.0 - 0.001 * c, "x": float(m) + 3.0 * c}
+            for m in range(8) for c in range(4)]
+    every = ds.decompose(pd.DataFrame(rows), "k", "E")
+    shipped = ds.decompose(pd.DataFrame(rows), "k", "E",
+                           condensations=["Boltz", "low_E"])
+    assert set(shipped["records"]["x"]["icc"]) == {"Boltz", "low_E"}
+    assert "avg" in every["records"]["x"]["icc"]
+    assert ds.summary(shipped)["condensations"] == ["Boltz", "low_E"]
+
+
+def test_the_spread_is_not_reported_from_too_few_molecules():
+    """Invariant 7's argument, moved onto the descriptor: a ratio of two spreads
+    estimated from four molecules reads as a precise number and is not one. It
+    refuses and says so, rather than returning a confident ICC.
+    """
+    from backend import descriptor_spread as ds
+    rows = [{"k": f"M{m}", "E": -1.0 - 0.001 * c, "x": float(m + c)}
+            for m in range(3) for c in range(4)]
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    assert out["records"] == {} and "below the 5" in out["reason"]
+
+    # and the other way: plenty of molecules, but almost none with a second
+    # conformer, so there is no within-spread to compare against
+    rows = [{"k": f"M{m}", "E": -1.0, "x": float(m)} for m in range(20)]
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    assert out["records"] == {} and "more than one conformer" in out["reason"]
+
+
+def test_a_column_that_is_not_from_a_descriptor_database_is_not_given_a_verdict():
+    """A one-hot level, a fingerprint bit and a column read off the chemist's own
+    file have no conformer ensemble behind them. Guessing a library out of their
+    prefix would put `onehot.solvent::toluene` in `bunny_nih2` and report a
+    verdict about a descriptor nobody asked about.
+    """
+    from backend import descriptor_spread as ds
+    assert ds._library_of("ligand.bunny_nih2::HOMO_Boltz") == "bunny_nih2"
+    assert ds._library_of("bunny_nih2::HOMO_Boltz") == "bunny_nih2"
+    for n in ("onehot.solvent::toluene", "ordinal.base::a", "drfp.rxn::7",
+              "temperature_c"):
+        assert ds._library_of(n) is None, n
+    flags = ds.flags_for(["onehot.solvent::toluene", "temperature_c"])
+    assert all(f["verdict"] == "unavailable" for f in flags.values())
+    assert all("no conformer ensemble" in f["note"] for f in flags.values())
+
+
+def test_a_condensation_suffix_is_stripped_longest_first():
+    """BUNNY spells it `_low_E`, so `rsplit("_", 1)` leaves `..._low` and the
+    join to the per-conformer table finds nothing - silently, reported as "this
+    table has no such column". Two callers had that split written out by hand.
+    """
+    from backend import names
+    assert names.strip_condensation("HOMO_low_E") == "HOMO"
+    assert names.strip_condensation("HOMO_lowE") == "HOMO"
+    assert names.strip_condensation("HOMO_Boltz") == "HOMO"
+    assert names.strip_condensation("NMR_shift_C2_min") == "NMR_shift_C2"
+    assert names.strip_condensation("SASA") == "SASA"
+
+
+def test_every_spread_route_is_declared_on_its_own_function():
+    """The route-order trap, third time. `GET /api/features/pipelines` came back
+    "Unknown feature database 'pipelines'" because it was declared below
+    `/api/features/{key}`, and separately a coverage decorator ended up on the
+    helper inserted above the function it was meant to decorate - which the
+    direct-call tests could not see.
+    """
+    from backend import main
+    want = {
+        "/api/features/{key}/spread": "feature_spread",
+        "/api/features/{key}/spread-plot": "feature_spread_plot",
+        "/api/runs/{run_id}/descriptor-spread": "run_descriptor_spread",
+    }
+    by_path = {r.path: r for r in main.app.routes if hasattr(r, "methods")}
+    for path, fn in want.items():
+        assert path in by_path, f"{path} is not declared"
+        assert by_path[path].endpoint.__name__ == fn, \
+            f"{path} lands on {by_path[path].endpoint.__name__}, not {fn}"
+        assert not fn.startswith("_")
+
+
+def test_the_alternatives_table_survives_a_library_with_no_conformers():
+    """Most descriptor databases ship condensed values and no calculation tree,
+    so "unavailable" is the ordinary case for this column. The swap table must
+    not depend on geometries being connected - it worked before this existed and
+    has to keep working.
+    """
+    from backend import alternatives
+    per = [{"descriptor": "bunny_nih2::HOMO_Boltz", "label": "HOMO_Boltz",
+            "candidates": [{"descriptor": "bunny_nih2::LUMO_Boltz",
+                            "label": "LUMO_Boltz"}]}]
+    alternatives._annotate_spread("run-does-not-exist", per)
+    assert "spread" in per[0]
+    assert per[0]["candidates"][0]["spread"]["verdict"] == "unavailable"
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

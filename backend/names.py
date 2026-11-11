@@ -262,11 +262,22 @@ def sites_in(name: str) -> list[str]:
     return out
 
 
-def _strip_condensation(name: str) -> str:
+def strip_condensation(name: str) -> str:
+    """The descriptor name with its condensation suffix removed.
+
+    This is the name a per-conformer table carries, so it is the join between a
+    condensed column and the ensemble behind it. Longest-suffix-first, which is
+    the whole point of doing it here rather than with `rsplit("_", 1)`: BUNNY
+    spells it `_low_E`, so a split on the last underscore leaves `..._low` and
+    the join finds nothing. Two callers had that split written out by hand.
+    """
     for token, _ in _CONDENSATION_SUFFIXES:
         if name.endswith("_" + token):
             return name[: -(len(token) + 1)]
     return name
+
+
+_strip_condensation = strip_condensation          # the name it had when private
 
 
 def measurement(name: str) -> dict:

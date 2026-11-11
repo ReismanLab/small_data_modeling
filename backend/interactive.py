@@ -675,3 +675,93 @@ def descriptor_distribution(run_dir: Path, name: str) -> dict:
                 "lowest": d.nsmallest(3, name)["ligand_smiles"].tolist(),
                 "highest": d.nlargest(3, name)["ligand_smiles"].tolist()},
             "about": _features.describe_descriptor(name)}
+
+
+def conformer_spread(detail: dict, prof: dict | None = None) -> dict:
+    """One descriptor's conformer strips, molecule by molecule.
+
+    The companion to `descriptor_distribution`, which draws the spread ACROSS
+    molecules and cannot show what is inside each point. Here each molecule is a
+    row: a line from its lowest to its highest conformer value, one dot per
+    conformer sized by Boltzmann weight, and the condensed value the library
+    actually ships marked on top of them.
+
+    Read it the way the ICC is computed. If the lines barely overlap, the
+    between-molecule spread dominates and the descriptor is a property of the
+    ligand. If each line is longer than the staircase the marks climb, the
+    condensed value is mostly a statement about which conformers the search
+    found. The number is in `prof`; this is what the number is about.
+    """
+    rows = detail["rows"]
+    cond = detail["condensation"]
+    stem = detail["stem"]
+
+    xs, ys, ws, es, keys = [], [], [], [], []
+    for i, r in enumerate(rows):
+        for v, w, de in zip(r["values"], r["weights"],
+                            r["relative_energy_kcal"]):
+            if v is None:
+                continue
+            xs.append(v)
+            ys.append(i)
+            ws.append(0.0 if w is None else w)
+            es.append(de)
+            keys.append(r["key"])
+    # Area with the weight, floored so a 0%-populated conformer is still a
+    # visible dot: those are exactly the ones a _min or _max comes from, and
+    # hiding them would hide the thing the plot exists to show.
+    sizes = [4.0 + 12.0 * float(w) ** 0.5 for w in ws]
+
+    pts = ColumnDataSource(dict(x=xs, y=ys, size=sizes, key=keys,
+                                weight=[100.0 * w for w in ws], dE=es))
+    segs = ColumnDataSource(dict(
+        y=list(range(len(rows))),
+        x0=[r["min"] for r in rows], x1=[r["max"] for r in rows],
+        key=[r["key"] for r in rows], n=[r["n_conformers"] for r in rows],
+        spread=[r["spread"] for r in rows],
+        value=[r.get(cond) for r in rows],
+        structure=[(depict.png_data_uri(r["smiles"]) or "") if r.get("smiles")
+                   else "" for r in rows]))
+
+    height = max(260, 24 * len(rows) + 90)
+    fig = figure(width=760, height=height, tools=TOOLS,
+                 title=f"{stem}: conformers within each molecule, "
+                       f"against the _{cond} across molecules",
+                 x_axis_label=stem, y_axis_label="molecule",
+                 y_range=(-1, len(rows)))
+    fig.yaxis.visible = False
+    fig.ygrid.visible = False
+
+    bars = fig.segment(x0="x0", x1="x1", y0="y", y1="y", source=segs,
+                       line_width=3, color="#c8d2de")
+    dots = fig.scatter(x="x", y="y", source=pts, size="size", color="#4a6fa5",
+                       alpha=0.5, line_color=None)
+    marks = fig.scatter(x="value", y="y", source=segs, marker="diamond",
+                        size=13, color="#c0392b", line_color="#7b241c")
+
+    fig.add_tools(HoverTool(renderers=[marks, bars], tooltips="""
+      <div style="max-width:300px;font-family:sans-serif;font-size:11px">
+        <img src="@structure" style="display:block;margin-bottom:4px"/>
+        <div>_""" + cond + """: <b>@value{0.000}</b></div>
+        <div>conformers: <b>@n</b>, spanning <b>@spread{0.000}</b></div>
+        <div style="word-break:break-all;color:#667">@key</div>
+      </div>"""))
+    fig.add_tools(HoverTool(renderers=[dots], tooltips="""
+      <div style="font-family:sans-serif;font-size:11px">
+        <div>one conformer: <b>@x{0.000}</b></div>
+        <div>Boltzmann weight: <b>@weight{0.0}%</b></div>
+        <div>+<b>@dE{0.00}</b> kcal/mol above the lowest</div>
+      </div>"""))
+    fig.toolbar.logo = None
+
+    out = {"script": None, "div": None, "resources": resources(),
+           "legend": {
+               "bar": "the full range this molecule's conformers span",
+               "dot": "one conformer, area by Boltzmann weight",
+               "mark": f"the _{cond} value the database ships"},
+           **{k: v for k, v in detail.items() if k != "rows"}}
+    script, div = components(fig)
+    out["script"], out["div"] = script, div
+    if prof:
+        out["profile"] = prof
+    return out
