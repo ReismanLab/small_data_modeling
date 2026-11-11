@@ -4418,7 +4418,7 @@ const PICK_COLOURS = ["0x2b7bba", "0x3fa34d", "0xb9770e", "0x7d3c98", "0xc0392b"
 const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722", "0x3fa34d", "0x7d3c98",
                          "0xc0392b", "0x16a085"];
 const MAX_3D = OVERLAY_COLOURS.length;
-const OVERLAY_OPACITY = 0.55;
+const OVERLAY_OPACITY = 0.55;      // the starting point, not a fixed value
 // One pair fixes a position, two fix an axis, three fix an orientation. All
 // three are useful answers to different questions - "put these two atoms on
 // top of each other" is a perfectly good request - so each is computed with
@@ -4879,12 +4879,16 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
   // marking decides only which atoms are recoloured. Built as one effect, every
   // click re-ran zoomTo and threw away the rotation the chemist had just set up
   // to see the atom they were aiming at.
-  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour, m.opacity,
+  // Opacity is in the SECOND signature on purpose. It is a style, and a style
+  // change restyles; putting it in the first would rebuild the viewer and
+  // zoomTo on every step of the transparency slider, throwing away the view
+  // the chemist is dragging the slider to look at.
+  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour,
                                                  !!m.pickable, m.geometry || null,
                                                  m.marks || null]), show]);
   const marks = JSON.stringify([models.map(m => [m.siteAtom, m.marks || [],
-                                                 m.picks || [], m.fukui || null]),
-                                show]);
+                                                 m.picks || [], m.fukui || null,
+                                                 m.opacity]), show]);
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -5070,6 +5074,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     // most of the page. The warnings that stop the picture being misread are
     // not part of it and stay - see ConformerNote.
     notes: false,
+    // Overlay only: each structure's own construction rather than the first
+    // one's alone. On, because it is the comparison the overlay is for.
+    allConstructions: true,
   });
   const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
   // Side by side the alignment is opt-in: it is applied to the drawing, so
@@ -5080,6 +5087,11 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   // structures are framed the same way and turning one turns them all. Without
   // it the coordinates agree and the pictures still do not.
   const link = useRef(makeViewLink()).current;
+  // How see-through the overlaid structures are. Worth a control rather than a
+  // constant: two structures want something quite different from six, and the
+  // right value also depends on whether you are looking for where they agree
+  // or for the one place they do not.
+  const [opacity, setOpacity] = useState(OVERLAY_OPACITY);
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -5204,6 +5216,15 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
             <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
               one camera over every panel - drag any of them and the rest
               follow.</span>}
+          {mode === "overlay" &&
+            <span style={{ marginLeft: 8, fontSize: 12, whiteSpace: "nowrap" }}>
+              see-through{" "}
+              <input type="range" min="10" max="100" step="5"
+                     value={Math.round(100 * opacity)}
+                     onChange={e => setOpacity(Number(e.target.value) / 100)}
+                     style={{ verticalAlign: "middle", width: 110 }} />{" "}
+              <span className="muted">{num(100 * opacity, 0)}%</span>
+            </span>}
         </div>}
       {shown.length === 1 &&
         <p className="muted" style={{ fontSize: 11 }}>
@@ -5216,6 +5237,7 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
           {[["atoms", "atoms involved"], ["labels", "labels"],
             ["drops", "perpendiculars"], ["wedge", "angle between axes"],
             ["notes", "explanation"]]
+            .concat(mode === "overlay" ? [["allConstructions", "every structure's construction"]] : [])
             .map(([k, text]) =>
               <button type="button" key={k} onClick={() => toggle(k)}
                       className={`tag ${show[k] ? "blue" : ""}`}
@@ -5243,7 +5265,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               whatever this is set to: that an ensemble average has no structure
               and this is a stand-in, and that a min or max can come from a
               conformer nothing populates. Those are not explanations of the
-              picture, they are what stops it being read as something it is not.
+              picture, they are what stops it being read as something it is not.{" "}
+              <b>Every structure's construction</b> is overlay-only: with it
+              off, only the first structure's arrows are drawn.
             </p></Info>
         </div>}
 
@@ -5291,12 +5315,18 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
             <MolCanvas height={340} show={show} models={shown.map((smi, i) => ({
               xyz: xyzOf(smi),
               colour: OVERLAY_COLOURS[i % OVERLAY_COLOURS.length],
-              opacity: OVERLAY_OPACITY,
+              opacity,
               siteAtom: data[smi].site_atom,
               // Only the reference's construction is drawn: one set of arrows
               // is the point of comparison, and six overlaid would be a mess.
-              marks: smi === ref ? data[smi].site_atoms : null,
-              geometry: smi === ref ? data[smi].geometry : null,
+              // Every structure's own construction, each already moved into
+              // the frame its own coordinates are drawn in by `geomOf`, so an
+              // arrow always belongs to the molecule it is sitting on. Before
+              // `moveGeometry` existed only the reference could be drawn,
+              // because the others' arrows would have been left in the frame
+              // the structure no longer had.
+              marks: (show.allConstructions || smi === ref) ? data[smi].site_atoms : null,
+              geometry: (show.allConstructions || smi === ref) ? geomOf(smi) : null,
               picks: pickOf(smi).slice(0, (fits[smi] || {}).nPairs
                                           || pickOf(ref).length),
             }))} />
@@ -5306,8 +5336,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                   <span style={{ color: "#" + OVERLAY_COLOURS[i % OVERLAY_COLOURS.length].slice(2) }}>
                     &#9632;</span>{" "}{data[smi].conformer}
                   {smi === ref ? " (the frame)" : ""}</span>)}
-              {" "}All drawn translucent so the ones behind stay visible, and
-              only the first structure's construction is shown.
+              {" "}Drawn at {num(100 * opacity, 0)}% so the ones behind stay
+              visible.{" "}
+              {show.allConstructions
+                ? <>Every structure's own construction is drawn, each in the
+                    frame that structure is drawn in; the arrows keep their own
+                    colours (L, B5, B1) rather than the molecule's, so read
+                    which molecule an arrow belongs to from where it starts.</>
+                : <>Only the first structure's construction is drawn.</>}
               {" "}The reactivity map is not drawn here: the flat colour per
               molecule is what tells them apart, and a per-atom colour would
               take it away. It is on each structure under "Side by side".

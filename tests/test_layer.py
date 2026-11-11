@@ -6721,6 +6721,27 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_transparency_restyles_the_overlay_rather_than_rebuilding_it():
+    """MolCanvas has two signatures: one that rebuilds the viewer and zooms it,
+    and one that only restyles. Opacity has to be in the second. In the first,
+    every step of the transparency slider would tear the viewer down and
+    `zoomTo` again - throwing away the view the chemist is dragging the slider
+    in order to look at, and making the control feel broken on the exact
+    gesture it exists for. The geometry belongs in the first, since a different
+    structure IS a different picture.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    shape = re.search(r"const shape = JSON\.stringify\(.*?\]\);", src, re.S)
+    marks = re.search(r"const marks = JSON\.stringify\(.*?\]\);", src, re.S)
+    assert shape and marks, "the MolCanvas signatures have been renamed"
+    assert "m.opacity" not in shape.group(0), (
+        "opacity is in the rebuild signature, so the transparency slider "
+        "resets the camera on every step")
+    assert "m.opacity" in marks.group(0), "opacity is no longer applied at all"
+    assert "m.xyz" in shape.group(0) and "m.geometry" in shape.group(0)
+
+
 def test_the_two_warnings_under_a_structure_cannot_be_switched_off():
     """The prose under a 3D structure is behind a toggle and off by default,
     which is right for an explanation and wrong for a warning. Two of those
