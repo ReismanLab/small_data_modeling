@@ -6721,6 +6721,36 @@ def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
         "cannot be read.")
 
 
+def test_the_picked_atoms_stop_being_marked_once_the_alignment_is_applied():
+    """The pick markers are the largest spheres on the picture and they sit on
+    exactly the atoms the alignment was made in order to look at - the site the
+    descriptor names, more often than not, since that is the atom a chemist
+    clicks. Once the alignment is on they have done their job, so they stop
+    being drawn: both canvases take `hidePicks`, the list of them stays in
+    words underneath, and switching the alignment off brings them back to be
+    changed.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    hide = re.search(r"const hidePicks = ([^;]+);", src)
+    assert hide, "hidePicks is gone from app.jsx"
+    rule = hide.group(1)
+    # Only once an alignment is actually being applied: with no pairs picked
+    # there is nothing to hide, and hiding them unaligned would take away the
+    # only feedback that a click registered.
+    assert "anyFit" in rule and "aligned" in rule and '"overlay"' in rule
+    # Both views, or the markers come back in one of them.
+    picks = re.findall(r"picks: ([^\n]*)", src)
+    assert len(picks) >= 2, "the picks prop is no longer passed to both canvases"
+    assert all("hidePicks" in p for p in picks), (
+        f"a canvas still draws the picks unconditionally: {picks}")
+    # And the chemist is told where they went. Whitespace is collapsed first:
+    # the sentence is wrapped across lines in the JSX, so a literal search for
+    # it would fail on the line break rather than on the wording.
+    flat = " ".join(src.split())
+    assert "not marked on the structure while the alignment is on" in flat
+
+
 def test_transparency_restyles_the_overlay_rather_than_rebuilding_it():
     """MolCanvas has two signatures: one that rebuilds the viewer and zooms it,
     and one that only restyles. Opacity has to be in the second. In the first,

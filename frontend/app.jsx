@@ -5145,6 +5145,12 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     } catch (e) { fitNotes[smi] = `The alignment could not be computed: ${e.message}`; }
   });
   const anyFit = Object.keys(fits).length > 0;
+  // Once the alignment is applied the picked atoms have done their job, and
+  // their markers are the largest spheres on the picture - sitting on exactly
+  // the atoms the alignment was made to let you look at. So they stop being
+  // drawn while it is on. The list of them stays in words underneath, and
+  // switching the alignment off brings the markers back to be changed.
+  const hidePicks = anyFit && (mode === "overlay" || aligned);
   // The frame each structure is drawn in: aligned when asked for, its own
   // otherwise. Side by side it is a choice, because re-fitting on every click
   // would move the structure a chemist is in the middle of picking atoms on.
@@ -5209,13 +5215,14 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                     style={{ cursor: anyFit ? "pointer" : "default", border: 0,
                              marginLeft: 8, opacity: anyFit ? 1 : 0.5 }}
                     title={anyFit
-                      ? "Puts the others in this structure's frame and locks the views together."
+                      ? "Puts the others in this structure's frame, locks the views together, and stops marking the picked atoms so the geometry can be seen."
                       : "Pick the same atom on two structures first."}>
               aligned to {(data[shown[0]] || {}).conformer || "the first"}</button>}
           {mode === "side" && aligned && anyFit &&
             <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
               one camera over every panel - drag any of them and the rest
-              follow.</span>}
+              follow, and the picked atoms are no longer marked so the geometry
+              on them can be seen. Switch this off to change them.</span>}
           {mode === "overlay" &&
             <span style={{ marginLeft: 8, fontSize: 12, whiteSpace: "nowrap" }}>
               see-through{" "}
@@ -5327,8 +5334,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               // the structure no longer had.
               marks: (show.allConstructions || smi === ref) ? data[smi].site_atoms : null,
               geometry: (show.allConstructions || smi === ref) ? geomOf(smi) : null,
-              picks: pickOf(smi).slice(0, (fits[smi] || {}).nPairs
-                                          || pickOf(ref).length),
+              picks: hidePicks ? []
+                : pickOf(smi).slice(0, (fits[smi] || {}).nPairs
+                                       || pickOf(ref).length),
             }))} />
             <p className="muted" style={{ fontSize: 11 }}>
               {shown.map((smi, i) =>
@@ -5382,7 +5390,8 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                         <MolCanvas models={[{ xyz: xyzOf(smi), siteAtom: d.site_atom,
                                               marks: d.site_atoms, geometry: geomOf(smi),
                                               fukui: fukuiFor(smi),
-                                              picks: pickOf(smi), pickable: true }]}
+                                              picks: hidePicks ? [] : pickOf(smi),
+                                              pickable: true }]}
                                    show={show} link={link} linkId={smi}
                                    onPick={(_, ai) => addPick(smi, ai)} />
                         {useFit(smi) && show.notes &&
@@ -5403,7 +5412,11 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                           {pickOf(smi).length
                             ? <> <button type="button" className="link"
                                          onClick={() => setPicks(p => ({ ...p, [smi]: [] }))}>
-                                  clear</button></>
+                                  clear</button>
+                                {hidePicks
+                                  ? <span className="muted"> - not marked on the
+                                      structure while the alignment is on</span>
+                                  : null}</>
                             : null}
                         </div>}
                       </>
