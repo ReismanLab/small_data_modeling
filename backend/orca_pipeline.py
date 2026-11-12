@@ -291,6 +291,51 @@ def scan(root: str) -> dict:
 # --------------------------------------------------------------------------- #
 # connecting one
 # --------------------------------------------------------------------------- #
+
+# The pipeline's own default when a quadrant entry sets no radius
+# (`orca_descriptors.quadrant_radius`). Written here because a spec that leaves
+# it out still has a definite radius, and a drawing of the wrong sphere is not
+# obviously wrong.
+QUADRANT_RADIUS_DEFAULT = 6.5
+
+
+def vbur_frames(spec: dict) -> dict:
+    """The octant/quadrant frames a spec declares, keyed by the column label.
+
+    A quadrant entry is `(centre, z1, z2, xz...)` in the pipeline's own order
+    (`orca_descriptors._quadrant_frame`): the mean of `z1`/`z2` sets the z axis
+    and the rest fix the xz plane. The labels are the spec's atom labels, so
+    they resolve against the numbering table exactly as a site does - no SMARTS
+    guess enters anywhere.
+
+    A spec with no quadrants gets `{}`, which is the honest answer: that
+    library has no octant columns either.
+    """
+    xyz = (((spec.get("descriptors") or {}).get("orca") or {}).get("xyz") or {})
+    out = {}
+    for i, entry in enumerate(xyz.get("quadrants") or []):
+        if isinstance(entry, dict):
+            atoms = list(entry.get("atoms") or [])
+            label = entry.get("label")
+            exclude = list(entry.get("exclude") or [])
+            radius = entry.get("radius")
+        else:
+            atoms = list(entry or [])
+            label, exclude, radius = None, [], None
+        if len(atoms) < 4:
+            continue                     # the pipeline refuses these too
+        out[str(label or "_".join(atoms))] = {
+            "centre": atoms[0],
+            "z_axis_atoms": atoms[1:3],
+            "xz_plane_atoms": atoms[3:],
+            "exclude": exclude,
+            "radius": float(radius if radius is not None
+                            else QUADRANT_RADIUS_DEFAULT),
+            "include_hs": True,
+            "source": f"spec {spec.get('name')}, descriptors.orca.xyz.quadrants[{i}]",
+        }
+    return out
+
 def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
     """A metadata.json from what the spec actually says.
 
@@ -351,6 +396,12 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
                 f"recorded per conformer in {lib['numbering_csv']}."),
         },
         "exclude_columns": list(BOOKKEEPING),
+        # The frame the octant and quadrant columns are signs in. Read from the
+        # spec because it is NOWHERE else: three settings - the centre, the z
+        # direction, the atom fixing the xz plane - that cannot be recovered
+        # from a structure or a column name. Without it `%Vbur_Ni_octant_+,+,+`
+        # can be drawn as a sphere and not as the sector it names.
+        "vbur_frames": vbur_frames(spec),
     }
 
 

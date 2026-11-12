@@ -4780,6 +4780,19 @@ const STERIMOL_COLOURS = { L: "0x2e8b57", B5: "0x7d3c98", B1: "0xb9770e" };
 // is the quantity itself rather than part of the scaffolding around it.
 const PYRAMID_COLOUR = "0xd85436";
 const WEDGE_COLOUR = "0x5d6d7e";
+// The buried-volume sector a descriptor names, kept off the construction
+// colour: the sphere is the scaffolding and the sector is the quantity.
+const SECTOR_COLOUR = "0xd97706";
+const PLANE_COLOUR = "0x5d6d7e";
+// One colour per frame axis, because three arrows from the same point are
+// otherwise one shape - the same reason the Sterimol arrows have three.
+const FRAME_COLOURS = { x: "0xb9770e", y: "0x2e8b57", z: "0x7d3c98" };
+// How the octant and quadrant labels in a column name map onto sign triples.
+// The backend serves the same table (`vbur.OCTANT_SIGNS`); this one only says
+// which patch of the sphere each belongs to.
+const SECTOR_PARTITIONS = { hemisphere: 1, quadrant: 2, octant: 3 };
+// Every kind drawn as a sphere with an occupancy inside it.
+const BURIED_KINDS = { sphere: 1, ...SECTOR_PARTITIONS };
 
 /* --- the reactivity map ----------------------------------------------------
 
@@ -4811,6 +4824,231 @@ function xyzCoords(text) {
 
 function midpoint(a, b) {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}
+
+/* --- the buried-volume sphere, what fills it, and its sectors ---------------
+
+   Three things that are easy to conflate and are drawn differently on purpose.
+
+   The SPHERE is the measurement's boundary: a wireframe, because a solid one
+   of radius 5 A hides the molecule it is measured on.
+
+   The HARD SURFACE is what the number counts - the van der Waals spheres of
+   the atoms reaching into it, at the radii the calculation used, with the
+   atoms it excluded simply not drawn. Off by default: it fills the sphere, so
+   it is what you turn on to see the occupancy and off to see the structure.
+
+   The SECTORS are the octants, quadrants and hemispheres the handed columns
+   name. They need the calculation's own axis frame, which the backend serves
+   or refuses - nothing here invents one, so an absent frame draws no sector
+   rather than a plausible wrong one. */
+
+function vcomb(origin, axes, a, b, c) {
+  return { x: origin.x + a * axes.x[0] + b * axes.y[0] + c * axes.z[0],
+           y: origin.y + a * axes.x[1] + b * axes.y[1] + c * axes.z[1],
+           z: origin.z + a * axes.x[2] + b * axes.y[2] + c * axes.z[2] };
+}
+
+/* A point of the sphere's surface at polar angle `th` from +z and azimuth
+   `ph` measured from +x towards +y - the frame the sign labels are signs in. */
+function onSphere(origin, axes, R, th, ph) {
+  return vcomb(origin, axes, R * Math.sin(th) * Math.cos(ph),
+               R * Math.sin(th) * Math.sin(ph), R * Math.cos(th));
+}
+
+/* The angular range of one sector, as [phi0, phi1, theta0, theta1].
+   `signs` is the column's own label: "+", "+,-" or "+,-,+". The azimuth
+   quarters follow the sign of x then y, which is what makes quadrant "+,-"
+   the one below "+,+" rather than beside it. */
+function sectorRange(signs) {
+  const p = String(signs).split(",");
+  const HALF = Math.PI / 2;
+  if (p.length === 1)                      // hemisphere: split on x alone
+    return p[0] === "+" ? [-HALF, HALF, 0, Math.PI]
+                        : [HALF, 3 * HALF, 0, Math.PI];
+  const quarter = { "+,+": [0, HALF], "-,+": [HALF, Math.PI],
+                    "-,-": [Math.PI, 3 * HALF], "+,-": [3 * HALF, 2 * Math.PI]
+                  }[p[0] + "," + p[1]];
+  if (!quarter) return null;
+  if (p.length === 2) return [quarter[0], quarter[1], 0, Math.PI];
+  return p[2] === "+" ? [quarter[0], quarter[1], 0, HALF]
+                      : [quarter[0], quarter[1], HALF, Math.PI];
+}
+
+/* Every sector of a partition, in the spelling the columns use. */
+function sectorsOf(partition) {
+  if (partition === "hemisphere") return ["+", "-"];
+  const q = ["+,+", "-,+", "-,-", "+,-"];
+  if (partition === "quadrant") return q;
+  return q.map(x => x + ",+").concat(q.map(x => x + ",-"));
+}
+
+/* The curved outer face of one sector, as a double-sided mesh plus the arcs
+   of its boundary. The arcs matter: a translucent patch seen edge-on is a
+   line, and a reader turning the molecule should not lose the sector. */
+function drawSector(v, origin, axes, R, signs, colour, opacity) {
+  const range = sectorRange(signs);
+  if (!range) return null;
+  const [p0, p1, t0, t1] = range;
+  const N = 12;
+  const verts = [], faces = [];
+  for (let i = 0; i <= N; i++) {
+    const th = t0 + (t1 - t0) * i / N;
+    for (let j = 0; j <= N; j++)
+      verts.push(onSphere(origin, axes, R, th, p0 + (p1 - p0) * j / N));
+  }
+  for (let i = 0; i < N; i++)
+    for (let j = 0; j < N; j++) {
+      const a = i * (N + 1) + j, b = a + 1, c = a + N + 1, d = c + 1;
+      // Both windings: a one-sided face vanishes as soon as the molecule is
+      // turned over, which is exactly when the sector is being looked for.
+      faces.push(a, b, d, a, d, b, a, d, c, a, c, d);
+    }
+  v.addCustom({ vertexArr: verts, faceArr: faces, color: colour,
+                opacity: opacity });
+  const arc = (fn) => {
+    for (let i = 0; i < N; i++)
+      v.addCylinder({ start: fn(i / N), end: fn((i + 1) / N), radius: 0.03,
+                      color: colour, fromCap: 1, toCap: 1 });
+  };
+  arc(u => onSphere(origin, axes, R, t0 + (t1 - t0) * u, p0));
+  arc(u => onSphere(origin, axes, R, t0 + (t1 - t0) * u, p1));
+  if (t0 > 1e-6) arc(u => onSphere(origin, axes, R, t0, p0 + (p1 - p0) * u));
+  if (t1 < Math.PI - 1e-6)
+    arc(u => onSphere(origin, axes, R, t1, p0 + (p1 - p0) * u));
+  // Where to put this sector's own percentage: out along the middle of it.
+  return onSphere(origin, axes, 0.62 * R, (t0 + t1) / 2, (p0 + p1) / 2);
+}
+
+/* One dividing plane, as a translucent disc of the sphere's own radius: the
+   plane spanned by two of the frame's axes. Drawn rather than left implicit
+   because "which side of what" is the whole content of a sign label. */
+function drawPlane(v, origin, axes, R, u, w, colour) {
+  const N = 48;
+  const verts = [origin], faces = [];
+  for (let i = 0; i <= N; i++) {
+    const a = 2 * Math.PI * i / N;
+    verts.push(vcomb(origin, axes,
+                     R * (u === "x" ? Math.cos(a) : w === "x" ? Math.sin(a) : 0),
+                     R * (u === "y" ? Math.cos(a) : w === "y" ? Math.sin(a) : 0),
+                     R * (u === "z" ? Math.cos(a) : w === "z" ? Math.sin(a) : 0)));
+  }
+  for (let i = 1; i <= N; i++) faces.push(0, i, i + 1, 0, i + 1, i);
+  v.addCustom({ vertexArr: verts, faceArr: faces, color: colour, opacity: 0.12 });
+}
+
+/* One atom's van der Waals sphere, CUT OFF at the measured sphere.
+
+   Clipped rather than drawn whole, because the quantity is the part of the
+   measured sphere these fill: at radius 3 A on a donor atom almost every atom
+   of the ligand reaches in, and drawing them entire buries the sphere in a
+   blob of molecule - the picture then shows which atoms are near, which is
+   not what the number counts.
+
+   The cut is per triangle: a facet with any vertex outside the sphere is
+   dropped, so the edge is ragged by at most one facet of the tessellation
+   below, which at this resolution is well under the thickness of the
+   wireframe it is cut against. */
+function drawClipped(v, c, r, centre, R, colour) {
+  const N = 16, verts = [], inside = [];
+  for (let i = 0; i <= N; i++) {
+    const th = Math.PI * i / N;
+    for (let j = 0; j <= 2 * N; j++) {
+      const ph = Math.PI * j / N;
+      const p = { x: c.x + r * Math.sin(th) * Math.cos(ph),
+                  y: c.y + r * Math.sin(th) * Math.sin(ph),
+                  z: c.z + r * Math.cos(th) };
+      const dx = p.x - centre.x, dy = p.y - centre.y, dz = p.z - centre.z;
+      verts.push(p);
+      inside.push(dx * dx + dy * dy + dz * dz <= R * R);
+    }
+  }
+  const W = 2 * N + 1, faces = [];
+  for (let i = 0; i < N; i++)
+    for (let j = 0; j < 2 * N; j++) {
+      const a = i * W + j, b = a + 1, d = a + W, e = d + 1;
+      if (!(inside[a] && inside[b] && inside[d] && inside[e])) continue;
+      // ONE winding, unlike the flat faces elsewhere here: duplicating a lit
+      // opaque triangle puts two coincident surfaces in the depth buffer and
+      // the sphere comes out speckled black where they fight.
+      faces.push(a, b, e, a, e, d);
+    }
+  if (faces.length)
+    v.addCustom({ vertexArr: verts, faceArr: faces, color: colour,
+                  opacity: 0.95 });
+}
+
+
+function drawBuried(v, geom, centre, pts, show, label) {
+  const R = geom.radius || 1;
+  // The hard surface first, so the wireframe and the sectors sit on top of it
+  // rather than inside it.
+  if (show.vburSurface) {
+    const el = window.$3Dmol && window.$3Dmol.elementColors
+      ? window.$3Dmol.elementColors.Jmol : null;
+    ((geom.occupancy || {}).atoms || []).forEach(a => {
+      const p = pts[a.index];
+      if (!p) return;
+      drawClipped(v, p, a.radius, centre, R,
+                  (el && el[a.element]) || "0x999999");
+    });
+  }
+  v.addSphere({ center: centre, radius: R, color: CONSTRUCTION_COLOUR,
+                opacity: 0.25, wireframe: true });
+  const axes = geom.frame;
+  const want = show.vburPartition
+    || (SECTOR_PARTITIONS[geom.kind] ? geom.kind : null);
+  if (!axes || !want) return;
+  // The frame itself: three arrows, one per axis, so the signs in the column
+  // name can be read off the picture. The z arrow points away from the atoms
+  // that define it - the calculation's own convention, stated in the prose.
+  if (show.vburAxes !== false) {
+    ["x", "y", "z"].forEach(k => {
+      const end = vcomb(centre, axes, k === "x" ? R : 0, k === "y" ? R : 0,
+                        k === "z" ? R : 0);
+      v.addArrow({ start: centre, end, radius: 0.05, radiusRatio: 2.5,
+                   color: FRAME_COLOURS[k] });
+      label(`+${k}`, end, FRAME_COLOURS[k]);
+    });
+  }
+  const planes = [["y", "z"]];                       // x = 0, the hemispheres
+  if (want !== "hemisphere") planes.push(["x", "z"]); // y = 0, the quadrants
+  if (want === "octant") planes.push(["x", "y"]);     // z = 0, the octants
+  planes.forEach(([u, w]) => drawPlane(v, centre, axes, R, u, w, PLANE_COLOUR));
+  const values = ((geom.buried || {})[want + "s"]) || {};
+  // The sectors nest: the octant `-,+,+` lies in quadrant `-,+` and in
+  // hemisphere `-`. So switching an octant descriptor to quadrants fills in
+  // the quadrant it belongs to, which is the whole content of the N1/N2
+  // hemisphere rule. Going the other way names nothing - a quadrant is not
+  // one octant - and nothing is filled.
+  const parts = String(geom.signs || "").split(",").filter(Boolean);
+  const depth = SECTOR_PARTITIONS[want];
+  const named = parts.length >= depth ? parts.slice(0, depth).join(",") : null;
+  sectorsOf(want).forEach(sig => {
+    const isNamed = sig === named;
+    // Only the sector the column names is filled in, so the picture answers
+    // "which of these eight is my descriptor" at a glance. The other seven
+    // are numbered only when the partition was ASKED for: eight boxes over
+    // one molecule is unreadable, and on an octant column the default view
+    // would always have shown them.
+    const at = isNamed
+      ? drawSector(v, centre, axes, R, sig, SECTOR_COLOUR, 0.45)
+      : onSphereCentre(centre, axes, R, sig);
+    const val = values[sig];
+    if (!at || val === null || val === undefined) return;
+    if (isNamed || show.vburPartition)
+      label(`${sig}  ${val.toFixed(1)}%`, at,
+            isNamed ? SECTOR_COLOUR : PLANE_COLOUR);
+  });
+}
+
+/* Where an undrawn sector's label goes: the same place its patch would have
+   put it, without the patch. */
+function onSphereCentre(origin, axes, R, signs) {
+  const range = sectorRange(signs);
+  if (!range) return null;
+  const [p0, p1, t0, t1] = range;
+  return onSphere(origin, axes, 0.62 * R, (t0 + t1) / 2, (p0 + p1) / 2);
 }
 
 /* The cylinders, sphere and label of one geometry block, added to the viewer.
@@ -4867,11 +5105,8 @@ function drawConstruction(v, geom, xyz, model, show) {
     label(geom.text, foot, PYRAMID_COLOUR);
     return;
   }
-  if (geom.kind === "sphere") {
-    // Wireframe, because a solid sphere of radius 3.5 A hides the molecule it
-    // is measured on - which is the thing being looked at.
-    v.addSphere({ center: at[0], radius: geom.radius || 1,
-                  color: CONSTRUCTION_COLOUR, opacity: 0.25, wireframe: true });
+  if (geom.kind === "sphere" || SECTOR_PARTITIONS[geom.kind]) {
+    drawBuried(v, geom, at[0], pts, show, label);
   } else {
     for (let i = 0; i + 1 < at.length; i++)
       v.addCylinder({ start: at[i], end: at[i + 1], radius: 0.05,
@@ -4940,7 +5175,7 @@ function drawConstruction(v, geom, xyz, model, show) {
   // the chord instead it lands on top of the arc it is labelling.
   const arc = geom.arc || [];
   let anchor;
-  if (geom.kind === "sphere") anchor = at[0];
+  if (geom.kind === "sphere" || SECTOR_PARTITIONS[geom.kind]) anchor = at[0];
   else if (arc.length) {
     const m = arc[Math.floor(arc.length / 2)], o = at[1];
     anchor = { x: o.x + 1.6 * (m[0] - o.x), y: o.y + 1.6 * (m[1] - o.y),
@@ -4956,7 +5191,8 @@ function drawConstruction(v, geom, xyz, model, show) {
    pickable. Atoms are selected on `index` and not `serial`, because 3Dmol
    numbers an xyz model's atoms from 0 and the 1-based serial highlights the
    atom AFTER the one meant. */
-const SHOW_ALL = { atoms: true, labels: true, drops: true, wedge: false };
+const SHOW_ALL = { atoms: true, labels: true, drops: true, wedge: false,
+                   vburSurface: false, vburPartition: null, vburAxes: true };
 
 /* --- one camera over several canvases --------------------------------------
 
@@ -5144,9 +5380,17 @@ function ConformerNote({ d, verbose = false }) {
           : ""}
       </p>}
       {verbose && d.geometry && <p className="muted" style={{ fontSize: 11 }}>
-        {d.geometry.kind === "sphere"
-          ? <>The blue wireframe is {d.geometry.text} - the sphere the buried
-              volume is the fraction of.</>
+        {BURIED_KINDS[d.geometry.kind]
+          ? <>The blue wireframe is the sphere the buried volume is the
+              fraction of; drawn on it, {d.geometry.text}, recomputed from the
+              coordinates shown rather than read off the table, so a
+              disagreement with the value on the card means this is not the
+              conformer that value came from.{" "}
+              {(d.geometry.occupancy || {}).note}{" "}
+              {d.geometry.buried ? `The percentage is ${d.geometry.buried.method}.` : ""}
+              {(d.geometry.frame || {}).note ? " " + d.geometry.frame.note : ""}
+              {(d.geometry.frame || {}).source
+                ? ` The frame comes from ${d.geometry.frame.source}.` : ""}</>
           // A surface carries no recomputed number, so it must not borrow the
           // sentence that promises one: its own note says why.
           : d.geometry.kind === "surface"
@@ -5202,6 +5446,16 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const [show, setShow] = useState({
     atoms: true, labels: true, drops: true,
     wedge: /angle/i.test(String(name).split("::").pop()),
+    // The van der Waals spheres that fill the buried-volume sphere. Off: they
+    // are the quantity, and they also hide the molecule underneath, so it is
+    // the one thing here that is turned on to answer a question and off again.
+    vburSurface: false,
+    // Which partition of the sphere to draw. `null` means "whatever the
+    // descriptor is" - a plain %Vbur gets none, an octant column gets its
+    // octants - so the control only has to be touched to ask for a partition
+    // the descriptor did not name.
+    vburPartition: null,
+    vburAxes: true,
     // The explanation of the picture, off by default: it is several
     // paragraphs under every structure and with six of them on screen it is
     // most of the page. The warnings that stop the picture being misread are
@@ -5311,6 +5565,13 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     return { values: f[fukuiKind], max: fukuiMax, kind: fukuiKind };
   };
   const anyFukui = shown.some(smi => (data[smi].fukui || {}).ok);
+  // The buried-volume controls are offered only for a buried-volume
+  // descriptor, and the sector buttons only where a frame actually resolved:
+  // a disabled button with a reason beats one that draws invented axes.
+  const anyBuried = shown.some(smi => BURIED_KINDS[
+    ((data[smi].geometry || {}).kind)]);
+  const anyFrame = shown.some(smi => (data[smi].geometry || {}).frame);
+  const frameNote = shown.map(smi => data[smi].vbur_frame_note).find(Boolean);
   const fukuiReason = shown.map(smi => (data[smi].fukui || {}).reason)
     .find(Boolean);
 
@@ -5409,6 +5670,53 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               <b>Every structure's construction</b> is overlay-only: with it
               off, only the first structure's arrows are drawn.
             </p></Info>
+        </div>}
+
+      {anyBuried &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Buried volume:</span>
+          <button type="button" onClick={() => toggle("vburSurface")}
+                  className={`tag ${show.vburSurface ? "blue" : ""}`}
+                  style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+            solid atoms inside the sphere</button>
+          {[["", "as measured"], ["hemisphere", "hemispheres"],
+            ["quadrant", "quadrants"], ["octant", "octants"]].map(([k, text]) =>
+            <button type="button" key={k || "as"} disabled={!!k && !anyFrame}
+                    onClick={() => setShow(p => ({ ...p, vburPartition: k || null }))}
+                    className={`tag ${(show.vburPartition || "") === k ? "blue" : ""}`}
+                    style={{ cursor: (!k || anyFrame) ? "pointer" : "default",
+                             border: 0, marginRight: 4,
+                             opacity: (!k || anyFrame) ? 1 : 0.5 }}>
+              {text}</button>)}
+          {anyFrame &&
+            <button type="button" onClick={() => toggle("vburAxes")}
+                    className={`tag ${show.vburAxes ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              frame axes</button>}
+          <Info title="The sphere, what fills it, and its sectors">
+            <p className="hint">
+              <b>Solid atoms inside the sphere</b> draws the van der Waals
+              sphere of every atom that reaches into the measured one, at the
+              radii the calculation itself used - so the buried fraction is
+              the part of the wireframe these fill. Atoms the calculation
+              excluded are not drawn at all, and the note under the structure
+              names them. It is off to start with because it hides the
+              molecule.{" "}
+              <b>As measured</b> draws whatever the descriptor is: nothing for
+              a plain %Vbur, its own octant for an octant column. The other
+              three draw that partition of the same sphere whatever the
+              descriptor is, with every sector's percentage recomputed from
+              the geometry on screen - the sector the column names is filled
+              in, the rest are numbers only.{" "}
+              <b>Frame axes</b> are the x, y and z the sign labels are signs
+              in. They are the calculation's own setting, not something that
+              can be read off a structure, so where a library does not record
+              them the three sector buttons are disabled and the note says
+              what to add.
+            </p></Info>
+          {!anyFrame && frameNote &&
+            <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+              {frameNote}</p>}
         </div>}
 
       {(anyFukui || fukuiReason) &&

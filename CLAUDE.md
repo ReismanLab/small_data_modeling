@@ -661,6 +661,75 @@ tells a twist from its mirror image - so it is printed with its sign and the
 IUPAC convention it is measured under. The regression test reflects a molecule
 and asserts the angle does not move while the dihedral flips.
 
+**The buried-volume sphere can be filled in, and its sectors drawn**
+(`backend/vbur.py`, the "Buried volume" controls on the 3D panel). Three things
+that look like one and are not:
+
+- **The sphere** stays a wireframe - a solid 5 Å ball hides the molecule it is
+  measured on.
+- **The hard surface** is what the number counts: the van der Waals spheres of
+  the atoms reaching into it, **clipped at the sphere**. Not clipped it is a
+  blob of whole molecule - at 3 Å on a donor atom 29 of 36 atoms qualify - and
+  the picture then shows which atoms are near rather than what is buried. The
+  clip is per triangle of a 16×32 tessellation, one winding only: duplicating
+  a lit opaque triangle for the second winding puts two coincident surfaces in
+  the depth buffer and the ball comes out speckled black.
+- **The sectors** are the hemispheres, quadrants and octants. They nest, and
+  the drawing follows: an octant column switched to quadrants fills in the
+  quadrant that octant lies in, which is exactly the N1/N2 hemisphere rule.
+  Only the named sector is filled; the other seven are numbered only when the
+  partition was asked for, since eight label boxes over one molecule is
+  unreadable.
+
+**The axis frame is not recoverable and is therefore declared, never guessed**
+(`vbur_frames` in the library's metadata, written by `orca_pipeline.vbur_frames`
+from the spec's `descriptors.orca.xyz.quadrants`). A frame is three settings of
+the calculation - the centre, the z direction, the atom fixing the xz plane -
+and nothing in a structure or a column name says what they were. A library
+without one keeps the sphere and the hard surface, and the three sector buttons
+are disabled with the reason and the fix. **A wrong frame does not look wrong**:
+it permutes the octants in pairs, and every value still reads as a buried
+volume.
+
+**It is morfeus' frame, followed exactly, and the sign of z is the trap.**
+morfeus rotates the mean of `z_axis_atoms` onto **-z**, not +z, and fixes +y as
+`cross(v_xz, v_z)`. Taking the obvious +z flips two of the three signs. The
+percentages are recomputed on a 0.1 Å lattice (Bondi radii × 1.17, the centre
+always excluded, hydrides excluded where the frame says so), so they agree with
+morfeus and with the library's own columns to **under 0.1 percentage points** -
+verified on real conformers for all eight octants, all four quadrants and the
+total. A sector is a percentage of its own eighth, so the eight octants
+**average** to the total and never sum to it.
+
+**The frame's exclusions belong to the frame, not to every %Vbur column.**
+`%Vbur_atom_Ni_radius_5.0` and `%Vbur_Ni_octant_*` were written by different
+calls: measured on one conformer, 36.8% against 33.1%, the difference being the
+two hydrides the quadrant frame excludes. A plain sphere therefore borrows the
+frame's *axes* - which are a property of the molecule - and never its radius or
+its exclusions.
+
+**A connected numbering table can be older than the descriptor table it
+belongs to, and nothing said so** - which is how the frame check found it.
+Five of the installed `nih2_*_gxtb` libraries held the `20261109` numbering
+against `20261110` descriptors, so for every molecule whose N1/N2 the
+`20261110` hemisphere pass swapped, the marked site atoms and the drawn
+octants were the other nitrogen's. Measured on `BCXWBFWXWGPUJW`: the eight
+octants came back as a clean permutation of the column, out by up to **34.7
+percentage points**, while two other molecules agreed to 0.05. Re-connecting
+each library from its pipeline spec fixed all five (worst disagreement now
+0.086 points), and `nih2_goat_nif1_ewin6` was re-connected as well - its
+overlay named a `20261112` numbering table that **does not exist**, so its 3D
+view was refusing outright. The `20261112` run wrote no numbering table of its
+own; that the `20261110` one still describes its descriptors was checked the
+same way (32 octants over 4 molecules, worst 0.097) rather than assumed.
+
+**The octant check is the only thing that catches this**, and that is the
+general point: a stale numbering table changes WHICH atom a label names
+without changing one column name, one count or one file date that the
+interface shows. `LNiH2_library_002` is deliberately left on its `20260923`
+table - its numbering is not stale, and re-connecting it would move it to a
+different library version (`20261111`), which is a decision and not a repair.
+
 **Sterimol is the exception and the discrepancy is expected.** L, B1 and B5 have
 directions that no table carries, so `sterimol.py` recomputes the whole
 construction: the substituent is what stays attached to the second atom once

@@ -242,7 +242,21 @@ _SITE_RE = re.compile(
 
 # kind -> how many atoms it is measured on, and what to draw.
 ARITY = {"distance": 2, "angle": 3, "dihedral": 4, "axis": 2, "sphere": 1,
-         "pyramid": 1, "surface": 1}
+         "pyramid": 1, "surface": 1,
+         # A sector names ONE atom - the centre of the sphere. The two or three
+         # further atoms its frame needs are not in the name: they are the
+         # calculation's own setting, read from the library's `vbur_frames`.
+         "hemisphere": 1, "quadrant": 1, "octant": 1}
+
+# A sector of a buried-volume sphere and how many signs its label carries.
+SECTOR_KINDS = {"hemisphere": 1, "quadrant": 2, "octant": 3}
+
+# `%Vbur_Ni_octant_-,+,+_min` with an EN DASH, which is how the pipeline and
+# BUNNY both spell the minus. Matched on either, so a sector can be recognised
+# whichever dash the library used.
+SECTOR_RE = re.compile(
+    r"_(hemisphere|quadrant|octant)_((?:[-+\u2010-\u2015\u2212]\s*,?\s*)+)",
+    re.IGNORECASE)
 
 
 def sites_in(name: str) -> list[str]:
@@ -310,6 +324,7 @@ def measurement(name: str) -> dict:
     low = stem.lower()
     m = RADIUS_RE.search(stem)
     radius = float(m.group(1)) if m else None
+    sector = _sector(stem)
 
     kind = "atoms"
     # Sterimol first: `B1-B5_angle_Ni-N1` carries the word "angle" but is a
@@ -317,6 +332,11 @@ def measurement(name: str) -> dict:
     if len(found) >= 2 and (low.startswith("sterimol") or low.startswith("l_")
                             or low.startswith("b1") or low.startswith("b5")):
         kind = "axis"
+    elif sector and found:
+        # Before the plain sphere: an octant name carries no radius of its own
+        # (the frame's radius is the calculation's setting), so the radius test
+        # below would never fire and the sector would be drawn as a bare atom.
+        kind = sector["kind"]
     elif radius is not None and "vbur" in low and found:
         kind = "sphere"
     elif len(found) >= 4 and low.startswith("dihed"):
@@ -333,5 +353,35 @@ def measurement(name: str) -> dict:
         # of them. `SASA_C1` names an atom and gets that atom's patch.
         kind = "surface"
     n = ARITY.get(kind)
-    return {"name": name, "kind": kind, "sites": found[:n] if n else found,
-            "radius": radius, "all_sites": found}
+    out = {"name": name, "kind": kind, "sites": found[:n] if n else found,
+           "radius": radius, "all_sites": found}
+    if kind in SECTOR_KINDS:
+        out["signs"] = sector["signs"]
+        # The frame is named by the label the column carries between `%Vbur_`
+        # and `_octant`, which need not be the centre atom's own label - the
+        # pipeline lets a quadrant entry be labelled anything. Falling back to
+        # the site is right for every library connected here and wrong silently
+        # for none, because an unknown frame label is refused by name.
+        out["frame"] = sector["label"] or (found[0] if found else None)
+    return out
+
+
+def _sector(stem: str) -> dict | None:
+    """`{kind, signs, label}` for a quadrant/octant/hemisphere column, else None.
+
+    `signs` is normalised to ASCII `+`/`-` so it can be compared with the
+    drawing's own sector keys; the library's en dash never leaves this module.
+    """
+    m = SECTOR_RE.search(stem)
+    if not m:
+        return None
+    kind = m.group(1).lower()
+    raw = m.group(2)
+    for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+        raw = raw.replace(dash, "-")
+    signs = [s for s in re.split(r"[,\s]+", raw.strip()) if s in ("+", "-")]
+    if len(signs) != SECTOR_KINDS[kind]:
+        return None                      # a name we do not understand, not a guess
+    head = stem[: m.start()]
+    label = head.split("_", 1)[1] if "_" in head else ""
+    return {"kind": kind, "signs": ",".join(signs), "label": label or None}

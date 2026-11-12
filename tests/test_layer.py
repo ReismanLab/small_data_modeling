@@ -7910,5 +7910,148 @@ def test_the_alternatives_table_survives_a_library_with_no_conformers():
     assert per[0]["candidates"][0]["spread"]["verdict"] == "unavailable"
 
 
+# --------------------------------------------------------------------------- #
+# the buried-volume sphere, its occupancy and its sectors
+# --------------------------------------------------------------------------- #
+def test_an_octant_column_is_parsed_as_a_sector_and_not_as_a_bare_atom():
+    """`%Vbur_Ni_octant_-,+,+` carries NO radius, so the radius test that
+    recognises a plain `%Vbur_Ni_3.5A` cannot fire on it and the descriptor was
+    classified `atoms` - one marked nickel and nothing else drawn. It is also
+    written with an EN DASH in both BUNNY and the pipeline, so a parser that
+    looks for ASCII `-` finds nothing and the sector is silently never
+    highlighted, which reads as a bug in the drawing rather than in one
+    character.
+    """
+    from backend import names
+    m = names.measurement("%Vbur_Ni_octant_\u2013,+,+_min")
+    assert m["kind"] == "octant", m["kind"]
+    assert m["signs"] == "-,+,+", m["signs"]
+    assert m["sites"] == ["Ni"] and m["frame"] == "Ni"
+    q = names.measurement("%Vbur_Ni_quadrant_+,+_Boltz")
+    assert q["kind"] == "quadrant" and q["signs"] == "+,+"
+    # The plain sphere must keep its own kind and its radius.
+    sph = names.measurement("%Vbur_atom_C1_radius_3.5_min")
+    assert sph["kind"] == "sphere" and sph["radius"] == 3.5
+    assert "signs" not in sph
+
+
+def test_the_centre_atom_is_never_part_of_the_buried_volume():
+    """morfeus always adds the metal to the excluded set, whatever the caller
+    asked for: a nickel filling its own 2 A sphere would make every %Vbur at
+    short radius meaningless. Drawing its van der Waals sphere as part of the
+    hard surface would show a volume the number does not count.
+    """
+    from backend import vbur
+    el = ["Ni", "C", "H"]
+    X = [[0, 0, 0], [1.9, 0, 0], [3.2, 0, 0]]
+    got = vbur.occupancy(el, X, 0, 3.5)
+    assert 0 not in [a["index"] for a in got], got
+    assert sorted(a["index"] for a in got) == [1, 2]
+    # And an explicit exclusion is honoured on top of it.
+    assert [a["index"] for a in vbur.occupancy(el, X, 0, 3.5, exclude=[2])] == [1]
+
+
+def test_the_sectors_of_a_sphere_average_to_the_whole_sphere():
+    """Each sector is a percentage of its OWN eighth, not of the sphere, so the
+    eight octants average to the total and never sum to it. Getting that the
+    other way round would make every octant read as an eighth of its true
+    value, which is plausible enough to go unnoticed.
+    """
+    from backend import vbur
+    el = ["Ni", "C", "C", "O", "N"]
+    X = [[0, 0, 0], [1.9, 0.3, 0.2], [-1.8, 0.4, -0.3], [0.2, 1.9, 0.1],
+         [0.1, -0.2, 2.0]]
+    f = vbur.frame(X, 0, [3, 4], [4])
+    got = vbur.percent_buried(el, X, 0, 3.5, axes=f, resolution=0.15)
+    mean = sum(got["octants"].values()) / 8
+    assert abs(mean - got["percent"]) < 0.6, (mean, got["percent"])
+    mean_q = sum(got["quadrants"].values()) / 4
+    assert abs(mean_q - got["percent"]) < 0.6, (mean_q, got["percent"])
+    mean_h = sum(got["hemispheres"].values()) / 2
+    assert abs(mean_h - got["percent"]) < 0.6, (mean_h, got["percent"])
+
+
+def test_the_octant_frame_is_morfeus_own_and_puts_the_z_atoms_on_minus_z():
+    """morfeus rotates the mean of `z_axis_atoms` onto **-z**, not +z, and
+    fixes +y as `cross(v_xz, v_z)`. Taking the obvious +z instead flips two of
+    the three signs, which permutes the octants in pairs - every value still
+    looks like a buried volume and every one belongs to a different octant.
+    Measured on a real conformer, the permutation was invisible until the
+    numbers were compared with the library's own columns.
+    """
+    from backend import vbur
+    X = [[0, 0, 0], [0, 0, 1.9], [1.8, 0, 0.2]]
+    f = vbur.frame(X, 0, [1], [2])
+    # atom 1 defines z and sits at +z in the lab, so it must land on -z here.
+    along = sum(f["z"][i] * X[1][i] for i in range(3))
+    assert along < 0, f
+    import numpy as np
+    x, y, z = (np.array(f[k]) for k in ("x", "y", "z"))
+    assert abs(np.dot(np.cross(x, y) - z, np.cross(x, y) - z)) < 1e-12, f
+    for v in (x, y, z):
+        assert abs(np.linalg.norm(v) - 1) < 1e-12
+
+
+def test_a_library_that_records_no_frame_refuses_the_sectors_by_name():
+    """The axes an octant label is a sign in are three settings of the
+    calculation and cannot be recovered from a structure. Guessing them draws
+    someone else's octant and looks exactly as convincing as the right one, so
+    the only acceptable answer is a refusal that names the fix.
+    """
+    from backend import conformers, names
+
+    class FakeSet:
+        key = "a_library_with_no_frames"
+        meta = {}
+        source = {}
+        dir = Path("data/features/a_library_with_no_frames")
+    note = conformers._frame_for(
+        FakeSet(), names.measurement("%Vbur_Ni_octant_+,+,+_min"), None, {})[1]
+    assert note and "vbur_frames" in note, note
+    assert "sites.json" in note
+    # A descriptor that is not a buried volume asks for no frame at all.
+    assert conformers._frame_for(
+        FakeSet(), names.measurement("Angle_N1_Ni_N2_min"), None, {}) == (None, None)
+
+
+def test_the_recomputed_octants_reproduce_the_librarys_own_columns():
+    """The point of recomputing a construction is that it can be checked: on a
+    `_lowE` value the drawing's own number must equal the column beside it.
+    This is the test that would catch a wrong frame, wrong radii, a wrong
+    exclusion list or a wrong sign convention - none of which fails loudly.
+
+    Skipped where the pipeline repository is not on this machine.
+    """
+    import json
+    from backend import features, conformers, names
+    key = "nih2_goat_default_gxtb_e6_r001"
+    d = Path("data/features") / key
+    if not (d / "metadata.json").exists():
+        return
+    fs = features.get_set(key)
+    if not conformers.available(fs).get("ok"):
+        return
+    lib = fs.df
+    if "inchikey" not in lib.columns:
+        return
+    worst = 0.0
+    for col in ("%Vbur_Ni_octant_+,+,+_lowE", "%Vbur_Ni_quadrant_+,+_lowE",
+                "%Vbur_atom_Ni_radius_5.0_lowE"):
+        if col not in lib.columns:
+            continue
+        mol = str(lib["inchikey"].iloc[0])
+        got = conformers.for_descriptor(
+            fs, mol, names.strip_condensation(col), "lowE",
+            measure=names.measurement(col))
+        if got["status"] != "ok" or not got.get("geometry"):
+            continue
+        ours = got["geometry"]["value"]
+        theirs = float(lib[col].iloc[0])
+        worst = max(worst, abs(ours - theirs))
+    # A lattice estimate, so a tenth of a percentage point rather than the last
+    # digit. A wrong frame moves an octant by tens of points, not tenths.
+    assert worst < 0.2, worst
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
