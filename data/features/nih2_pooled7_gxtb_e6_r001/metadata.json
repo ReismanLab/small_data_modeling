@@ -94,5 +94,24 @@
         "note": null
       }
     ]
+  },
+  "vbur_frames": {
+    "Ni": {
+      "centre": "Ni",
+      "z_axis_atoms": [
+        "N1",
+        "N2"
+      ],
+      "xz_plane_atoms": [
+        "N2"
+      ],
+      "exclude": [
+        "H1",
+        "H2"
+      ],
+      "radius": 5.0,
+      "include_hs": true,
+      "source": "spec nih2_pooled7_gxtb_e6_r001, descriptors.orca.xyz.quadrants[0]"
+    }
   }
 }

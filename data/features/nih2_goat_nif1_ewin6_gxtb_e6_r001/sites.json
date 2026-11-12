@@ -1,7 +1,7 @@
 {
   "conformers": {
     "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "numbering_table": "20261109_nih2_goat_nif1_ewin6_gxtb_e6_r001_atom_numbering_results.csv",
+    "numbering_table": "20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_atom_numbering_results.csv",
     "key_column": "inchikey",
     "library_key_column": "inchikey",
     "path_column": "path",
@@ -18,6 +18,6 @@
       "N2"
     ],
     "_note": "From the pipeline spec nih2_goat_nif1_ewin6_gxtb_e6_r001.yaml.",
-    "per_conformer_table": "20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_combined_descriptors.csv"
+    "per_conformer_table": "20261112_nih2_goat_nif1_ewin6_gxtb_e6_r001_combined_descriptors.csv"
   }
 }
