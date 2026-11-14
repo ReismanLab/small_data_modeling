@@ -28,21 +28,123 @@ in full in [REFERENCES.md](REFERENCES.md).
 > [VERIFY.md](VERIFY.md)). What is known to be unfinished is listed in
 > [CLAUDE.md](CLAUDE.md) under *Known limits*.
 
-## Running it
+## Installing it
 
-You need Python 3.11 or newer and nothing else. The first run builds a virtual
-environment in `.venv/` and installs everything into it.
+You need **Python 3.11 or newer** and nothing else. Everything the app uses is
+installed into a virtual environment inside the project folder, so nothing is
+added to your system Python and uninstalling is deleting the folder.
 
-**Any platform - macOS, Linux, Windows:**
+If you have never used a terminal: on macOS open **Terminal** (⌘-space, type
+"terminal"); on Windows open **PowerShell** (Start menu, type "powershell"); on
+Linux open your usual one. Every command below is typed there, one line at a
+time, pressing Return after each.
+
+### 1. Check you have Python
 
 ```bash
-python run.py
+python3 --version
 ```
 
-**macOS and Linux** can also use the shell script, which does the same thing:
+On Windows use `python --version`. You want `3.11` or higher. If the command is
+not found, or the number is lower, install Python from
+[python.org/downloads](https://www.python.org/downloads/) - on Windows tick
+**"Add python.exe to PATH"** on the first screen of the installer, which is the
+one step that is easy to miss and the one that causes "python is not
+recognized" later. Then close the terminal, open a new one, and check again.
+
+### 2. Get the code
+
+With git, which also makes updating one command later:
 
 ```bash
-./run.sh
+git clone https://github.com/ReismanLab/modeling_app.git
+cd modeling_app
+```
+
+Without git, download the ZIP from the repository's green **Code** button,
+unzip it somewhere you will find again (not inside the Downloads folder, where
+it is easy to delete by accident), and `cd` into the unzipped folder.
+
+Everything from here on is run **from inside that folder**. If a command says
+"no such file", you are probably somewhere else: `pwd` on macOS and Linux, `cd`
+alone on Windows, tells you where you are.
+
+### 3. Start it
+
+```bash
+python3 run.py
+```
+
+On Windows: `python run.py`, or `py run.py` if that is not found.
+
+The first run creates `.venv/` and downloads the packages - several minutes and
+a few hundred megabytes, with a lot of output. It is finished when it prints
+
+```
+  Open your browser at:  http://127.0.0.1:8000
+```
+
+Open that address in your browser and you have the app. Stop it with **Ctrl-C**
+in the terminal (Ctrl, not ⌘, on macOS too). Later runs skip the install and
+start in seconds.
+
+> `./run.sh` does exactly the same thing on macOS and Linux. On Windows use
+> `python run.py`: `run.sh` is a bash script and hard-codes `.venv/bin/python`,
+> which is `.venv\Scripts\python.exe` there. `run.py` branches on the platform,
+> so it is the one entry point that works everywhere.
+
+### 4. Confirm the install is healthy
+
+Optional, and the fastest way to find out that something is wrong before you
+trust a number. In a second terminal, in the same folder:
+
+```bash
+./.venv/bin/python selftest.py
+```
+
+It walks the whole pipeline without the browser and should end by reporting
+**CV R² 0.7794** - the same number every time, because it plants a correlation
+and checks that it is recovered. On Windows the interpreter is
+`.venv\Scripts\python`.
+
+### Updating it
+
+```bash
+git pull
+python3 run.py --install
+```
+
+The `--install` reinstalls the requirements, which is only needed when they
+have changed; `python3 run.py` alone is enough otherwise.
+
+### Optional extras
+
+Two things are left out of the install because they are large, and the app runs
+and says what is missing when you ask for them:
+
+```bash
+./.venv/bin/python -m pip install robert                      # the ROBERT handoff
+./.venv/bin/python -m pip install torch transformers rxnfp    # the learned reaction fingerprint (~2.5 GB)
+```
+
+### If something goes wrong
+
+| what you see | what it means |
+|---|---|
+| `python: command not found` | Python is not installed, or not on your PATH. Try `python3`, or `py` on Windows; otherwise reinstall from python.org with **Add to PATH** ticked. |
+| `No module named venv`, or the virtual environment cannot be created | On Debian or Ubuntu: `sudo apt install python3-venv`. |
+| The install fails part-way | Run `python3 run.py --install` again - a half-finished download is the usual cause. If it keeps failing, delete the `.venv` folder and start over. |
+| `Address already in use` | The app is already running in another window, or something else has port 8000. Use `python3 run.py --port 8011` and open that port instead. |
+| The page loads but is blank | The interface fetches React, Babel and Bokeh from CDNs, so the first load needs internet. |
+| `python3 run.py` works but `./run.sh` says "permission denied" | `chmod +x run.sh`, or just use `python3 run.py`. |
+| Numbers do not reproduce | You are probably running a different interpreter from the one `run.py` built - see the table in the next section. This project pins `scikit-learn` and `pandas` deliberately. |
+
+## Running it
+
+Once installed, every later start is:
+
+```bash
+python3 run.py
 ```
 
 Then open <http://127.0.0.1:8000>. Stop it with Ctrl-C.
@@ -53,16 +155,6 @@ To reinstall dependencies after pulling changes, or to serve somewhere else:
 python run.py --install
 python run.py --port 8011
 ```
-
-> On Windows, use `python run.py`. `run.sh` is a bash script and it hard-codes
-> `.venv/bin/python`, which on Windows is `.venv\Scripts\python.exe` - `run.py`
-> branches on the platform, so it is the one entry point that works everywhere.
-> If `python` is not on your PATH, try `py run.py`.
-
-Two things are optional and installed separately, because they are large:
-`pip install robert` for the ROBERT handoff, and
-`pip install torch transformers rxnfp` for the learned reaction fingerprint. The
-app runs without either and says what is missing when you ask for it.
 
 ### Running the other scripts
 
