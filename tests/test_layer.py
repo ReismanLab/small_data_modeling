@@ -8182,6 +8182,32 @@ def test_default_mode_cannot_confirm_an_ee_table_without_the_temperature():
         "the confirmed temperature must be sent with the mapping"
 
 
+def test_the_demo_descriptors_are_the_same_in_every_python_process():
+    """make_demo_data seeded each library with `hash(key)`, and Python
+    randomises string hashes per process, so every fresh install generated
+    different synthetic descriptors. The self-test's CV R2, documented as the
+    same number every time, was 0.3561 in one clean checkout and 0.8332 in
+    another of the same commit - a "reproducibility check" that could not
+    reproduce. Run in two processes under different PYTHONHASHSEEDs: the seed
+    and the descriptors it draws must agree to the bit."""
+    import os
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    code = ("import sys, numpy as np; sys.path.insert(0, %r); import make_demo_data as m; "
+            "rng = np.random.default_rng(m.demo_seed('NiH2_demo')); "
+            "df = m.descriptors(m.ligands(60), rng, 0.0, 1.0); "
+            "print(m.demo_seed('NiH2_demo'), repr(float(df.select_dtypes('number').to_numpy().sum())))"
+            % str(root))
+    outs = []
+    for hs in ("1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": hs}
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                           text=True, env=env, timeout=120)
+        assert r.returncode == 0, r.stderr[-500:]
+        outs.append(r.stdout.strip())
+    assert outs[0] == outs[1], outs
+
+
 def test_a_swap_that_could_not_be_scored_does_not_break_the_refinement_plot():
     """A refinement trial whose cross-validation could not be scored carries
     `cv_r2: None`; matplotlib's barh raised on it and the plot route answered

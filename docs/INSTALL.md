@@ -141,17 +141,18 @@ trust a number. In a second terminal, in the same folder:
 ./.venv/bin/python selftest.py
 ```
 
-It walks the whole pipeline without the browser - it plants a correlation in
-synthetic data and checks that it is recovered - and should end with
-**`=== all checks passed`**, after a line saying the re-run *reproduced the
-score*. It takes a few minutes the first time. On Windows the interpreter is
+It walks the whole pipeline without the browser: it plants a correlation in
+synthetic data - the outcome depends on `buried_volume` and `homo` - and checks
+that it is recovered. It should report the best model at **CV R² 0.802**, with
+`buried_volume` and `homo` selected, and end with **`=== all checks passed`**.
+It takes a few minutes the first time. On Windows the interpreter is
 `.venv\Scripts\python`.
 
-The CV R² it prints is not a fixed number from one install to the next: the
-synthetic descriptors are generated afresh on the first run, and their seed
-comes from Python's string hashing, which differs between processes. What must
-hold is that a re-run on the same data gives the same number, which the
-self-test checks.
+0.802 is the same on every install: the synthetic descriptors are generated
+from fixed seeds. A different number means either the environment is not the
+pinned one (see the table below) or the synthetic data in `data/demo/` and
+`data/features/*_demo/` came from an older version of `make_demo_data.py` -
+delete those folders and run it again.
 
 ## Updating it
 
@@ -229,6 +230,6 @@ No descriptor databases yet? Generate synthetic ones and a messy demo table:
 ```
 
 `selftest.py` is the fastest way to confirm an install is healthy. It checks
-that a planted correlation is recovered, that the manifest records every step,
+that a planted correlation is recovered (CV R² 0.802), that the manifest records every step,
 that plots render, that a saved model can screen new molecules, and that a
 repeated run comes back from cache with identical numbers.
