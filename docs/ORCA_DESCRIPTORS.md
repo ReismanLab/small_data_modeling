@@ -80,9 +80,8 @@ cluster, run `desc_utils.run all`, connect the tables it writes.
 **Once, beforehand:**
 - Have an orca_descriptors clone and its `gp_env` conda environment on your
   laptop (see its README, *Install*).
-- Make `ssh <cluster>` work **without typing a password**, using a key loaded
-  with `ssh-add`. The app never asks for a password and never passes one. If the
-  cluster asks for one, the copy stops and says so.
+- Know the host name you use with `ssh` (a name from `~/.ssh/config` is
+  offered as you type). Nothing else is needed: the app signs in for you, below.
 
 **Then fill in:**
 
@@ -96,6 +95,27 @@ cluster, run `desc_utils.run all`, connect the tables it writes.
 | gp_env python | found automatically when conda has a `gp_env` | |
 | Name it here | the database name in the workbench | defaults to the spec's `name` |
 | Parallel jobs | for the extraction | 4 |
+
+**Connect** appears as soon as a host is entered. It starts `ssh` to the
+cluster and shows you, one at a time, whatever the cluster asks at login: your
+password, a Duo or one-time code, or *continue connecting (yes/no)?* the first
+time you reach a new host. Type the answer and press **Send**, as you would at a
+terminal.
+
+- What you type is hidden, except for a yes/no question.
+- Each answer is handed straight to `ssh` on this computer. It sits in a file
+  only you can read, for the moment `ssh` takes to read it, and is then
+  deleted. It is **never stored, logged, or written into the job record**, and
+  goes nowhere but `ssh`.
+- Signing in opens one connection that stays open for 15 idle minutes. The dry
+  run and the copy reuse it, so a cluster with two-factor login asks once, not
+  for every command. **Disconnect** closes it.
+- With an SSH key already loaded (`ssh-add`), Connect asks nothing and goes
+  straight to *Signed in*.
+- **Check what would be copied** stays disabled until you are signed in. If the
+  connection has closed in the meantime, the check or the copy stops at once
+  and says to press Connect again, rather than waiting on a question nobody
+  can see.
 
 **Check what would be copied** does a dry run: the number of files, the size,
 the folder they go into, and the exact two commands that will run. Nothing has
@@ -121,8 +141,11 @@ remembered per library, so the next sync needs no retyping.
 **Measured on the PyOx library** (from a local copy standing in for the
 cluster): 698 files (175 MB) copied, the extraction wrote a fresh 49 × 3,298
 table, and the library connected with its 3D view ready for all 349 conformers.
-This was not run against a real cluster from here: the SSH part was tested by
-the commands it builds, not by a live connection.
+This was not run against a real cluster from here. The sign-in relay is
+tested by running the actual helper `ssh` calls, answering it and checking
+nothing is left behind; the failure path was exercised against a host that does
+not exist; the copy commands are tested as built. A live sign-in has not been
+tried.
 
 ---
 

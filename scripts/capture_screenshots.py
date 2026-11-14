@@ -505,6 +505,14 @@ def main(argv=None) -> int:
         def cluster_panel():
             b.click("Get a library from the cluster")
             time.sleep(2)
+            # a placeholder host, so the picture shows the sign-in step; only
+            # `ssh -O check` runs, which asks whether a connection exists
+            b.js("""(() => { const lab = [...document.querySelectorAll('label.field')]
+                .find(l => l.textContent.startsWith('Cluster (SSH host)'));
+                const inp = lab.parentElement.querySelector('input');
+                const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                set.call(inp, 'hpc'); inp.dispatchEvent(new Event('input', {bubbles: true})); })()""")
+            time.sleep(2)
             b.shot(O / "cluster_sync_panel.png", ".card", b.card("Get a library from the cluster"))
         step("cluster panel", cluster_panel, failures)
         def pipeline_panel():

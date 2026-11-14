@@ -1061,6 +1061,49 @@ def cluster_environment(repo: str = ""):
     return ok(out)
 
 
+# Signing in. The answers to the cluster's questions pass through these routes
+# to ssh and nowhere else: the answer route returns nothing that contains the
+# value, and uvicorn logs request lines, never bodies.
+@app.post("/api/cluster-sync/connect")
+def cluster_connect(body: dict):
+    host = body.get("host") or ""
+    if cluster_sync.check_host(host) and cluster_sync.is_connected(host):
+        return ok({"status": "connected", "host": host})
+    return _sync(lambda: cluster_sync.AuthSession(host).state())
+
+
+@app.get("/api/cluster-sync/connect/{auth_id}")
+def cluster_connect_state(auth_id: str):
+    return _sync(lambda: cluster_sync.AuthSession.get(_safe_id("sign-in id", auth_id)).state())
+
+
+@app.post("/api/cluster-sync/connect/{auth_id}/answer")
+def cluster_connect_answer(auth_id: str, body: dict):
+    try:
+        sess = cluster_sync.AuthSession.get(_safe_id("sign-in id", auth_id))
+        sess.answer(int(body.get("n", -1)), str(body.get("answer", "")))
+    except cluster_sync.SyncError as exc:
+        raise HTTPException(400, str(exc))
+    return ok({"sent": True})
+
+
+@app.post("/api/cluster-sync/connect/{auth_id}/cancel")
+def cluster_connect_cancel(auth_id: str):
+    return _sync(lambda: (cluster_sync.AuthSession.get(_safe_id("sign-in id", auth_id)).cancel(),
+                          {"cancelled": True})[1])
+
+
+@app.get("/api/cluster-sync/connected")
+def cluster_connected(host: str = ""):
+    return _sync(lambda: {"host": host, "connected": bool(cluster_sync.check_host(host))
+                          and cluster_sync.is_connected(host)})
+
+
+@app.post("/api/cluster-sync/disconnect")
+def cluster_disconnect(body: dict):
+    return _sync(lambda: {"connected": not cluster_sync.disconnect(body.get("host") or "")})
+
+
 @app.post("/api/cluster-sync/plan")
 def cluster_plan(body: dict):
     """A dry run: how many files and bytes the pull would move, and the exact

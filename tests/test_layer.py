@@ -8300,6 +8300,73 @@ def test_the_library_config_and_spec_are_read_with_their_own_path_rules():
         raise AssertionError("a spec without data.root was accepted")
 
 
+def test_a_cluster_sign_in_is_relayed_to_ssh_and_leaves_no_copy_behind():
+    """The interface asks what the cluster asks at login - a password, a Duo
+    code - and the answer goes to ssh through an SSH_ASKPASS helper. Here the
+    helper is run exactly as ssh runs it (the question as its argument, the
+    answer read from its stdout) and answered through AuthSession. What must
+    hold: ssh receives the value; the question is shown; the value never
+    appears in what the server reports and no file holding it survives."""
+    import json
+    import os
+    import subprocess
+    import tempfile
+    import time
+    from backend import cluster_sync as cs
+    s = object.__new__(cs.AuthSession)          # the relay, without starting ssh
+    s.id, s.host, s.status, s.error = "auth-test", "hpc", "starting", None
+    s.dir = Path(tempfile.mkdtemp())
+    helper = s.dir / "askpass.py"
+    helper.write_text(cs.ASKPASS.format(python=sys.executable), encoding="utf-8")
+    os.chmod(helper, 0o700)
+    secret = "correct horse battery staple"
+    p = subprocess.Popen([str(helper), "me@hpc's password: "], stdout=subprocess.PIPE,
+                         text=True, env={**os.environ, "WORKBENCH_ASKPASS_DIR": str(s.dir)})
+    for _ in range(100):
+        st = s.state()
+        if st["status"] == "waiting":
+            break
+        time.sleep(0.05)
+    assert st["status"] == "waiting" and "password" in st["prompt"], st
+    s.answer(st["n"], secret)
+    out, _ = p.communicate(timeout=10)
+    assert out == secret + "\n", "ssh did not receive the answer"
+    assert secret not in json.dumps(s.state())
+    for f in s.dir.iterdir():
+        assert secret not in f.read_text(encoding="utf-8", errors="replace"), f.name
+    # a stale or repeated answer is refused rather than queued for later
+    try:
+        s.answer(st["n"], "again")
+    except cs.SyncError:
+        pass
+    else:
+        raise AssertionError("a second answer to the same question was accepted")
+
+
+def test_the_copy_rides_the_signed_in_connection_and_never_prompts_itself():
+    """The sign-in opens one shared connection (ControlMaster); the dry run and
+    the copy must use it - otherwise a two-factor cluster asks for a code on
+    every command - and must themselves run with BatchMode, so that a closed
+    connection fails at once with "connect again" instead of a background
+    rsync waiting on a prompt nobody can see. With no connection, the dry run
+    refuses before running anything."""
+    from backend import cluster_sync as cs
+    cmd, _ = cs.rsync_command("hpc", "/g/DATA/LIB", "/tmp/repo", "DATA/LIB")
+    ssh = cmd[cmd.index("-e") + 1]
+    assert "ControlPath=" in ssh and "ControlMaster=no" in ssh and "BatchMode=yes" in ssh
+    real = cs.is_connected
+    cs.is_connected = lambda host: False
+    try:
+        cs.require_connection("hpc")
+    except cs.SyncError as exc:
+        assert "Connect" in str(exc)
+    else:
+        raise AssertionError("a remote pull was allowed with no signed-in connection")
+    finally:
+        cs.is_connected = real
+    cs.require_connection(None)                  # a local folder needs no sign-in
+
+
 def test_rsync_stats_are_read_from_gnu_rsync_and_from_macos_openrsync():
     """macOS ships openrsync, which writes "Total transferred file size: 5 B"
     where GNU rsync writes "1,234 bytes". Parsing one form only would report a

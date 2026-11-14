@@ -1773,7 +1773,43 @@ function ClusterSync({ onDone, setError, preset }) {
   const [plan, setPlan] = useState(null);
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState(false);
+  // Signing in: {status, prompt, n, auth_id, error}. The answer box is local
+  // state only, cleared the moment it is sent; it is never put in `f`, so it
+  // cannot reach the remembered settings or the job record.
+  const [conn, setConn] = useState(null);
+  const [reply, setReply] = useState("");
   const set = (patch) => { setPlan(null); setF(x => ({ ...x, ...patch })); };
+  const host = (f.host || "").trim();
+  const signedIn = !host || (conn && conn.status === "connected");
+
+  useEffect(() => {
+    setConn(null);
+    if (!open || !host) return;
+    const t = setTimeout(() => api(`/api/cluster-sync/connected?host=${encodeURIComponent(host)}`)
+      .then(r => setConn(r.connected ? { status: "connected" } : null)).catch(() => {}), 400);
+    return () => clearTimeout(t);
+  }, [host, open]);
+  useEffect(() => {
+    if (!conn || !conn.auth_id || !["starting", "waiting"].includes(conn.status)) return;
+    const t = setInterval(() => api(`/api/cluster-sync/connect/${conn.auth_id}`)
+      .then(s => setConn(c => ({ ...c, ...s }))).catch(e => setConn({ status: "failed", error: e.message })), 800);
+    return () => clearInterval(t);
+  }, [conn && conn.auth_id, conn && conn.status]);
+  const signIn = async () => {
+    setError(null); setReply("");
+    try { setConn(await post("/api/cluster-sync/connect", { host })); }
+    catch (e) { setError(e.message); }
+  };
+  const sendReply = async () => {
+    const value = reply; setReply("");
+    try { await post(`/api/cluster-sync/connect/${conn.auth_id}/answer`, { n: conn.n, answer: value });
+          setConn(c => ({ ...c, status: "starting", prompt: null })); }
+    catch (e) { setError(e.message); }
+  };
+  const signOut = async () => {
+    try { await post("/api/cluster-sync/disconnect", { host }); setConn(null); }
+    catch (e) { setError(e.message); }
+  };
 
   const loadEnv = (repo) => api(`/api/cluster-sync/environment${repo
       ? `?repo=${encodeURIComponent(repo)}` : ""}`)
@@ -1828,8 +1864,12 @@ function ClusterSync({ onDone, setError, preset }) {
           <code> desc_utils.run all</code> with the pipeline&rsquo;s own
           environment, then connect the tables it writes. Only those two files per
           conformer travel (about 0.5 MB each); nothing on the cluster is changed;
-          nothing here is deleted. The connection uses your SSH key - load it with
-          <code> ssh-add</code> first; this page never asks for a password.</p></Info>
+          nothing here is deleted. To reach the cluster, press <b>Connect</b> and
+          answer what it asks - your password, a Duo or one-time code - exactly
+          as you would at a terminal. The answers go straight to <code>ssh</code>
+          and are never stored or logged; the connection then stays open for 15
+          idle minutes so the copy does not ask again. With an SSH key loaded
+          (<code>ssh-add</code>) it asks nothing.</p></Info>
       <div className="grid2">
         <div>
           <label className="field">orca_descriptors folder on this computer</label>
@@ -1888,9 +1928,39 @@ function ClusterSync({ onDone, setError, preset }) {
                  onChange={e => set({ jobs: +e.target.value || 1 })} />
         </div>
       </div>
+      {host && <div className="issue info" style={{ marginTop: 12 }}>
+        {(!conn || conn.status === "failed") && <>
+          <b>Sign in to {host}</b>
+          <div className="fix">
+            {conn && conn.error && <p style={{ whiteSpace: "pre-wrap" }}>{conn.error}</p>}
+            <button className="primary" onClick={signIn}>Connect</button>
+          </div></>}
+        {conn && conn.status === "starting" && <b>Connecting to {host}...</b>}
+        {conn && conn.status === "waiting" && <>
+          {/* The cluster's own question, shown as text. What is typed is hidden
+              unless the question is a yes/no, such as accepting a new host key. */}
+          <b>{host} asks: {conn.prompt}</b>
+          <div className="fix"><div className="row">
+            <input type={/\(yes\/no/i.test(conn.prompt || "") ? "text" : "password"}
+                   autoComplete="off" autoFocus value={reply} style={{ minWidth: 260 }}
+                   onChange={e => setReply(e.target.value)}
+                   onKeyDown={e => { if (e.key === "Enter") sendReply(); }} />
+            <button className="primary" onClick={sendReply}>Send</button>
+            <button className="ghost" onClick={() =>
+              post(`/api/cluster-sync/connect/${conn.auth_id}/cancel`, {}).catch(() => {})}>
+              Cancel</button>
+          </div>
+          <span className="muted">Sent only to ssh on this computer; never stored.</span></div></>}
+        {conn && conn.status === "connected" && <>
+          <b>Signed in to {host}</b>
+          <div className="fix">The connection stays open for 15 idle minutes, so
+            checking and copying will not ask again.{" "}
+            <button className="link" onClick={signOut}>Disconnect</button></div></>}
+      </div>}
+
       <div className="row" style={{ marginTop: 12 }}>
         <button className="primary" onClick={dry}
-                disabled={busy || !f.repo || !f.spec || (!f.config && !f.library_dir)}>
+                disabled={busy || !signedIn || !f.repo || !f.spec || (!f.config && !f.library_dir)}>
           {busy && !plan ? "Asking the cluster..." : "Check what would be copied"}</button>
         {!preset && <button className="ghost" onClick={() => setOpen(false)}>Close</button>}
       </div>
@@ -1905,7 +1975,7 @@ function ClusterSync({ onDone, setError, preset }) {
             {plan.commands.extract ? plan.commands.extract.join(" ")
               : "(gp_env python not found - give its path above)"}</pre>
           <button className="primary" onClick={go}
-                  disabled={busy || !plan.python_found || (job && job.status === "running")}>
+                  disabled={busy || !signedIn || !plan.python_found || (job && job.status === "running")}>
             Copy, extract and connect</button>
         </div>
       </div>}

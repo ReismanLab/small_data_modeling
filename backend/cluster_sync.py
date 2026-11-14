@@ -24,9 +24,16 @@ The guards, each of which exists because the failure would be silent:
   remote path are still checked against strict patterns, because the REMOTE side
   of rsync hands the path to a login shell, and `--protect-args` cannot be
   relied on: macOS ships openrsync ("rsync version 2.6.9 compatible").
-- **No password, ever.** `ssh -o BatchMode=yes` fails instead of prompting, and
-  the failure names `ssh-add`. A web page asking for a cluster password is
-  exactly what this app must never become.
+- **One sign-in, relayed and never kept.** Whatever the cluster asks at login -
+  a password, a Duo or one-time code, "continue connecting (yes/no)?" - is
+  relayed to the interface by an SSH_ASKPASS helper and the answer handed
+  straight back to ssh (`AuthSession`). It is held in a 0600 file for the
+  instant ssh takes to read it, then deleted; it is never logged, never put in
+  job.json or the remembered settings, and never sent anywhere but ssh. The
+  sign-in opens one shared connection (ControlMaster) that the dry run and the
+  copy reuse, so a cluster with two-factor login asks once, not per command;
+  those commands themselves run with BatchMode and cannot prompt or hang.
+  A loaded key (`ssh-add`) still works and simply asks nothing.
 - **Pull only, no `--delete`.** A geometry that exists here and not on the
   cluster - scratch purged, a library moved - is kept, not erased.
 - **Only the two files the extraction reads** (`optimization.xyz`,
@@ -43,6 +50,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -66,6 +75,174 @@ _PATH = re.compile(r"^~?[A-Za-z0-9._/+-]+$")
 
 class SyncError(ValueError):
     """A refusal with the cause and the fix, shown as it is."""
+
+
+# --------------------------------------------------------------------------- #
+# signing in: ssh's prompts relayed to the interface
+# --------------------------------------------------------------------------- #
+def _private_dir() -> Path:
+    """A 0700 folder for the control socket and the sign-in exchange.
+
+    Under /tmp, not data/: a Unix socket path is limited to ~104 characters on
+    macOS, and this project's own path plus ssh's %C hash already exceeds it.
+    """
+    d = Path(f"/tmp/workbench-ssh-{os.getuid()}") if hasattr(os, "getuid") \
+        else Path(os.environ.get("TEMP", ".")) / "workbench-ssh"
+    d.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    return d
+
+
+def ssh_control_opts() -> list[str]:
+    return ["-o", f"ControlPath={_private_dir()}/%C"]
+
+
+def is_connected(host: str) -> bool:
+    """Is there a signed-in connection to `host` the copy can reuse?"""
+    host = check_host(host)
+    try:
+        r = subprocess.run(["ssh", *ssh_control_opts(), "-O", "check", host],
+                           capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    except Exception:                                # noqa: BLE001
+        return False
+
+
+def disconnect(host: str) -> bool:
+    host = check_host(host)
+    subprocess.run(["ssh", *ssh_control_opts(), "-O", "exit", host],
+                   capture_output=True, text=True, timeout=15)
+    return not is_connected(host)
+
+
+# ssh runs this for every question it would have asked at a terminal, with the
+# question as its argument. It writes the question to a file the server shows,
+# waits for the answer file, prints it to ssh and deletes it. Nothing else.
+ASKPASS = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+d = Path(os.environ["WORKBENCH_ASKPASS_DIR"])
+n = len(list(d.glob("prompt-*.json")))
+(d / f"prompt-{{n}}.json").write_text(json.dumps({{"prompt": sys.argv[1] if len(sys.argv) > 1 else ""}}), encoding="utf-8")
+answer = d / f"answer-{{n}}"
+t0 = time.time()
+while not answer.exists():
+    if time.time() - t0 > 300 or (d / "cancel").exists():
+        sys.exit(1)
+    time.sleep(0.2)
+value = answer.read_text(encoding="utf-8")   # not the locale: a non-ASCII password on Windows
+answer.unlink()
+sys.stdout.write(value + "\\n")
+"""
+
+ANSWER_TIMEOUT_S = 300
+
+
+class AuthSession:
+    """One sign-in to one host: start ssh, relay its questions, report the end.
+
+    The ssh is `-N -f` with ControlMaster: once signed in it forks a background
+    connection that persists 15 idle minutes, and every later rsync rides on it
+    without asking again.
+    """
+    _all: dict[str, "AuthSession"] = {}
+
+    def __init__(self, host: str):
+        self.host = check_host(host)
+        if not self.host:
+            raise SyncError("Signing in needs a host; a local folder needs none.")
+        self.id = new_id("auth")
+        self.dir = Path(tempfile.mkdtemp(prefix="auth-", dir=_private_dir()))
+        os.chmod(self.dir, 0o700)
+        helper = self.dir / "askpass.py"
+        helper.write_text(ASKPASS.format(python=sys.executable), encoding="utf-8")
+        os.chmod(helper, 0o700)
+        self.helper = helper
+        self.status = "starting"
+        self.error = None
+        AuthSession._all[self.id] = self
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        env = {**os.environ, "SSH_ASKPASS": str(self.helper),
+               "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": os.environ.get("DISPLAY", ":0"),
+               "WORKBENCH_ASKPASS_DIR": str(self.dir)}
+        # stderr to a file, not a pipe: with -f the backgrounded connection keeps
+        # the descriptor open, and reading a pipe would wait for it forever.
+        err = self.dir / "stderr.txt"
+        try:
+            with err.open("w", encoding="utf-8") as fh:
+                code = subprocess.run(
+                    ["ssh", *ssh_control_opts(), "-o", "ControlMaster=yes",
+                     "-o", "ControlPersist=15m", "-o", "ConnectTimeout=15",
+                     "-o", "NumberOfPasswordPrompts=1", "-N", "-f", self.host],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=fh, env=env, timeout=ANSWER_TIMEOUT_S + 60).returncode
+            text = err.read_text(encoding="utf-8", errors="replace")
+            if code == 0 and is_connected(self.host):
+                self.status = "connected"
+            else:
+                self.status = "failed"
+                self.error = explain_ssh_failure(text) + (f"\n\n{text[-800:]}" if text else "")
+        except subprocess.TimeoutExpired:
+            self.status, self.error = "failed", "No answer was given in time."
+        except FileNotFoundError:
+            self.status, self.error = "failed", "ssh is not installed on this machine."
+        finally:
+            (self.dir / "cancel").touch()
+            self._cleanup()
+
+    def _pending(self) -> tuple[int, str] | None:
+        """The question ssh is waiting on, if any."""
+        for p in sorted(self.dir.glob("prompt-*.json"),
+                        key=lambda q: int(q.stem.split("-")[1])):
+            n = int(p.stem.split("-")[1])
+            if not (self.dir / f"answered-{n}").exists():
+                try:
+                    return n, json.loads(p.read_text(encoding="utf-8"))["prompt"]
+                except Exception:                    # noqa: BLE001
+                    return n, ""
+        return None
+
+    def state(self) -> dict:
+        out = {"auth_id": self.id, "host": self.host, "status": self.status}
+        if self.status in ("starting", "waiting"):
+            pend = self._pending() if self.dir.exists() else None
+            if pend:
+                self.status = "waiting"
+                # The question is the cluster's own text, shown as text. Whether
+                # to hide what is typed is the interface's call: always.
+                out.update(status="waiting", prompt=pend[1], n=pend[0])
+        if self.error:
+            out["error"] = self.error
+        return out
+
+    def answer(self, n: int, value: str) -> None:
+        """Hand one answer to ssh. Written 0600, read and deleted by the helper.
+        The value is never logged, returned or kept here."""
+        pend = self._pending()
+        if not pend or pend[0] != n:
+            raise SyncError("That question is no longer waiting for an answer.")
+        tmp = self.dir / f".answer-{n}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(str(value))
+        (self.dir / f"answered-{n}").touch()
+        os.replace(tmp, self.dir / f"answer-{n}")   # appears whole, never half-written
+
+    def cancel(self) -> None:
+        (self.dir / "cancel").touch()
+
+    def _cleanup(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    @classmethod
+    def get(cls, auth_id: str) -> "AuthSession":
+        s = cls._all.get(auth_id)
+        if s is None:
+            raise SyncError("That sign-in has ended. Press Connect again.")
+        return s
 
 
 # --------------------------------------------------------------------------- #
@@ -175,9 +352,11 @@ def rsync_command(host: str | None, library_dir: str, repo: str | Path,
         cmd.append("--dry-run")
     cmd += ["--include=*/"] + [f"--include={f}" for f in PULLED_FILES] + ["--exclude=*"]
     if host:
-        # BatchMode: fail rather than prompt. ConnectTimeout: a host that is down
-        # should say so in seconds, not hang the job.
-        cmd += ["-e", "ssh -o BatchMode=yes -o ConnectTimeout=15"]
+        # Through the connection the sign-in opened (ControlPath), and with
+        # BatchMode so that, if it has closed, this fails at once with "connect
+        # again" rather than waiting on a prompt nobody can see.
+        cmd += ["-e", "ssh " + " ".join(ssh_control_opts()) +
+                " -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=15"]
         source = f"{host}:{source}"
     cmd += [source, dest]
     return cmd, str(dest_root)
@@ -380,10 +559,9 @@ def _run(cmd: list[str], cwd: str | None = None, timeout: int | None = None,
 def explain_ssh_failure(output: str) -> str:
     low = output.lower()
     if "permission denied" in low or "batchmode" in low or "passphrase" in low:
-        return ("The cluster refused the connection without a password prompt, "
-                "which is deliberate - this app never asks for one. Load your key "
-                "in a terminal with `ssh-add`, check that `ssh <host> true` works "
-                "without a password, then try again.")
+        return ("The cluster did not accept the sign-in, or the connection it "
+                "opened has closed. Press Connect again and answer what the "
+                "cluster asks.")
     if "could not resolve" in low or "name or service not known" in low:
         return "That host name does not resolve. Use the name from ~/.ssh/config."
     if "timed out" in low:
@@ -393,9 +571,16 @@ def explain_ssh_failure(output: str) -> str:
     return "rsync failed - its output is below."
 
 
+def require_connection(host: str | None) -> None:
+    if host and not is_connected(host):
+        raise SyncError(f"Not signed in to {host}. Press Connect and answer what "
+                        f"the cluster asks; the copy then reuses that connection.")
+
+
 def plan(params: dict) -> dict:
     """What a pull would move, before anything is moved."""
     r = resolve(params)
+    require_connection(r["host"])
     code, out = _run(r["dry_run"], timeout=120)
     if code != 0:
         raise SyncError(f"{explain_ssh_failure(out)}\n\n{out[-1500:]}")
@@ -436,6 +621,7 @@ def _newest_tables(repo: Path, name: str) -> dict:
 def start(params: dict, connect: bool = True) -> dict:
     """Pull, extract, connect - in a background thread, polled by job id."""
     r = resolve(params)
+    require_connection(r["host"])
     if not r["python"]:
         extract_command(None, "", 1)                 # raises with the fix
     name = r["spec"]["name"]
