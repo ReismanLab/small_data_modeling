@@ -1,5 +1,5 @@
 /* Ligand correlation workbench - single-file interface, no build step. */
-const { useState, useEffect, useRef, useCallback } = React;
+const { useState, useEffect, useRef, useCallback, useContext } = React;
 
 /* ------------------------------------------------------------------ api --- */
 async function api(path, opts = {}) {
@@ -259,8 +259,15 @@ function Err({ e, onClose }) {
    visible; the children are the reasons, shown only when asked. The cards had
    grown a paragraph each, and a chemist scanning for the control did not need
    the rationale in front of it every time. */
+/* True while a page is being laid out for print. An explanation nobody expanded
+   is still part of the record, so printing opens every one of them: a PDF whose
+   caveats are hidden behind a control that no longer exists would state the
+   numbers without the reasons they are qualified. */
+const PrintContext = React.createContext(false);
+
 function Info({ lead, title, level: Heading = "h3", children, open: startOpen = false }) {
-  const [open, setOpen] = useState(startOpen);
+  const [open_, setOpen] = useState(startOpen);
+  const open = open_ || useContext(PrintContext);
   const btn = <button type="button" className={`info-btn ${open ? "on" : ""}`}
                       title={open ? "Hide the explanation" : "Why, and what to watch for"}
                       aria-label="More information" onClick={() => setOpen(!open)}>i</button>;
@@ -1485,6 +1492,8 @@ function StructureStore({ fs, setError }) {
             {state.has_per_conformer_values
               ? " The conformer behind a min, max or lowest-energy value can be shown."
               : " Lowest-energy conformers only."}
+            {state.pruning_note
+              ? <div style={{ marginTop: 2 }}>{state.pruning_note}</div> : null}
             {state.per_conformer_note
               ? <div style={{ marginTop: 2 }}>{state.per_conformer_note}</div> : null}
           </div>
@@ -3479,9 +3488,20 @@ function PlotBox({ runId, kind, candidateId, workflowId, caption }) {
   const q = new URLSearchParams({ kind });
   if (candidateId) q.set("candidate_id", candidateId);
   if (workflowId) q.set("workflow_id", workflowId);
+  // A plot the run cannot draw - `refinement_trials` where no swap was ever
+  // tried, for instance - answers with a 500, and the browser's broken-image
+  // icon says nothing about why. Say which plot and that the model is fine.
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [runId, kind, candidateId, workflowId]);
+  if (failed) return (
+    <p className="hint" style={{ marginTop: 10 }}>
+      No <b>{(PLOT_KINDS.find(p => p[0] === kind) || [, kind])[1]}</b> plot for
+      this model - there was nothing for it to draw.</p>
+  );
   return (
     <div style={{ marginTop: 10 }}>
-      <img className="plot" alt={kind} src={`/api/runs/${runId}/plot?${q.toString()}`} />
+      <img className="plot" alt={kind} onError={() => setFailed(true)}
+           src={`/api/runs/${runId}/plot?${q.toString()}`} />
       {caption && <div className="muted" style={{ marginTop: 4 }}>{caption}</div>}
     </div>
   );
@@ -3541,7 +3561,11 @@ function CobraPanel({ c, runId, candidateId }) {
   const ys = c.y_scrambling || {};
   const l = c.leave_one_out || {};
   const pcs = c.pcs || {};
-  const [radar, setRadar] = useState(false);
+  // Hidden behind a toggle on screen; always drawn on paper, where there is no
+  // toggle to press and the twelve metrics are the point of the section.
+  const [radar_, setRadar] = useState(false);
+  const printing = useContext(PrintContext);
+  const radar = radar_ || printing;
   const n_have = COBRA_METRICS.filter(([k]) =>
     pcs[k] !== null && pcs[k] !== undefined).length;
 
@@ -3582,9 +3606,9 @@ function CobraPanel({ c, runId, candidateId }) {
         </table>
       </div>
 
-      {runId && candidateId && <div className="row" style={{ marginTop: 10 }}>
-        <button className="ghost" onClick={() => setRadar(!radar)}>
-          {radar ? "Hide the radar" : "Show COBRA's radar"}</button>
+      {runId && candidateId && <div className="row noprint" style={{ marginTop: 10 }}>
+        <button className="ghost" onClick={() => setRadar(!radar_)}>
+          {radar_ ? "Hide the radar" : "Show COBRA's radar"}</button>
       </div>}
       {radar && runId && candidateId && <>
         <PlotBox runId={runId} kind="cobra_radar" candidateId={candidateId} />
@@ -4388,9 +4412,26 @@ function load3Dmol() {
    8-point set: rmsd 2e-15 over five trials. */
 
 const PICK_COLOURS = ["0x2b7bba", "0x3fa34d", "0xb9770e", "0x7d3c98", "0xc0392b"];
-const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722"];
-const OVERLAY_OPACITY = 0.55;
-const MIN_ALIGN_PAIRS = 3;
+// Six, because the overlay tells structures apart by colour alone and a
+// seventh would have to repeat one. The gallery stops at six for that reason
+// and says so rather than cycling the palette silently.
+const OVERLAY_COLOURS = ["0x2b7bba", "0xcc7722", "0x3fa34d", "0x7d3c98",
+                         "0xc0392b", "0x16a085"];
+const MAX_3D = OVERLAY_COLOURS.length;
+const OVERLAY_OPACITY = 0.55;      // the starting point, not a fixed value
+// One pair fixes a position, two fix an axis, three fix an orientation. All
+// three are useful answers to different questions - "put these two atoms on
+// top of each other" is a perfectly good request - so each is computed with
+// the right arithmetic and says what it leaves undetermined, rather than one
+// of them being the price of entry.
+const ALIGN_FIXES = {
+  1: "position only: the structures are translated so the picked atoms "
+     + "coincide, and each keeps whatever orientation it was computed in.",
+  2: "position and one axis: the line through the two picked atoms is matched, "
+     + "and the spin about that line is left as it was - two pairs cannot fix "
+     + "it.",
+  3: "position and orientation: three pairs are the fewest that fix a frame.",
+};
 
 /* Eigenvector of the largest eigenvalue of a symmetric matrix, by cyclic
    Jacobi. Only ever called on the 4x4 quaternion matrix below. */
@@ -4468,37 +4509,365 @@ function formatXyz(mol) {
     .join("\n");
 }
 
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]];
+}
+
+function norm3(v) { return Math.sqrt(v.reduce((t, x) => t + x * x, 0)); }
+
+function unit3(v) {
+  const n = norm3(v);
+  return n ? v.map(x => x / n) : null;
+}
+
+/* The rotation by `angle` about a unit axis, Rodrigues. Used for the two-pair
+   case, where the answer is a specific minimal rotation rather than a fit. */
+function rotationAbout(axis, angle) {
+  const [x, y, z] = axis, c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+  return [
+    [t * x * x + c,     t * x * y - s * z, t * x * z + s * y],
+    [t * x * y + s * z, t * y * y + c,     t * y * z - s * x],
+    [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+  ];
+}
+
 /* Move `movText` so its picked atoms sit on the reference's picked atoms.
-   Three pairs is the minimum and is not a convention: one pair fixes a
-   position, two an axis, and only three fix an orientation - with fewer the
-   overlay would be asserting an alignment the picks do not determine. */
+
+   One, two and three pairs are three different problems and get three
+   different answers. One is a translation. Two is a translation plus the
+   minimal rotation carrying one inter-atom vector onto the other - NOT a
+   least-squares fit, which is undetermined here: the spin about that vector is
+   free, and Horn's method would return an arbitrary member of that family
+   while looking like an optimum. Three or more is the quaternion fit.
+
+   `place` is returned as well as the moved text, because everything drawn on
+   the structure - the arrows, the plane, the perpendiculars - has to move with
+   it or it ends up floating beside a molecule that is no longer there. */
 function alignXyz(movText, movIdx, refText, refIdx) {
   const mov = parseXyz(movText), ref = parseXyz(refText);
-  const mp = movIdx.map(i => mov.atoms[i].xyz), rp = refIdx.map(i => ref.atoms[i].xyz);
-  const cm = centroidOf(mp), cr = centroidOf(rp);
-  const R = rotationOnto(mp.map(p => p.map((v, i) => v - cm[i])),
-                         rp.map(p => p.map((v, i) => v - cr[i])));
-  const place = p => {
-    const q = p.map((v, i) => v - cm[i]);
-    return [0, 1, 2].map(a => R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + cr[a]);
-  };
+  const n = Math.min(movIdx.length, refIdx.length);
+  const mp = movIdx.slice(0, n).map(i => mov.atoms[i].xyz);
+  const rp = refIdx.slice(0, n).map(i => ref.atoms[i].xyz);
+  if (!n) throw new Error("no pairs of atoms were picked");
+
+  let place;
+  if (n === 1) {
+    const t = [0, 1, 2].map(a => rp[0][a] - mp[0][a]);
+    place = p => [0, 1, 2].map(a => p[a] + t[a]);
+  } else if (n === 2) {
+    const u = unit3([0, 1, 2].map(a => mp[1][a] - mp[0][a]));
+    const v = unit3([0, 1, 2].map(a => rp[1][a] - rp[0][a]));
+    if (!u || !v) throw new Error("the two picked atoms are at the same place");
+    const axis = unit3(cross3(u, v));
+    const dot = Math.max(-1, Math.min(1, u.reduce((t, x, i) => t + x * v[i], 0)));
+    // Already parallel: nothing to rotate. Antiparallel: any perpendicular
+    // axis turns one onto the other, so take one rather than divide by zero.
+    const R = !axis
+      ? (dot > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+                 : rotationAbout(unit3(cross3(u, Math.abs(u[0]) < 0.9
+                     ? [1, 0, 0] : [0, 1, 0])), Math.PI))
+      : rotationAbout(axis, Math.acos(dot));
+    place = p => {
+      const q = [0, 1, 2].map(a => p[a] - mp[0][a]);
+      return [0, 1, 2].map(a =>
+        R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + rp[0][a]);
+    };
+  } else {
+    const cm = centroidOf(mp), cr = centroidOf(rp);
+    const R = rotationOnto(mp.map(p => p.map((v, i) => v - cm[i])),
+                           rp.map(p => p.map((v, i) => v - cr[i])));
+    place = p => {
+      const q = p.map((v, i) => v - cm[i]);
+      return [0, 1, 2].map(a =>
+        R[a][0] * q[0] + R[a][1] * q[1] + R[a][2] * q[2] + cr[a]);
+    };
+  }
+
   let sse = 0;
   mp.forEach((p, i) => {
     const q = place(p);
     sse += [0, 1, 2].reduce((t, a) => t + (q[a] - rp[i][a]) ** 2, 0);
   });
   return {
-    xyz: formatXyz({ comment: mov.comment, atoms: mov.atoms.map(a => ({ el: a.el, xyz: place(a.xyz) })) }),
+    xyz: formatXyz({ comment: mov.comment,
+                     atoms: mov.atoms.map(a => ({ el: a.el, xyz: place(a.xyz) })) }),
     rmsd: Math.sqrt(sse / mp.length),
+    nPairs: n,
+    fixes: ALIGN_FIXES[Math.min(n, 3)],
+    place,
   };
 }
 
+/* Everything the backend drew in the structure's own frame, moved into the
+   reference's. Written out field by field rather than by walking the payload
+   for anything that looks like a point: `atoms` is a list of INDICES and an
+   angle's is three numbers long, so a generic walk would silently "rotate" it. */
+function moveGeometry(geom, place) {
+  if (!geom || !place) return geom;
+  const out = { ...geom };
+  if (geom.arc) out.arc = geom.arc.map(place);
+  if (geom.plane) out.plane = geom.plane.map(place);
+  if (geom.foot) out.foot = place(geom.foot);
+  if (geom.apex) out.apex = place(geom.apex);
+  if (geom.sterimol && !geom.sterimol.error) {
+    const st = { ...geom.sterimol };
+    ["L", "B1", "B5"].forEach(k => {
+      if (!st[k]) return;
+      const r = { ...st[k], from: place(st[k].from), to: place(st[k].to) };
+      if (st[k].drop) r.drop = { from: place(st[k].drop.from),
+                                 to: place(st[k].drop.to) };
+      st[k] = r;
+    });
+    const w = st.angle_wedge;
+    if (w && w.rim) st.angle_wedge = { ...w, centre: place(w.centre),
+                                       rim: w.rim.map(place) };
+    out.sterimol = st;
+  }
+  return out;
+}
+
+/* --- drawing the construction behind a number ------------------------------
+
+   Marking the site atom says WHERE a descriptor was measured; it does not say
+   HOW. A distance is a line through two atoms, an angle two lines meeting at
+   the middle one, a dihedral three, a Sterimol quantity an axis, a buried
+   volume a sphere of a stated radius - so the construction is drawn on the
+   geometry, with the value recomputed from the coordinates on screen (backend
+   `conformers._construction`). Every atom the quantity uses is marked and
+   labelled with the library's own name for it, not just the first. */
+
+const SITE_COLOUR = "0xd85436";
+const CONSTRUCTION_COLOUR = "0x1f6fb2";
+// One colour per Sterimol arrow, because three arrows from nearly the same
+// point are otherwise one shape: L along the axis, B5 the widest reach across
+// it, B1 the narrowest.
+const STERIMOL_COLOURS = { L: "0x2e8b57", B5: "0x7d3c98", B1: "0xb9770e" };
+// The out-of-plane perpendicular, kept off the construction colour because it
+// is the quantity itself rather than part of the scaffolding around it.
+const PYRAMID_COLOUR = "0xd85436";
+const WEDGE_COLOUR = "0x5d6d7e";
+
+/* --- the reactivity map ----------------------------------------------------
+
+   A condensed Fukui index is ONE NUMBER PER ATOM, so it is drawn as a coloured
+   atom and never as a surface: a smooth isosurface would claim a resolution
+   the number does not have, and there is no density in the file to make one
+   from. The scale is diverging and symmetric about zero - white is zero, and
+   the two signs are different colours - because the sign is the chemistry: a
+   positive f+ is where the molecule accepts an electron and a negative value
+   is the opposite behaviour, not merely a smaller one. Symmetric so that the
+   colour of a value does not depend on how extreme the other end happens to
+   be on this particular molecule. */
+const FUKUI_KINDS = [["f_zero", "f\u2070"], ["f_plus", "f\u207a"], ["f_minus", "f\u207b"]];
+
+function fukuiColour(v, vmax) {
+  if (v === null || v === undefined || !vmax) return "0xcccccc";
+  const t = Math.max(-1, Math.min(1, v / vmax));
+  // white -> red for positive, white -> blue for negative.
+  const mix = (a, b) => Math.round(a + (b - a) * Math.abs(t));
+  const [r, g, bl] = t >= 0
+    ? [255, mix(255, 60), mix(255, 40)]
+    : [mix(255, 40), mix(255, 90), 255];
+  return "0x" + [r, g, bl].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
+function xyzCoords(text) {
+  return parseXyz(text).atoms.map(a => ({ x: a.xyz[0], y: a.xyz[1], z: a.xyz[2] }));
+}
+
+function midpoint(a, b) {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}
+
+/* The cylinders, sphere and label of one geometry block, added to the viewer.
+   Shapes belong to the viewer rather than to a model, so they are added where
+   the viewer is built and go with it when it is cleared. */
+function drawConstruction(v, geom, xyz, model, show) {
+  if (!geom || !xyz) return;
+  const label = (text, position, colour) => {
+    if (!show.labels) return;
+    v.addLabel(text, { position, fontSize: 11, fontColor: "white",
+                       backgroundColor: colour, backgroundOpacity: 0.85,
+                       inFront: true });
+  };
+  const pts = xyzCoords(xyz);
+  const at = geom.atoms.map(i => pts[i]).filter(Boolean);
+  if (at.length !== geom.atoms.length) return;
+  if (geom.kind === "surface") {
+    // 3Dmol rolls the probe itself. `allsel` is the whole molecule so the patch
+    // of one atom is the part a solvent can REACH - computed on the atom alone
+    // it would be a whole free sphere, which is a different quantity.
+    const all = {};
+    const done = () => v.render();
+    if (at.length) {
+      v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                   { opacity: 0.15, color: "0xbbbbbb" }, all, all);
+      const one = v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                               { opacity: 0.9, color: CONSTRUCTION_COLOUR },
+                               { index: geom.atoms[0] }, all);
+      if (one && one.then) one.then(done);
+    } else {
+      const whole = v.addSurface(window.$3Dmol.SurfaceType.SAS,
+                                 { opacity: 0.45, color: CONSTRUCTION_COLOUR },
+                                 all, all);
+      if (whole && whole.then) whole.then(done);
+    }
+    return;
+  }
+  if (geom.kind === "pyramid") {
+    if (!geom.plane) return;          // not three neighbours; the note says why
+    const P = geom.plane.map(q => ({ x: q[0], y: q[1], z: q[2] }));
+    const apex = { x: geom.apex[0], y: geom.apex[1], z: geom.apex[2] };
+    const foot = { x: geom.foot[0], y: geom.foot[1], z: geom.foot[2] };
+    // The neighbours' plane, drawn from both sides: a one-sided face vanishes
+    // as soon as the molecule is turned over, which is exactly when a reader is
+    // trying to see which way the atom points.
+    v.addCustom({ vertexArr: P, faceArr: [0, 1, 2, 0, 2, 1],
+                  color: CONSTRUCTION_COLOUR, opacity: 0.35 });
+    P.forEach(q => v.addCylinder({ start: apex, end: q, radius: 0.04,
+                                   color: CONSTRUCTION_COLOUR,
+                                   fromCap: 1, toCap: 1 }));
+    // The perpendicular IS the pyramidalisation: zero length is a flat centre.
+    v.addCylinder({ start: apex, end: foot, radius: 0.05, dashed: true,
+                    color: PYRAMID_COLOUR, fromCap: 1, toCap: 1 });
+    label(geom.text, foot, PYRAMID_COLOUR);
+    return;
+  }
+  if (geom.kind === "sphere") {
+    // Wireframe, because a solid sphere of radius 3.5 A hides the molecule it
+    // is measured on - which is the thing being looked at.
+    v.addSphere({ center: at[0], radius: geom.radius || 1,
+                  color: CONSTRUCTION_COLOUR, opacity: 0.25, wireframe: true });
+  } else {
+    for (let i = 0; i + 1 < at.length; i++)
+      v.addCylinder({ start: at[i], end: at[i + 1], radius: 0.05,
+                      color: CONSTRUCTION_COLOUR, dashed: geom.kind === "axis",
+                      fromCap: 1, toCap: 1 });
+  }
+  // The arc is the angle itself: without it a three-atom angle is two lines and
+  // the reader has to decide which of the two angles between them is meant.
+  (geom.arc || []).forEach((pt, i, all) => {
+    if (i + 1 >= all.length) return;
+    v.addCylinder({ start: { x: pt[0], y: pt[1], z: pt[2] },
+                    end: { x: all[i + 1][0], y: all[i + 1][1], z: all[i + 1][2] },
+                    radius: 0.03, color: CONSTRUCTION_COLOUR, fromCap: 1, toCap: 1 });
+  });
+  const st = geom.sterimol;
+  if (st && !st.error) {
+    ["L", "B5", "B1"].forEach(k => {
+      const r = st[k];
+      if (!r) return;
+      const a = { x: r.from[0], y: r.from[1], z: r.from[2] };
+      const b = { x: r.to[0], y: r.to[1], z: r.to[2] };
+      v.addArrow({ start: a, end: b, radius: 0.07, radiusRatio: 2.2,
+                   color: STERIMOL_COLOURS[k] });
+      label(`${k} ${r.value.toFixed(2)} \u00c5`, b, STERIMOL_COLOURS[k]);
+      // The perpendicular from the axis to the atom that sets this value. The
+      // arrow gives the magnitude; only this says whose magnitude it is.
+      if (show.drops && r.drop) {
+        const f = { x: r.drop.from[0], y: r.drop.from[1], z: r.drop.from[2] };
+        const t = { x: r.drop.to[0], y: r.drop.to[1], z: r.drop.to[2] };
+        v.addCylinder({ start: f, end: t, radius: 0.03, dashed: true,
+                        color: STERIMOL_COLOURS[k], fromCap: 1, toCap: 1 });
+        if (r.atom_label) label(`${k}: ${r.atom_label}`, t, STERIMOL_COLOURS[k]);
+      }
+    });
+    const w = show.wedge ? st.angle_wedge : null;
+    if (w && w.rim && w.rim.length > 2) {
+      // A filled sector, so WHICH of the two angles between the arrows is
+      // meant can be seen rather than inferred, drawn from both sides because
+      // a one-sided face disappears as soon as the molecule is turned over.
+      const pt = q => ({ x: q[0], y: q[1], z: q[2] });
+      const verts = [pt(w.centre)].concat(w.rim.map(pt));
+      const faces = [];
+      for (let i = 1; i < verts.length - 1; i++)
+        faces.push(0, i, i + 1, 0, i + 1, i);
+      v.addCustom({ vertexArr: verts, faceArr: faces,
+                    color: WEDGE_COLOUR, opacity: 0.45 });
+      // The sector lies in the plane across the axis, so from the default view
+      // it is often edge-on and reads as a sliver. The rim is drawn as a thin
+      // arc as well, which stays visible whichever way the molecule is turned.
+      w.rim.forEach((q, i) => {
+        if (i + 1 >= w.rim.length) return;
+        v.addCylinder({ start: pt(q), end: pt(w.rim[i + 1]), radius: 0.035,
+                        color: WEDGE_COLOUR, fromCap: 1, toCap: 1 });
+      });
+      // Orientation: an arrowhead on the last step of the sweep, which runs
+      // from B1 round to B5.
+      const n = w.rim.length;
+      v.addArrow({ start: pt(w.rim[n - 2]), end: pt(w.rim[n - 1]),
+                   radius: 0.05, radiusRatio: 3, color: WEDGE_COLOUR });
+      label(`B1\u2192B5 ${w.degrees.toFixed(0)}\u00b0 ${st.angle_sense}`,
+            pt(w.rim[Math.floor(n / 2)]), WEDGE_COLOUR);
+    }
+  }
+  // The label goes where the construction is not: on the midpoint of the arc
+  // for an angle (pushed out past it), on the line for everything else. Put on
+  // the chord instead it lands on top of the arc it is labelling.
+  const arc = geom.arc || [];
+  let anchor;
+  if (geom.kind === "sphere") anchor = at[0];
+  else if (arc.length) {
+    const m = arc[Math.floor(arc.length / 2)], o = at[1];
+    anchor = { x: o.x + 1.6 * (m[0] - o.x), y: o.y + 1.6 * (m[1] - o.y),
+               z: o.z + 1.6 * (m[2] - o.z) };
+  } else anchor = midpoint(at[0], at[at.length - 1]);
+  if (geom.value !== null && geom.value !== undefined)
+    label(geom.label || geom.text, anchor, CONSTRUCTION_COLOUR);
+}
+
 /* One 3Dmol canvas holding one model or two. A model is
-   {xyz, colour, opacity, siteAtom, picks, pickable}; `onPick(modelIndex,
-   atomIndex)` fires on a click when that model is pickable. Atoms are selected
-   on `index` and not `serial`, because 3Dmol numbers an xyz model's atoms from
-   0 and the 1-based serial highlights the atom AFTER the one meant. */
-function MolCanvas({ models, height = 250, onPick }) {
+   {xyz, colour, opacity, siteAtom, marks, geometry, picks, pickable};
+   `onPick(modelIndex, atomIndex)` fires on a click when that model is
+   pickable. Atoms are selected on `index` and not `serial`, because 3Dmol
+   numbers an xyz model's atoms from 0 and the 1-based serial highlights the
+   atom AFTER the one meant. */
+const SHOW_ALL = { atoms: true, labels: true, drops: true, wedge: false };
+
+/* --- one camera over several canvases --------------------------------------
+
+   Aligning the COORDINATES is only half of putting two structures in the same
+   frame: each canvas is its own 3Dmol viewer with its own camera, and each
+   `zoomTo` centres on that molecule's own bounding box. So two structures
+   whose atoms genuinely coincide still came up framed differently, and turning
+   one turned only that one - the alignment was real and invisible.
+
+   3Dmol's own `linkViewer` carries a camera from one viewer to another, and
+   its propagation is ONE HOP: `show(nolink)` pushes the view out with
+   `setView(view, true)`, and the receiving viewer's `show(true)` does not push
+   it on again. So a full mesh - every viewer linked to every other - is safe
+   and makes any panel the one you can drag, which is what "move that one and
+   the others move with it" asks for. A cycle would otherwise be an infinite
+   loop, so this is load-bearing rather than incidental.
+
+   The lead's camera is adopted rather than a fresh `zoomTo`: toggling the
+   alignment on must not throw away the view the chemist had already set up on
+   the structure everything is being aligned to. */
+function makeViewLink() {
+  const state = { viewers: new Map(), linked: false, lead: null };
+  state.relink = () => {
+    const vs = [...state.viewers.values()].filter(Boolean);
+    // Always cleared first: the viewers are rebuilt whenever the drawing
+    // changes, and a stale link points at a viewer that no longer exists.
+    vs.forEach(v => { v.linkedViewers = []; });
+    if (!state.linked || vs.length < 2) return;
+    vs.forEach(v => vs.forEach(o => { if (o !== v) v.linkViewer(o); }));
+    const lead = state.viewers.get(state.lead) || vs[0];
+    if (!lead) return;
+    const view = lead.getView();
+    vs.forEach(v => { if (v !== lead) v.setView(view); });
+  };
+  state.register = (id, v) => { state.viewers.set(id, v); state.relink(); };
+  state.unregister = id => { state.viewers.delete(id); state.relink(); };
+  state.setLinked = (on, lead) => {
+    state.linked = !!on; state.lead = lead; state.relink();
+  };
+  return state;
+}
+
+function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
+                    link = null, linkId = null }) {
   const box = useRef(null);
   const viewer = useRef(null);
   const built = useRef([]);
@@ -4510,8 +4879,16 @@ function MolCanvas({ models, height = 250, onPick }) {
   // marking decides only which atoms are recoloured. Built as one effect, every
   // click re-ran zoomTo and threw away the rotation the chemist had just set up
   // to see the atom they were aiming at.
-  const shape = JSON.stringify(models.map(m => [m.xyz, m.colour, m.opacity, !!m.pickable]));
-  const marks = JSON.stringify(models.map(m => [m.siteAtom, m.picks || []]));
+  // Opacity is in the SECOND signature on purpose. It is a style, and a style
+  // change restyles; putting it in the first would rebuild the viewer and
+  // zoomTo on every step of the transparency slider, throwing away the view
+  // the chemist is dragging the slider to look at.
+  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour,
+                                                 !!m.pickable, m.geometry || null,
+                                                 m.marks || null]), show]);
+  const marks = JSON.stringify([models.map(m => [m.siteAtom, m.marks || [],
+                                                 m.picks || [], m.fukui || null,
+                                                 m.opacity]), show]);
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -4526,9 +4903,30 @@ function MolCanvas({ models, height = 250, onPick }) {
     // Atoms are selected on `index` and not `serial`: 3Dmol numbers an xyz
     // model's atoms from 0, so the 1-based serial marks the atom AFTER the one
     // meant.
-    if (m.siteAtom !== null && m.siteAtom !== undefined)
-      gm.setStyle({ index: m.siteAtom },
-        { ...base, sphere: { ...base.sphere, scale: 0.42, color: "0xd85436" } });
+    // The reactivity map colours EVERY atom, so it goes on before the site
+    // marking: the site is still the thing the descriptor names and must stay
+    // the largest sphere on the picture.
+    if (m.fukui) m.fukui.values.forEach((v, ai) => gm.setStyle({ index: ai },
+      { ...base, sphere: { ...base.sphere, scale: 0.3,
+                           color: fukuiColour(v, m.fukui.max) } }));
+    // Every atom the quantity is measured on, not only the first: an angle is
+    // three atoms and marking one of them describes a different descriptor.
+    const sites = !show.atoms ? []
+      : (m.marks && m.marks.length)
+        ? m.marks.map(x => x.index)
+        : ((m.siteAtom === null || m.siteAtom === undefined) ? [] : [m.siteAtom]);
+    sites.forEach(ai => gm.setStyle({ index: ai },
+      { ...base, sphere: { ...base.sphere, scale: 0.42, color: SITE_COLOUR } }));
+    // The atoms that SET a Sterimol value are part of the descriptor too, and
+    // are coloured with their own arrow so the pairing can be read without
+    // following the dashed line.
+    const stm = (m.geometry || {}).sterimol;
+    if (show.atoms && stm && !stm.error) ["L", "B5", "B1"].forEach(k => {
+      const ai = (stm[k] || {}).atom;
+      if (ai === null || ai === undefined) return;
+      gm.setStyle({ index: ai }, { ...base, sphere: { ...base.sphere,
+        scale: 0.34, color: STERIMOL_COLOURS[k] } });
+    });
     (m.picks || []).forEach((ai, k) => gm.setStyle({ index: ai },
       { ...base, sphere: { ...base.sphere, scale: 0.5,
                            color: PICK_COLOURS[k % PICK_COLOURS.length] } }));
@@ -4550,11 +4948,25 @@ function MolCanvas({ models, height = 250, onPick }) {
         return gm;
       });
       models.forEach(styleFor);
+      models.forEach((m, i) => {
+        drawConstruction(v, m.geometry, m.xyz, built.current[i], show);
+        if (show.labels) (m.marks || []).forEach(x => {
+          const pt = xyzCoords(m.xyz)[x.index];
+          if (pt) v.addLabel(x.label, { position: pt, fontSize: 11,
+                                        fontColor: "white", inFront: true,
+                                        backgroundColor: SITE_COLOUR,
+                                        backgroundOpacity: 0.85 });
+        });
+      });
       v.zoomTo();
       v.render();
+      // After zoomTo, so that a linked viewer's adopted camera wins over its
+      // own framing rather than the other way round.
+      if (link && linkId) link.register(linkId, v);
     }).catch(e => setErr(e.message));
     return () => {
       dead = true;
+      if (link && linkId) link.unregister(linkId);
       if (viewer.current) { viewer.current.clear(); viewer.current = null; }
       built.current = [];
     };
@@ -4571,11 +4983,22 @@ function MolCanvas({ models, height = 250, onPick }) {
 }
 
 /* What the payload says about one conformer, in one line. */
-function ConformerNote({ d }) {
+/* What the payload says about one conformer.
+
+   `verbose` is off by default and hides the explanation: how the construction
+   is built, which conformer this is and what the Sterimol convention was. It
+   does NOT hide the two warnings below, and that is deliberate. "This is not
+   the structure the number came from" and the population note are not
+   explanations of the picture, they are the reasons the picture would be
+   misread without them - a Boltzmann value has no structure and a min or max
+   is often reached in a conformer nothing populates. Hiding those by default
+   would put the app back where `conformers.py` was written to stop it being.
+   A refusal always shows, since there is nothing else on screen then. */
+function ConformerNote({ d, verbose = false }) {
   if (d.status !== "ok") return <p className="muted" style={{ fontSize: 11 }}>{d.reason}</p>;
   return (
     <>
-      <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+      {verbose && <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
         Showing {d.basis}.{" "}
         {d.n_conformers} conformer{d.n_conformers === 1 ? "" : "s"};
         this one carries {num(100 * (d.weight || 0), 0)}% of the Boltzmann weight
@@ -4583,10 +5006,43 @@ function ConformerNote({ d }) {
           ? `, ${num(d.relative_energy_kcal, 2)} kcal/mol above the lowest`
           : ""}
         {d.n_for_90_percent ? `; ${d.n_for_90_percent} of them carry 90%` : ""}.
-        {d.site_atom !== null && d.site_atom !== undefined
-          ? " The site atom is the large red one, taken from the numbering the descriptors were computed against."
+        {(d.site_atoms || []).length
+          ? ` The ${(d.site_atoms || []).length === 1 ? "site atom is the large red one" : "site atoms are the large red ones"}, labelled ${(d.site_atoms || []).map(x => x.label).join(", ")}, taken from the numbering the descriptors were computed against.`
           : ""}
-      </p>
+      </p>}
+      {verbose && d.geometry && <p className="muted" style={{ fontSize: 11 }}>
+        {d.geometry.kind === "sphere"
+          ? <>The blue wireframe is {d.geometry.text} - the sphere the buried
+              volume is the fraction of.</>
+          // A surface carries no recomputed number, so it must not borrow the
+          // sentence that promises one: its own note says why.
+          : d.geometry.kind === "surface"
+            ? <>Drawn in blue: {d.geometry.text}.</>
+            : d.geometry.value === null || d.geometry.value === undefined
+              ? <>{d.geometry.text}.</>
+              : <>In blue, how the number is constructed: <b>{d.geometry.text}</b>,
+                  recomputed from the coordinates shown rather than read off the
+                  table, so a disagreement with the value on the card means this is
+                  not the conformer that value came from.</>}
+        {d.geometry.note ? ` ${d.geometry.note}` : ""}
+        {d.geometry.sign_note ? ` ${d.geometry.sign_note}` : ""}
+      </p>}
+      {verbose && d.geometry && d.geometry.sterimol && !d.geometry.sterimol.error &&
+        <p className="muted" style={{ fontSize: 11 }}>
+          <span style={{ color: "#2e8b57" }}>&#9632;</span> L{" "}
+          {num(d.geometry.sterimol.L.value, 2)} &#8491;{" "}
+          <span style={{ color: "#7d3c98" }}>&#9632;</span> B5{" "}
+          {num(d.geometry.sterimol.B5.value, 2)} &#8491;{" "}
+          <span style={{ color: "#b9770e" }}>&#9632;</span> B1{" "}
+          {num(d.geometry.sterimol.B1.value, 2)} &#8491;; the two cross arrows
+          are {num(d.geometry.sterimol.b1_b5_angle, 0)}&#176; apart, over{" "}
+          {d.geometry.sterimol.n_substituent_atoms} substituent atoms
+          ({d.geometry.sterimol.convention}).{" "}
+          <Info title="These arrows are a construction, not the column">
+            <p className="hint">{d.geometry.sterimol.caveat}</p></Info>
+        </p>}
+      {verbose && d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
+        {d.geometry_note}</p>}
       {d.population_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.population_note}</p>}
       {d.is_placeholder && <p className="muted" style={{ fontSize: 11 }}>
@@ -4603,6 +5059,39 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const [data, setData] = useState({});
   const [mode, setMode] = useState("side");
   const [picks, setPicks] = useState({});
+  // Off by default: the map recolours every atom, so leaving it on would hide
+  // the element colouring a chemist reads the structure by.
+  const [fukuiKind, setFukuiKind] = useState(null);
+  // What to draw on top of the molecule. All four are the chemist's call: a
+  // marked atom and a label box are help on a first look and clutter on a
+  // tenth, and the wedge is only meaningful when the descriptor IS an angle,
+  // so it starts on for one and off for the rest rather than always.
+  const [show, setShow] = useState({
+    atoms: true, labels: true, drops: true,
+    wedge: /angle/i.test(String(name).split("::").pop()),
+    // The explanation of the picture, off by default: it is several
+    // paragraphs under every structure and with six of them on screen it is
+    // most of the page. The warnings that stop the picture being misread are
+    // not part of it and stay - see ConformerNote.
+    notes: false,
+    // Overlay only: each structure's own construction rather than the first
+    // one's alone. On, because it is the comparison the overlay is for.
+    allConstructions: true,
+  });
+  const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
+  // Side by side the alignment is opt-in: it is applied to the drawing, so
+  // leaving it always on would shift a structure under the pointer with every
+  // atom picked. The overlay is meaningless unaligned, so it always applies it.
+  const [aligned, setAligned] = useState(false);
+  // One camera over every side-by-side panel while the alignment is on, so the
+  // structures are framed the same way and turning one turns them all. Without
+  // it the coordinates agree and the pictures still do not.
+  const link = useRef(makeViewLink()).current;
+  // How see-through the overlaid structures are. Worth a control rather than a
+  // constant: two structures want something quite different from six, and the
+  // right value also depends on whether you are looking for where they agree
+  // or for the one place they do not.
+  const [opacity, setOpacity] = useState(OVERLAY_OPACITY);
   const key = chosen.join("|");
 
   useEffect(() => {
@@ -4617,6 +5106,13 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     return () => { dead = true; };
   }, [runId, name, key]);
 
+  // Above the early return below, because a hook cannot be conditional. The
+  // lead is the first structure chosen; if it failed to load, `relink` falls
+  // back to whichever viewer is there.
+  useEffect(() => {
+    link.setLinked(aligned && mode === "side" && chosen.length > 1, chosen[0]);
+  }, [aligned, mode, key, link]);
+
   const loaded = chosen.map(smi => data[smi]);
   if (loaded.some(d => !d))
     return <p className="muted" style={{ fontSize: 12 }}>Loading geometry...</p>;
@@ -4629,25 +5125,61 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   });
 
   // The pairs are formed in the order the atoms were clicked: the nth pick on
-  // one structure is matched with the nth on the other, so an unequal count
-  // simply leaves the extra picks unpaired rather than guessing a partner.
-  const [a, b] = shown;
-  const nPairs = shown.length === 2 ? Math.min(pickOf(a).length, pickOf(b).length) : 0;
-  let overlay = null, overlayNote = null;
-  if (shown.length === 2) {
-    if (nPairs >= MIN_ALIGN_PAIRS) {
-      try {
-        overlay = alignXyz(data[b].xyz, pickOf(b).slice(0, nPairs),
-                           data[a].xyz, pickOf(a).slice(0, nPairs));
-      } catch (e) { overlayNote = `The alignment could not be computed: ${e.message}`; }
-    } else {
-      overlayNote = `Shown in their own coordinate frames, which is not an `
-        + `alignment. Click ${MIN_ALIGN_PAIRS - nPairs} more atom`
-        + `${MIN_ALIGN_PAIRS - nPairs === 1 ? "" : "s"} on each structure under `
-        + `"Side by side": three pairs is the fewest that fix an orientation, `
-        + `since one fixes a position and two only an axis.`;
+  // one structure is matched with the nth on the reference, so an unequal
+  // count leaves the extra picks unpaired rather than guessing a partner.
+  // Everything is aligned onto the FIRST structure chosen, which is therefore
+  // the one whose frame the others are read in.
+  const ref = shown[0];
+  const fits = {};
+  const fitNotes = {};
+  shown.slice(1).forEach(smi => {
+    const n = Math.min(pickOf(ref).length, pickOf(smi).length);
+    if (!n) {
+      fitNotes[smi] = "no pairs of atoms picked yet, so this one is in its own "
+        + "frame - click the same atom on it and on the first structure.";
+      return;
     }
-  }
+    try {
+      fits[smi] = alignXyz(data[smi].xyz, pickOf(smi).slice(0, n),
+                           data[ref].xyz, pickOf(ref).slice(0, n));
+    } catch (e) { fitNotes[smi] = `The alignment could not be computed: ${e.message}`; }
+  });
+  const anyFit = Object.keys(fits).length > 0;
+  // Once the alignment is applied the picked atoms have done their job, and
+  // their markers are the largest spheres on the picture - sitting on exactly
+  // the atoms the alignment was made to let you look at. So they stop being
+  // drawn while it is on. The list of them stays in words underneath, and
+  // switching the alignment off brings the markers back to be changed.
+  const hidePicks = anyFit && (mode === "overlay" || aligned);
+  // The frame each structure is drawn in: aligned when asked for, its own
+  // otherwise. Side by side it is a choice, because re-fitting on every click
+  // would move the structure a chemist is in the middle of picking atoms on.
+  const useFit = smi => (smi !== ref && fits[smi]
+                         && (mode === "overlay" || aligned)) ? fits[smi] : null;
+  const xyzOf = smi => { const f = useFit(smi); return f ? f.xyz : data[smi].xyz; };
+  const geomOf = smi => {
+    const f = useFit(smi);
+    return f ? moveGeometry(data[smi].geometry, f.place) : data[smi].geometry;
+  };
+
+  // One scale for both structures, so two molecules side by side are
+  // comparable: a per-molecule maximum would colour a flat molecule as
+  // strongly as a reactive one.
+  const fukuiMax = (() => {
+    if (!fukuiKind) return 0;
+    let m = 0;
+    shown.forEach(smi => ((data[smi].fukui || {})[fukuiKind] || [])
+      .forEach(v => { if (Math.abs(v) > m) m = Math.abs(v); }));
+    return m;
+  })();
+  const fukuiFor = smi => {
+    const f = data[smi] && data[smi].fukui;
+    if (!fukuiKind || !f || !f.ok || !fukuiMax) return null;
+    return { values: f[fukuiKind], max: fukuiMax, kind: fukuiKind };
+  };
+  const anyFukui = shown.some(smi => (data[smi].fukui || {}).ok);
+  const fukuiReason = shown.map(smi => (data[smi].fukui || {}).reason)
+    .find(Boolean);
 
   const atomLabel = (smi, ai) => {
     const at = parseXyz(data[smi].xyz).atoms[ai];
@@ -4669,50 +5201,207 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
         <button className="link" type="button" onClick={onClear}>close</button>
       </div>
 
-      {shown.length === 2 &&
+      {shown.length >= 2 &&
         <div style={{ margin: "6px 0" }}>
           {[["side", "Side by side"], ["overlay", "Overlaid"]].map(([k, label]) =>
             <button type="button" key={k} onClick={() => setMode(k)}
                     className={`tag ${mode === k ? "blue" : ""}`}
                     style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
               {label}</button>)}
+          {mode === "side" &&
+            <button type="button" onClick={() => setAligned(!aligned)}
+                    disabled={!anyFit}
+                    className={`tag ${aligned && anyFit ? "blue" : ""}`}
+                    style={{ cursor: anyFit ? "pointer" : "default", border: 0,
+                             marginLeft: 8, opacity: anyFit ? 1 : 0.5 }}
+                    title={anyFit
+                      ? "Puts the others in this structure's frame, locks the views together, and stops marking the picked atoms so the geometry can be seen."
+                      : "Pick the same atom on two structures first."}>
+              aligned to {(data[shown[0]] || {}).conformer || "the first"}</button>}
+          {mode === "side" && aligned && anyFit &&
+            <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
+              one camera over every panel - drag any of them and the rest
+              follow, and the picked atoms are no longer marked so the geometry
+              on them can be seen. Switch this off to change them.</span>}
+          {mode === "overlay" &&
+            <span style={{ marginLeft: 8, fontSize: 12, whiteSpace: "nowrap" }}>
+              see-through{" "}
+              <input type="range" min="10" max="100" step="5"
+                     value={Math.round(100 * opacity)}
+                     onChange={e => setOpacity(Number(e.target.value) / 100)}
+                     style={{ verticalAlign: "middle", width: 110 }} />{" "}
+              <span className="muted">{num(100 * opacity, 0)}%</span>
+            </span>}
         </div>}
       {shown.length === 1 &&
         <p className="muted" style={{ fontSize: 11 }}>
-          Choose a second molecule in the gallery below to compare two structures,
-          or to overlay them.</p>}
+          Add more molecules from the gallery below - up to {MAX_3D} - to compare
+          them side by side or overlaid.</p>}
 
-      {mode === "overlay" && shown.length === 2
+      {shown.length > 0 &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Show:</span>
+          {[["atoms", "atoms involved"], ["labels", "labels"],
+            ["drops", "perpendiculars"], ["wedge", "angle between axes"],
+            ["notes", "explanation"]]
+            .concat(mode === "overlay" ? [["allConstructions", "every structure's construction"]] : [])
+            .map(([k, text]) =>
+              <button type="button" key={k} onClick={() => toggle(k)}
+                      className={`tag ${show[k] ? "blue" : ""}`}
+                      style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+                {text}</button>)}
+          <Info title="What is drawn on the structure">
+            <p className="hint">
+              <b>Atoms involved</b> marks the site the descriptor names in red,
+              and for a Sterimol quantity the atom that sets each of L, B5 and
+              B1 in that arrow's own colour.{" "}
+              <b>Labels</b> are the boxes naming the atoms and the values.{" "}
+              <b>Perpendiculars</b> drops a dashed line from the axis to the
+              atom responsible for each width - the arrow gives the magnitude,
+              this says whose it is.{" "}
+              <b>Angle between axes</b> fills the sector between the B1 and B5
+              arrows, with an arrowhead showing which way the sweep runs, so
+              which of the two angles between them is meant can be seen rather
+              than assumed. It starts on only for a descriptor that is itself
+              an angle. The sector lies in the plane across the axis, so from
+              the opening view it is often edge-on and reads as a line: turn
+              the molecule to look down the axis and it opens out.{" "}
+              <b>Explanation</b> is the prose under each structure - which
+              conformer it is, how the construction is built, what the Sterimol
+              convention was. It is off to start with. The two warnings stay
+              whatever this is set to: that an ensemble average has no structure
+              and this is a stand-in, and that a min or max can come from a
+              conformer nothing populates. Those are not explanations of the
+              picture, they are what stops it being read as something it is not.{" "}
+              <b>Every structure's construction</b> is overlay-only: with it
+              off, only the first structure's arrows are drawn.
+            </p></Info>
+        </div>}
+
+      {(anyFukui || fukuiReason) &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Colour by reactivity:</span>
+          {[["", "off"]].concat(FUKUI_KINDS).map(([k, label]) =>
+            <button type="button" key={k || "off"} disabled={!anyFukui && !!k}
+                    onClick={() => setFukuiKind(k || null)}
+                    className={`tag ${(fukuiKind || "") === k ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              {label}</button>)}
+          <Info title="Condensed Fukui indices">
+            <p className="hint">
+              Where the molecule reacts, one number per atom:
+              f&#8314; where it accepts an electron (the electrophilic site),
+              f&#8315; where it gives one up (the nucleophilic site),
+              f&#8304; their mean (the radical site).
+              {anyFukui ? ` ${(data[shown[0]].fukui || {}).definition}` : ""}
+              {" "}They are drawn as coloured atoms and not as a surface,
+              because a condensed index is a per-atom number: an isosurface
+              would show a resolution the data does not have. The scale is
+              symmetric about zero and shared by both structures, so a colour
+              means the same thing on each.
+              {anyFukui && (data[shown[0]].fukui || {}).alternative
+                ? ` ${(data[shown[0]].fukui || {}).alternative.note}` : ""}
+            </p></Info>
+          {fukuiKind && fukuiMax
+            ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                <span style={{ display: "inline-block", width: 120, height: 10,
+                               verticalAlign: "middle", marginRight: 6,
+                               background: "linear-gradient(to right, #285afa, #fff, #e63c28)",
+                               border: "1px solid #ddd" }} />
+                {num(-fukuiMax, 3)} &#8230; 0 &#8230; {num(fukuiMax, 3)} e,
+                over every atom of {shown.length === 1 ? "this structure" : "both structures"}.
+              </div>
+            : null}
+          {!anyFukui && fukuiReason
+            ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{fukuiReason}</div>
+            : null}
+        </div>}
+
+      {mode === "overlay" && shown.length >= 2
         ? <>
-            <MolCanvas height={320} models={[
-              { xyz: data[a].xyz, colour: OVERLAY_COLOURS[0], opacity: OVERLAY_OPACITY,
-                siteAtom: data[a].site_atom, picks: pickOf(a).slice(0, nPairs) },
-              { xyz: overlay ? overlay.xyz : data[b].xyz, colour: OVERLAY_COLOURS[1],
-                opacity: OVERLAY_OPACITY, siteAtom: data[b].site_atom,
-                picks: pickOf(b).slice(0, nPairs) },
-            ]} />
+            <MolCanvas height={340} show={show} models={shown.map((smi, i) => ({
+              xyz: xyzOf(smi),
+              colour: OVERLAY_COLOURS[i % OVERLAY_COLOURS.length],
+              opacity,
+              siteAtom: data[smi].site_atom,
+              // Only the reference's construction is drawn: one set of arrows
+              // is the point of comparison, and six overlaid would be a mess.
+              // Every structure's own construction, each already moved into
+              // the frame its own coordinates are drawn in by `geomOf`, so an
+              // arrow always belongs to the molecule it is sitting on. Before
+              // `moveGeometry` existed only the reference could be drawn,
+              // because the others' arrows would have been left in the frame
+              // the structure no longer had.
+              marks: (show.allConstructions || smi === ref) ? data[smi].site_atoms : null,
+              geometry: (show.allConstructions || smi === ref) ? geomOf(smi) : null,
+              picks: hidePicks ? []
+                : pickOf(smi).slice(0, (fits[smi] || {}).nPairs
+                                       || pickOf(ref).length),
+            }))} />
             <p className="muted" style={{ fontSize: 11 }}>
-              <span style={{ color: "#2b7bba" }}>&#9632;</span> {data[a].conformer}
-              {" "}&nbsp;
-              <span style={{ color: "#cc7722" }}>&#9632;</span> {data[b].conformer}.
-              {" "}Both drawn translucent so the one behind stays visible.
-              {overlay
-                ? ` Aligned on ${nPairs} pairs of atoms, which sit ${num(overlay.rmsd, 3)} \u00c5 apart on average after the fit. That is over the picked atoms alone and says nothing about the rest of the molecule: it falls to zero only where the picked atoms are arranged congruently, so a large value means the atoms were paired with ones that do not correspond.`
-                : ""}
+              {shown.map((smi, i) =>
+                <span key={smi} style={{ marginRight: 10 }}>
+                  <span style={{ color: "#" + OVERLAY_COLOURS[i % OVERLAY_COLOURS.length].slice(2) }}>
+                    &#9632;</span>{" "}{data[smi].conformer}
+                  {smi === ref ? " (the frame)" : ""}</span>)}
+              {" "}Drawn at {num(100 * opacity, 0)}% so the ones behind stay
+              visible.{" "}
+              {show.allConstructions
+                ? <>Every structure's own construction is drawn, each in the
+                    frame that structure is drawn in; the arrows keep their own
+                    colours (L, B5, B1) rather than the molecule's, so read
+                    which molecule an arrow belongs to from where it starts.</>
+                : <>Only the first structure's construction is drawn.</>}
+              {" "}The reactivity map is not drawn here: the flat colour per
+              molecule is what tells them apart, and a per-atom colour would
+              take it away. It is on each structure under "Side by side".
             </p>
-            {overlayNote && <p className="muted" style={{ fontSize: 11 }}>{overlayNote}</p>}
+            {show.notes && shown.slice(1).map(smi => {
+              const f = fits[smi];
+              return <p key={smi} className="muted" style={{ fontSize: 11 }}>
+                {data[smi].conformer}:{" "}
+                {f
+                  ? <>{f.nPairs} pair{f.nPairs === 1 ? "" : "s"} of atoms, which
+                      fix {f.fixes} The picked atoms sit {num(f.rmsd, 3)} &#8491;
+                      apart on average after the fit - over those atoms alone,
+                      saying nothing about the rest of the molecule, so a large
+                      value means they were paired with atoms that do not
+                      correspond.</>
+                  : fitNotes[smi]}</p>;
+            })}
           </>
         : <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
             {chosen.map(smi => {
               const d = data[smi];
               return (
                 <div key={smi} style={{ flex: "1 1 300px", minWidth: 280 }}>
-                  <div style={{ fontSize: 12 }}><b>{d.conformer || "3D structure"}</b></div>
+                  <div style={{ fontSize: 12 }}>
+                    <b>{d.conformer || "3D structure"}</b>
+                    {shown.length > 1 && smi === ref
+                      ? <span className="muted"> - the frame the others are put in</span>
+                      : null}
+                    {useFit(smi)
+                      ? <span className="muted"> - aligned on {useFit(smi).nPairs}{" "}
+                          pair{useFit(smi).nPairs === 1 ? "" : "s"}</span>
+                      : null}
+                  </div>
                   {d.status === "ok" && d.xyz
                     ? <>
-                        <MolCanvas models={[{ xyz: d.xyz, siteAtom: d.site_atom,
-                                              picks: pickOf(smi), pickable: true }]}
+                        <MolCanvas models={[{ xyz: xyzOf(smi), siteAtom: d.site_atom,
+                                              marks: d.site_atoms, geometry: geomOf(smi),
+                                              fukui: fukuiFor(smi),
+                                              picks: hidePicks ? [] : pickOf(smi),
+                                              pickable: true }]}
+                                   show={show} link={link} linkId={smi}
                                    onPick={(_, ai) => addPick(smi, ai)} />
+                        {useFit(smi) && show.notes &&
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            Drawn in {(data[ref] || {}).conformer || "the first"}'s
+                            frame, and turned with it: {useFit(smi).fixes}{" "}
+                            The picked atoms sit {num(useFit(smi).rmsd, 3)} &#8491;
+                            apart after the fit.
+                          </div>}
+                        {(show.notes || pickOf(smi).length > 0) &&
                         <div className="muted" style={{ fontSize: 11 }}>
                           Alignment atoms, in the order picked:{" "}
                           {pickOf(smi).length
@@ -4723,12 +5412,16 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                           {pickOf(smi).length
                             ? <> <button type="button" className="link"
                                          onClick={() => setPicks(p => ({ ...p, [smi]: [] }))}>
-                                  clear</button></>
+                                  clear</button>
+                                {hidePicks
+                                  ? <span className="muted"> - not marked on the
+                                      structure while the alignment is on</span>
+                                  : null}</>
                             : null}
-                        </div>
+                        </div>}
                       </>
                     : null}
-                  <ConformerNote d={d} />
+                  <ConformerNote d={d} verbose={show.notes} />
                 </div>
               );
             })}
@@ -4748,8 +5441,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
    because the backend is the only place that knows which branch ran. */
 function DescriptorStructures({ runId, name, candidateId, setError }) {
   const [d, setD] = useState(null);
-  // Up to two molecules at a time, because the question a gallery raises is
-  // "how do these two differ" and one viewer cannot answer it.
+  // Several molecules at a time, up to the number of colours the overlay can
+  // tell apart: the question a gallery raises is "how do these differ", and a
+  // pair is only the smallest version of it.
   const [chosen3D, setChosen3D] = useState([]);
   useEffect(() => {
     let dead = false;
@@ -4836,6 +5530,7 @@ function DescriptorStructures({ runId, name, candidateId, setError }) {
         ? <p className="muted">
             {conf.n_conformers} conformers over {conf.n_molecules} molecules are
             connected, so the geometry behind each value can be opened.
+            {conf.pruning_note ? ` ${conf.pruning_note}` : ""}
             {conf.per_conformer_note ? ` ${conf.per_conformer_note}` : ""}</p>
         : conf.reason
           ? <p className="muted">{conf.reason}</p>
@@ -4862,17 +5557,17 @@ function DescriptorStructures({ runId, name, candidateId, setError }) {
                 {m.site_reason}</div>}
             {canShow3D && m.conformer_key && (() => {
               const on = chosen3D.includes(m.smiles);
-              const full = !on && chosen3D.length >= 2;
+              const full = !on && chosen3D.length >= MAX_3D;
               return <button type="button" className="link"
                              style={{ fontSize: 11, opacity: full ? 0.5 : 1 }}
                              disabled={full}
-                             title={full ? "Two structures are already shown; remove one first." : ""}
+                             title={full ? `${MAX_3D} structures are already shown; remove one first. The overlay tells them apart by colour and there are ${MAX_3D} colours.` : ""}
                              onClick={() => setChosen3D(on
                                ? chosen3D.filter(s => s !== m.smiles)
                                : [...chosen3D, m.smiles])}>
                 {on ? "remove from the 3D view"
-                    : full ? "two already shown"
-                    : chosen3D.length === 1 ? "compare in 3D"
+                    : full ? `${MAX_3D} already shown`
+                    : chosen3D.length >= 1 ? "add to the 3D view"
                     : "show the 3D structure"}</button>;
             })()}
           </div>)}
@@ -4906,6 +5601,73 @@ function DescriptorView({ runId, name, candidateId, setError, onClose }) {
   );
 }
 
+// The settings the estimator itself was given, which until now appeared only
+// inside the equation caption - so a model family with no equation (kNN, a
+// tree, a Gaussian process) showed its hyperparameters nowhere on this card.
+function ModelSettings({ model, metric }) {
+  const chosen = Object.entries(model.hyperparameters || {});
+  const also = model.hyperparameters_also_tried || [];
+  return (
+    <>
+      <Info title="Settings" level="h3"
+            lead={chosen.length
+              ? `${chosen.length} setting(s) on the estimator itself.`
+              : null}>
+        <p>These are the estimator&rsquo;s own hyperparameters, not the
+          descriptors and not the workflow. They are not tuned in an inner loop:
+          the whole grid is scored and then ranked by the same cross-validated
+          figure it reports, so the winning setting carries a winner&rsquo;s
+          curse. Judge the model on the hold-out and the p-value, and treat a
+          grid whose members score far apart as a sign the setting matters more
+          than the chemistry.</p>
+        <p>Scaling is not one of these. It belongs to the preprocessing recipe
+          and is fitted inside each fold; a model that needs it cannot be run
+          with the &ldquo;no preprocessing&rdquo; recipe at all.</p>
+      </Info>
+      {chosen.length > 0
+        ? <table className="grid"><tbody>
+            {chosen.map(([k, v]) => <tr key={k}>
+              <td>{k}</td><td><b>{String(v)}</b></td></tr>)}
+          </tbody></table>
+        : <p className="muted">None - {model.model_label} is fitted directly, so
+          nothing here was tuned and nothing could have been chosen
+          differently.</p>}
+      {also.length > 0 && <>
+        <p className="hint">The rest of the grid: same family and the same
+          descriptors, other settings, each scored and folded into this one.</p>
+        <table className="grid">
+          <thead><tr><th>settings</th><th>CV R&sup2;</th>
+            <th title="Negative means this setting scored worse than the one kept.">
+              against the one kept</th></tr></thead>
+          <tbody>{also.map((h, i) => {
+            const d = (h.cv_r2 !== undefined && h.cv_r2 !== null
+                       && model.cv_r2 !== undefined && model.cv_r2 !== null)
+              ? h.cv_r2 - model.cv_r2 : null;
+            return <tr key={i}>
+              <td>{Object.entries(h.hyperparameters || {})
+                     .map(([k, v]) => `${k}=${v}`).join(", ") || "defaults"}</td>
+              <td>{h.cv_r2 !== undefined && h.cv_r2 !== null
+                     ? num(h.cv_r2, 3) : <span className="muted">unscored</span>}</td>
+              <td className="muted">{d === null ? "-"
+                : `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(3)}`}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+        <p className="hint">Ranked on {metric}; the CV R&sup2; is shown beside it
+          because that is the figure the rest of this card reports.</p>
+      </>}
+    </>
+  );
+}
+
+const PLOT_KINDS = [
+  ["parity", "predicted vs measured"],
+  ["residuals", "residuals"],
+  ["permutation_null", "y-randomisation"],
+  ["descriptor_correlation", "descriptor correlation"],
+  ["refinement_trials", "descriptor swaps"],
+];
+
 function ModelCard({ res, model, runId, onSaved, setError, startOpen,
                     onRefresh }) {
   // Closed unless the page is about this one model: the detail of the
@@ -4914,6 +5676,7 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
   const [open, setOpen] = useState(!!startOpen);
   const [plot, setPlot] = useState("parity");
   const [interactive, setInteractive] = useState(false);
+  const printing = useContext(PrintContext);
   // Pre-filled, not forced: the placeholder used to be an example nobody could
   // act on, so every saved model was called whatever was quickest to type.
   const suggested = defaultModelName(res, model);
@@ -4973,13 +5736,20 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
 
       {open && <>
         <h3>Look at it</h3>
+        {/* On screen one plot at a time, chosen; on paper all of them, because a
+            PDF cannot be re-pointed at the others later. The interactive parity
+            plot is a canvas and prints unreliably, so print takes the static
+            one the run already wrote. */}
+        {printing
+          ? PLOT_KINDS.map(([k, label]) => <div key={k} className="printplot">
+              <p className="hint">{label}</p>
+              <PlotBox runId={runId} kind={k} candidateId={model.candidate_id} />
+            </div>)
+          : <>
         <div className="row">
           <select value={plot} onChange={e => setPlot(e.target.value)}>
-            <option value="parity">predicted vs measured</option>
-            <option value="residuals">residuals</option>
-            <option value="permutation_null">y-randomisation</option>
-            <option value="descriptor_correlation">descriptor correlation</option>
-            <option value="refinement_trials">descriptor swaps</option>
+            {PLOT_KINDS.map(([k, label]) =>
+              <option key={k} value={k}>{label}</option>)}
           </select>
           {plot === "parity" &&
             <Pick on={interactive} onClick={() => setInteractive(!interactive)}
@@ -4991,6 +5761,7 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
           ? <BokehBox path={`/api/runs/${runId}/interactive?candidate_id=${model.candidate_id}`}
               caption="Hover for the molecule and its structure; the legend toggles each set." />
           : <PlotBox runId={runId} kind={plot} candidateId={model.candidate_id} />}
+        </>}
 
         <div className="metrics">
           {/* Lead with the honest number. Where descriptor swapping fired, the
@@ -5124,13 +5895,6 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
         {desc && <DescriptorView runId={runId} name={desc} setError={setError}
                                  candidateId={model.candidate_id}
                                  onClose={() => setDesc(null)} />}
-        {(model.hyperparameters_also_tried || []).length > 0 && <p className="muted">
-          Same family and descriptors, other settings, folded into this one:{" "}
-          {model.hyperparameters_also_tried.map((h, i) => <span key={i}>
-            {i > 0 && "; "}{Object.entries(h.hyperparameters || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "defaults"}
-            {" "}({h.cv_r2 !== undefined && h.cv_r2 !== null ? `CV R2 ${num(h.cv_r2, 3)}` : "unscored"})
-          </span>)}.
-        </p>}
         {sel && sel.warning && <div className="issue warning">
           <b>Not the descriptor list you ticked.</b>
           <div className="fix">{sel.warning}</div>
@@ -5146,6 +5910,8 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
         {model.importances && <pre className="eq">{Object.entries(model.importances)
           .slice(0, 12).map(([k, w]) => `${(w * 100).toFixed(1)}%  ${k.split("::").pop()}`)
           .join("\n")}</pre>}
+
+        <ModelSettings model={model} metric={res.metric_label || res.metric} />
 
         <h3>Checks</h3>
         {v.checks.map((c, i) => (
@@ -5215,6 +5981,21 @@ function ModelCard({ res, model, runId, onSaved, setError, startOpen,
 
         <AlternativesPanel runId={runId} model={model} setError={setError}
                            onRefresh={onRefresh} />
+
+        <h3>Take it elsewhere</h3>
+        <div className="row">
+          <a className="link"
+             href={`/api/runs/${runId}/model-table?candidate_id=${model.candidate_id}`}>
+            download this model's table (CSV)</a>
+        </div>
+        <p className="muted">One row per modelled row: a name, the SMILES, the
+          {" "}{outcomeLabel(res.outcome)} being modelled, and the{" "}
+          {model.n_features} descriptors this model uses &mdash; nothing else.
+          Ready for ROBERT/CheckML as <code>--names name --y {res.outcome}</code>.
+          The descriptor values are raw, before this run's preprocessing, so the
+          other tool scales them itself; the headers are the descriptor names made
+          ASCII-safe, since a real one contains commas. Training and hold-out rows
+          are both here, in the run's own order.</p>
 
         <h3>Keep this model</h3>
         <div className="row">
@@ -5506,6 +6287,13 @@ function StepResults({ runId, setError, openRun }) {
       <div className="card">
         <div className="spread">
           <div>
+            {/* Opening a run from the picker replaced it with no way back, so
+                the only route to another run was reloading the page. */}
+            <p className="muted" style={{ margin: "0 0 4px" }}>
+              <button className="link" onClick={() => openRun(null)}>
+                &larr; all runs</button>
+              {" "}&middot; {res.run_id}
+            </p>
             <h2>{res.models.length} models kept out of {res.n_candidates} tried</h2>
             <p className="hint">Modelling {outcomeLabel(res.outcome)} for
               {" "}{res.dataset.n_ligands} {resNoun(res, res.dataset.n_ligands)}
@@ -6359,14 +7147,60 @@ function ModelDetailPage({ runId, candidateId }) {
       `#${model.rank} ${model.model_label} - ${runId}`;
   }, [model]);
 
+  // Printing is a render, not a stylesheet trick: every explanation has to be
+  // in the DOM before the dialog opens, and the browser prints whatever is
+  // there when `print()` returns. The wait is a timeout rather than two
+  // animation frames because a background or hidden tab is not given frames at
+  // all - there the dialog simply never opened. `afterprint` puts the page back
+  // however the dialog ended, including Cancel.
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    const done = () => setPrinting(false);
+    window.addEventListener("afterprint", done);
+    return () => window.removeEventListener("afterprint", done);
+  }, []);
+  const toPdf = () => {
+    setPrinting(true);
+    // The plots are <img>s the server draws on request, and printing before one
+    // has decoded puts a blank where a figure should be - measured here: four
+    // of the five were ready at 120 ms and the fifth was not. So wait for them,
+    // with a ceiling, because one plot that never arrives must not cost the
+    // whole document.
+    // Count the blocks, not the images: a plot that failed renders a line of
+    // text and no <img> at all, so waiting for five images waited for ever.
+    // Then wait for every figure on the page, not only those five - the COBRA
+    // radar is drawn by the same print pass and is fetched from the server like
+    // the rest, so leaving it out of the wait is how it would arrive blank.
+    const ready = () => {
+      const blocks = [...document.querySelectorAll(".printplot")];
+      if (blocks.length < PLOT_KINDS.length) return false;
+      return [...document.querySelectorAll("img.plot")].every(i => i.complete);
+    };
+    const t0 = Date.now();
+    const poll = () => {
+      if (ready() || Date.now() - t0 > 8000) window.print();
+      else setTimeout(poll, 120);
+    };
+    setTimeout(poll, 120);
+  };
+
   return (
-    <>
+    <PrintContext.Provider value={printing}>
       <header className="top">
         <h1>{model ? `#${model.rank} ${model.model_label}` : "Model detail"}</h1>
         <span className="muted">
           {res ? `${outcomeLabel(res.outcome)} - ${res.spec.project_name || runId}`
                : runId}</span>
         <div className="env">
+          <button className="link noprint" onClick={toPdf}
+                  title="Opens the browser's own dialog. Set the destination to
+'Save as PDF' and it writes a file; a printer is only involved if you choose one
+there. A page cannot write the file without this dialog - the destination is
+yours to pick, not the page's. Every explanation here is expanded first and all
+five plots are included, so the PDF carries the caveats and not only the
+numbers.">
+            save as PDF&hellip;</button>
+          {" · "}
           <a className="link" href={`/api/runs/${runId}/manifest`} target="_blank">
             full provenance record</a>
         </div>
@@ -6395,7 +7229,7 @@ function ModelDetailPage({ runId, candidateId }) {
           </div>
         </>}
       </main>
-    </>
+    </PrintContext.Provider>
   );
 }
 

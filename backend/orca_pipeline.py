@@ -41,10 +41,22 @@ BOOKKEEPING = [
 CONDENSATION_MEANING = {
     "min": "The smallest value this descriptor takes over the conformer ensemble.",
     "max": "The largest value over the ensemble.",
-    "lowE": "The value in the single lowest-energy conformer.",
-    "boltz": "Boltzmann-weighted average over the ensemble, by SCF energy.",
-    "Boltz": "Boltzmann-weighted average over the ensemble, by SCF energy.",
+    "lowE": "The value in the single lowest-energy conformer on {energy}.",
+    "boltz": "Boltzmann-weighted average over the ensemble, weighted by {energy}.",
+    "Boltz": "Boltzmann-weighted average over the ensemble, weighted by {energy}.",
 }
+
+
+def condensation_meanings(stats, energy_column: str) -> dict:
+    """What each condensation means, naming the energy it was condensed on.
+
+    The energy is not always the SCF one: a library refined with a machine-learned
+    potential condenses on that potential's energy, and saying "SCF energy" there
+    describes an ensemble that was never ranked.
+    """
+    energy = energy_column or "SCF_energy"
+    return {c: CONDENSATION_MEANING.get(c, "").replace("{energy}", energy)
+            for c in (stats or [])}
 
 
 # --------------------------------------------------------------------------- #
@@ -289,7 +301,9 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
     """
     num = (spec.get("numbering") or {})
     agg = (spec.get("aggregate") or {})
-    conds = {c: CONDENSATION_MEANING.get(c, "") for c in (agg.get("stats") or [])}
+    energy_column = lib.get("energy_column") or agg.get("energy_column") or "SCF_energy"
+    conds = condensation_meanings(agg.get("stats"), energy_column)
+    pruning = prune_sentence(spec)
     return {
         "name": lib["name"],
         "label": lib["name"].replace("_", " "),
@@ -311,7 +325,7 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
             "conformer_protocol": (
                 f"Condensed with {', '.join(agg.get('stats') or [])} at "
                 f"{agg.get('temperature_K')} K, grouped on "
-                f"{agg.get('group_by')}."),
+                f"{agg.get('group_by')}. {pruning}").strip(),
             "descriptor_engine": "orca_descriptors (desc_utils) + morfeus + DescriPyTor",
         },
         "provenance": {
@@ -324,6 +338,11 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
                 f"them in here if the numbers are going into a paper."),
         },
         "conformer_condensations": conds,
+        # The column the condensations and the pruning were computed on. Named
+        # here so the geometry scan can recognise this library's own tables:
+        # `conformers._classify` otherwise only knows the usual SCF spellings.
+        "conformer_energy_column": energy_column,
+        "conformer_pruning": dict(spec.get("prune") or {}),
         "descriptor_sites": {
             "atoms": lib["atoms"],
             "_note": (
@@ -333,6 +352,26 @@ def metadata_for(lib: dict, root: Path, spec: dict) -> dict:
         },
         "exclude_columns": list(BOOKKEEPING),
     }
+
+
+def prune_sentence(spec: dict) -> str:
+    """What the spec's `prune` block did, in a sentence, for the provenance record.
+
+    Two libraries built from the same ensemble under two windows are different libraries, and the
+    database card is the only place a chemist comparing them can see which is which. A spec with no
+    prune block, or one switched off, says so rather than leaving the reader to assume either.
+    """
+    cfg = spec.get("prune") or {}
+    if not cfg.get("enabled"):
+        return "Every conformer of the ensemble was described (no pruning)."
+    parts = []
+    if cfg.get("energy_window_kcal_mol") is not None:
+        parts.append(f"within {cfg['energy_window_kcal_mol']} kcal/mol of each molecule's lowest "
+                     f"conformer on {cfg.get('energy_column')}")
+    if cfg.get("rmsd_threshold_angstrom") is not None:
+        parts.append(f"de-duplicated at {cfg['rmsd_threshold_angstrom']} A heavy-atom RMSD, "
+                     f"keeping the lowest-energy conformer of each group")
+    return "Conformers " + ", then ".join(parts) + "." if parts else ""
 
 
 def conformers_block(lib: dict, root: Path) -> dict | None:

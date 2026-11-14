@@ -6669,6 +6669,431 @@ def test_a_table_for_another_library_is_not_used_for_this_one():
     assert not found["ok"] and "other molecules" in found["reason"]
 
 
+def test_the_fukui_map_is_the_definition_the_columns_use():
+    """The conformer file holds TWO Fukui estimates - xtb's own `--vfukui`
+    numbers and the differences of the Mulliken charges it also stores - and
+    they disagree by a few hundredths. The library's own fzero_mulliken_*
+    columns are the charge differences, so that is what may be drawn beside
+    them; drawing the other would put one quantity under a picture of another.
+    Also guards the direction of the redox states: `oxidation` is the cation,
+    so mixing them up would swap f+ with f-.
+    """
+    import json
+    import tempfile
+    from backend import fukui
+    folder = Path(tempfile.mkdtemp())
+    (folder / fukui.FILENAME).write_text(json.dumps({
+        "molecule": {"atoms": [{"atom": "Ni"}, {"atom": "N"}]},
+        "states": {
+            "singlepoint": {"charges": {"mulliken": [0.50, -0.30]}},
+            "oxidation": {"charges": {"mulliken": [0.80, -0.20]}},
+            "reduction": {"charges": {"mulliken": [0.10, -0.45]}}},
+        "gxtb": {"fukui": [{"f_plus": 9.0, "f_minus": 9.0, "f_zero": 9.0},
+                           {"f_plus": 9.0, "f_minus": 9.0, "f_zero": 9.0}]},
+    }), encoding="utf-8")
+    d = fukui.read(folder)
+    assert d["ok"] and d["elements"] == ["Ni", "N"]
+    assert abs(d["f_plus"][0] - 0.40) < 1e-12      # q(neutral) - q(anion)
+    assert abs(d["f_minus"][0] - 0.30) < 1e-12     # q(cation) - q(neutral)
+    assert abs(d["f_zero"][0] - 0.35) < 1e-12
+    # xtb's own numbers are kept, apart and named - never averaged in.
+    assert d["alternative"]["f_zero"][0] == 9.0
+    assert 9.0 not in d["f_zero"]
+
+
+def test_a_conformer_without_the_redox_states_says_so_rather_than_failing():
+    """Half a tree is an ordinary state. Without the cation and anion there is
+    no Fukui index to form, and that must read as "not available, because",
+    leaving the rest of the 3D view working.
+    """
+    import json
+    import tempfile
+    from backend import fukui
+    folder = Path(tempfile.mkdtemp())
+    (folder / fukui.FILENAME).write_text(json.dumps({
+        "molecule": {"atoms": [{"atom": "C"}]},
+        "states": {"singlepoint": {"charges": {"mulliken": [0.1]}}}}),
+        encoding="utf-8")
+    d = fukui.read(folder)
+    assert d["ok"] is False
+    assert "oxidation" in d["reason"] and "reduction" in d["reason"]
+    assert fukui.read(Path(tempfile.mkdtemp()))["reason"].endswith(
+        "cannot be read.")
+
+
+def test_the_picked_atoms_stop_being_marked_once_the_alignment_is_applied():
+    """The pick markers are the largest spheres on the picture and they sit on
+    exactly the atoms the alignment was made in order to look at - the site the
+    descriptor names, more often than not, since that is the atom a chemist
+    clicks. Once the alignment is on they have done their job, so they stop
+    being drawn: both canvases take `hidePicks`, the list of them stays in
+    words underneath, and switching the alignment off brings them back to be
+    changed.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    hide = re.search(r"const hidePicks = ([^;]+);", src)
+    assert hide, "hidePicks is gone from app.jsx"
+    rule = hide.group(1)
+    # Only once an alignment is actually being applied: with no pairs picked
+    # there is nothing to hide, and hiding them unaligned would take away the
+    # only feedback that a click registered.
+    assert "anyFit" in rule and "aligned" in rule and '"overlay"' in rule
+    # Both views, or the markers come back in one of them.
+    picks = re.findall(r"picks: ([^\n]*)", src)
+    assert len(picks) >= 2, "the picks prop is no longer passed to both canvases"
+    assert all("hidePicks" in p for p in picks), (
+        f"a canvas still draws the picks unconditionally: {picks}")
+    # And the chemist is told where they went. Whitespace is collapsed first:
+    # the sentence is wrapped across lines in the JSX, so a literal search for
+    # it would fail on the line break rather than on the wording.
+    flat = " ".join(src.split())
+    assert "not marked on the structure while the alignment is on" in flat
+
+
+def test_transparency_restyles_the_overlay_rather_than_rebuilding_it():
+    """MolCanvas has two signatures: one that rebuilds the viewer and zooms it,
+    and one that only restyles. Opacity has to be in the second. In the first,
+    every step of the transparency slider would tear the viewer down and
+    `zoomTo` again - throwing away the view the chemist is dragging the slider
+    in order to look at, and making the control feel broken on the exact
+    gesture it exists for. The geometry belongs in the first, since a different
+    structure IS a different picture.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    shape = re.search(r"const shape = JSON\.stringify\(.*?\]\);", src, re.S)
+    marks = re.search(r"const marks = JSON\.stringify\(.*?\]\);", src, re.S)
+    assert shape and marks, "the MolCanvas signatures have been renamed"
+    assert "m.opacity" not in shape.group(0), (
+        "opacity is in the rebuild signature, so the transparency slider "
+        "resets the camera on every step")
+    assert "m.opacity" in marks.group(0), "opacity is no longer applied at all"
+    assert "m.xyz" in shape.group(0) and "m.geometry" in shape.group(0)
+
+
+def test_the_two_warnings_under_a_structure_cannot_be_switched_off():
+    """The prose under a 3D structure is behind a toggle and off by default,
+    which is right for an explanation and wrong for a warning. Two of those
+    paragraphs are warnings: a Boltzmann or mean value has NO structure and the
+    one shown is a stand-in, and a min or max is often reached in a conformer
+    nothing populates. `conformers.py` exists in the shape it does because a
+    reader shown an unlabelled geometry beside an averaged number reads it as
+    the structure the number came from - so those two must not be gated on the
+    toggle, while the explanations must be.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    fn = re.search(r"function ConformerNote\(.*?\n}", src, re.S)
+    assert fn, "ConformerNote is gone from app.jsx"
+    body = fn.group(0)
+
+    def gated(marker):
+        """Whether the paragraph carrying `marker` is behind `verbose`.
+
+        Looks at the condition written in front of the paragraph's own `<p`,
+        which is where the gate goes in this file.
+        """
+        i = body.find(marker)
+        assert i != -1, f"{marker!r} is no longer in ConformerNote"
+        opening = body.rfind("<p", 0, i)
+        assert opening != -1, f"{marker!r} is not inside a paragraph"
+        # The two lines up to the `<p`: the gate is written either on the same
+        # line or on the one above when the condition is long. A fixed window
+        # of characters instead reaches into the paragraph before.
+        back = body.rfind("\n", 0, body.rfind("\n", 0, opening))
+        return "verbose" in body[back:opening]
+
+    # The warnings: always shown.
+    assert not gated("This is not the structure the number came from")
+    # The paragraph's CONTENT, not its condition: `{d.population_note && <p`
+    # mentions the same name one paragraph earlier.
+    assert not gated("{d.population_note}</p>")
+    # The explanations: behind the toggle.
+    assert gated("Showing {d.basis}")
+    assert gated("how the number is constructed")
+    assert gated("d.geometry.sterimol.n_substituent_atoms} substituent atoms")
+    # And the toggle starts off, or "not by default" is not true.
+    panel = re.search(r"const \[show, setShow\] = useState\(\{.*?\}\);", src, re.S)
+    assert panel and re.search(r"notes:\s*false", panel.group(0))
+
+
+def test_aligned_panels_share_one_camera_and_the_links_are_rebuilt():
+    """Aligning the coordinates is only half of putting structures in one
+    frame: each canvas is its own viewer with its own camera, and each
+    `zoomTo` centres on that molecule's own box - so aligned structures still
+    came up framed differently and turning one turned only that one.
+
+    Two properties of the fix are easy to lose and have no visible symptom
+    until much later. The viewers are rebuilt whenever the drawing changes, so
+    the mesh must be CLEARED before it is rebuilt or it holds links to viewers
+    that no longer exist. And 3Dmol's propagation is one hop - `show(nolink)`
+    pushes the view out and the receiver's `show(true)` does not push it on -
+    which is the only reason a full mesh is not an infinite loop; a comment
+    says so, because a future reader otherwise has every reason to think it is.
+    """
+    import re
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    fn = re.search(r"function makeViewLink\(\).*?\n}", src, re.S)
+    assert fn, "makeViewLink is gone from app.jsx"
+    body = fn.group(0)
+    clear = body.find("linkedViewers = []")
+    make = body.find("linkViewer(")
+    assert clear != -1 and make != -1 and clear < make, (
+        "the mesh must be cleared before it is rebuilt, or a rebuilt viewer "
+        "leaves links to a destroyed one behind")
+    # The reason lives in the comment block above the function, which is where
+    # a reader meets it first.
+    preamble = src[max(0, fn.start() - 1600):fn.start()]
+    assert "ONE HOP" in preamble or "one hop" in preamble.lower(), (
+        "why a full mesh of linked viewers does not loop forever has to be "
+        "written down next to the code that relies on it")
+    # The panels have to be handed the link, or none of the above runs.
+    assert "link={link} linkId={smi}" in src
+    assert re.search(r"link\.setLinked\([^)]*mode === \"side\"", src), (
+        "the cameras are only shared side by side; the overlay is one canvas")
+
+
+def test_every_coordinate_the_backend_draws_is_moved_when_a_structure_is():
+    """Aligning a structure moves its atoms; everything drawn ON it has to move
+    too or the arrows, the plane and the perpendiculars are left floating beside
+    a molecule that is no longer there. `moveGeometry` in app.jsx transforms the
+    coordinate fields BY NAME - deliberately, since `atoms` is a list of indices
+    and an angle's is three numbers long, so a generic "anything that looks like
+    a point" walk would silently rotate it. Naming them means a new field added
+    here can be forgotten there, which is what this guards.
+    """
+    import re
+    from backend import conformers, names
+    xyz = ("5\nc\nNi 0.0 0.0 0.0\nN 1.9 0.0 0.0\nC 1.9 1.4 0.0\n"
+           "C 0.5 2.0 0.3\nH 3.0 2.0 0.0\n")
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "C2", "index": 3}]
+    fields = set()
+
+    def walk(obj, path=""):
+        """Field names whose value is a point or a list of points."""
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k == "atoms":            # indices, not coordinates
+                    continue
+                if (isinstance(v, (list, tuple)) and len(v) == 3
+                        and all(isinstance(x, (int, float)) for x in v)):
+                    fields.add(k)
+                elif (isinstance(v, (list, tuple)) and v
+                      and all(isinstance(x, (list, tuple)) and len(x) == 3
+                              for x in v)):
+                    fields.add(k)
+                else:
+                    walk(v, k)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                walk(v, path)
+
+    for name, used in (("Bond_Ni_N1_lowE", 2), ("Angle_Ni_N1_C1_lowE", 3),
+                       ("Dihed_Ni_N1_C1_C2_lowE", 4), ("Pyr_N1_lowE", 1),
+                       ("Sterimol_Ni_N1_L_lowE", 2)):
+        m = names.measurement(name)
+        g = conformers._construction(xyz, m, marks[:used])
+        if g:
+            walk(g)
+    assert fields, "no coordinate fields found - the walk is not seeing them"
+
+    src = Path("frontend/app.jsx").read_text(encoding="utf-8")
+    body = re.search(r"function moveGeometry\(.*?\n}", src, re.S)
+    assert body, "moveGeometry is gone from app.jsx"
+    missing = sorted(f for f in fields if f not in body.group(0))
+    assert not missing, (
+        f"these coordinate fields are drawn but never moved with the "
+        f"structure: {missing}")
+
+
+def test_both_pyramidalisation_columns_are_reproduced_exactly():
+    """The two Pyr columns are different measures and neither is an angle in
+    degrees: `Pyr_X` is morfeus' P (the scalar triple product of the three unit
+    bond vectors) and `Pyr_angle_X` is Gavrish's sqrt(360 - the bond angles).
+    Read out of morfeus' own source rather than guessed, and checked here on a
+    geometry whose answers can be worked out by hand - a flat centre gives zero
+    for both, and a perfect tetrahedral-ish pyramid does not.
+    """
+    import math
+    from backend import conformers
+    # Trigonal planar: three bonds at 120 degrees in the z = 0 plane.
+    flat = ("4\nc\nC 0.0 0.0 0.0\nH 1.1 0.0 0.0\n"
+            "H -0.55 0.9526279442 0.0\nH -0.55 -0.9526279442 0.0\n")
+    g = conformers._pyramid(flat, 0, "C1", "Pyr_C1")
+    assert abs(g["value"]) < 1e-9                 # P = 0 for a flat centre
+    assert abs(g["out_of_plane"]) < 1e-9
+    ga = conformers._pyramid(flat, 0, "C1", "Pyr_angle_C1")
+    assert abs(ga["value"]) < 1e-6                # sqrt(360 - 360)
+    # Pyramidal: lift the centre out of its neighbours' plane and both rise.
+    bent = ("4\nc\nC 0.0 0.0 0.35\nH 1.1 0.0 0.0\n"
+            "H -0.55 0.9526279442 0.0\nH -0.55 -0.9526279442 0.0\n")
+    b = conformers._pyramid(bent, 0, "C1", "Pyr_C1")
+    assert b["value"] > 0.3 and abs(b["out_of_plane"] - 0.35) < 1e-9
+    assert conformers._pyramid(bent, 0, "C1", "Pyr_angle_C1")["value"] > 1.0
+    # The plane drawn is the neighbours' own, and the foot of the perpendicular
+    # lies in it - without that the dashed line is not the out-of-plane one.
+    assert len(b["plane"]) == 3 and abs(b["foot"][2]) < 1e-9
+    # An atom without exactly three neighbours is not a failure: the pipeline
+    # skips it too, so the panel must say so rather than draw a wrong plane.
+    four = ("5\nc\nC 0.0 0.0 0.0\nH 1.1 0.0 0.0\nH -1.1 0.0 0.0\n"
+            "H 0.0 1.1 0.0\nH 0.0 -1.1 0.0\n")
+    n = conformers._pyramid(four, 0, "C1", "Pyr_C1")
+    assert n["value"] is None and "three neighbours" in n["note"]
+    assert "plane" not in n
+
+
+def test_a_surface_descriptor_needs_no_site_and_promises_no_number():
+    """`SASA` and `SASA_Volume` are properties of the whole molecule, so the
+    construction has to survive having no site at all - the arity gate used to
+    drop it. And it carries no recomputed value on purpose: a Shrake-Rupley
+    area over the same geometry came out 3% high for the molecule and 12% high
+    on the metal, because the radii and the probe are a convention. A number
+    that disagrees by a tenth printed beside the column would read as a
+    contradiction.
+    """
+    from backend import conformers, names
+    xyz = "3\nc\nC 0.0 0.0 0.0\nO 1.2 0.0 0.0\nH -1.0 0.0 0.0\n"
+    for name in ("SASA_min", "SASA_Volume_lowE"):
+        m = names.measurement(name)
+        assert m["kind"] == "surface" and m["sites"] == []
+        g = conformers._construction(xyz, m, [])
+        assert g is not None and g["atoms"] == []
+        assert g["value"] is None
+        assert "probe" in g["note"] and "not" in g["note"]
+    # A per-atom area names its atom, and that atom is what gets the patch.
+    m = names.measurement("SASA_C1_max")
+    g = conformers._construction(xyz, m, [{"label": "C1", "index": 0}])
+    assert g["atoms"] == [0] and g["value"] is None
+
+
+def test_a_library_without_geometries_says_so_rather_than_pointing_at_a_folder():
+    """A published descriptor table ships descriptors and nothing else. Telling
+    its user to "connect the geometries" sends them looking for a folder that
+    does not exist; the message has to say the database provides no access to
+    them. A pipeline-connected database is the other case - there the
+    geometries do exist and connecting them is the fix.
+    """
+    from backend import conformers
+    published = conformers.missing_source_note("bunny_nih2", from_pipeline=False)
+    assert "provides no access to geometries" in published
+    assert "usually ships this way" in published
+    pipeline = conformers.missing_source_note("nih2_run", from_pipeline=True)
+    assert "the geometries do exist" in pipeline
+    # Plain text on both: the interface renders a backend string as it is, so
+    # markdown here would show up as asterisks on the page. Underscores are not
+    # checked - a library key contains them (`bunny_nih2`) and they are its name.
+    for note in (published, pipeline):
+        assert "**" not in note
+
+
+def test_an_angle_is_unsigned_and_a_dihedral_is_not():
+    """The sign is the whole content of a dihedral - it tells one twist from
+    its mirror image - and a three-atom angle does not have one. Reflecting a
+    molecule must therefore leave the angle alone and flip the dihedral; if
+    both were signed or neither were, one of the two would be wrong.
+    """
+    from backend import conformers
+    xyz = "4\nc\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 2.0\n"
+    mirrored = "4\nc\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 -2.0\n"
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "H1", "index": 3}]
+    ang = [conformers._construction(t, {"kind": "angle"}, marks[:3])
+           for t in (xyz, mirrored)]
+    assert abs(ang[0]["value"] - ang[1]["value"]) < 1e-9
+    assert "unsigned" in ang[0]["sign_note"]
+    dih = [conformers._construction(t, {"kind": "dihedral"}, marks)
+           for t in (xyz, mirrored)]
+    assert dih[0]["value"] == -dih[1]["value"] != 0
+    assert "clockwise" in dih[0]["sign_note"]
+    # The arc is what makes an angle a picture rather than two lines: without
+    # it the reader chooses between the angle and its reflex.
+    assert len(ang[0]["arc"]) > 2
+
+
+def test_the_sterimol_substituent_stops_at_the_base_atom():
+    """B1, B5 and L measure the substituent on ONE side of the axis. These are
+    chelates, so the two arms are joined through the metal AND through the
+    backbone: a walk that merely avoids visiting the base atom first comes back
+    round and measures the whole complex. Cutting the base out of the graph is
+    what keeps L the length of an arm.
+    """
+    from backend import sterimol
+    # A four-membered ring: base - a - b - c - base. Walking from `a` without
+    # cutting `base` reaches every atom; cutting it reaches three.
+    els = ["C", "C", "C", "C"]
+    co = [[0, 0, 0], [1.5, 0, 0], [1.5, 1.5, 0], [0, 1.5, 0]]
+    cov = [0.76] * 4
+    assert sterimol.substituent(co, cov, 0, 1) == [1, 2, 3]
+    # Methyl on a carbon: L reaches past the hydrogens, B1 is never wider than
+    # B5, and the base's own side is not counted.
+    els = ["C", "H", "H", "H", "C"]
+    co = [[0, 0, 0], [0, 1.09, 0], [0.94, -0.54, 0], [-0.94, -0.54, 0],
+          [0, 0, -1.5]]
+    v = sterimol.vectors(els, co, 4, 0)
+    assert v["n_substituent_atoms"] == 4
+    assert v["B1"]["value"] <= v["B5"]["value"]
+    assert 2.5 < v["L"]["value"] < 4.0
+    # The vectors are what the drawing needs; a zero-length one would be drawn
+    # as a dot and is a bug, not a thin substituent.
+    for k in ("L", "B1", "B5"):
+        assert v[k]["value"] > 0 and abs(sum(x * x for x in v[k]["direction"]) - 1) < 1e-9
+
+
+def test_a_geometric_descriptor_names_every_atom_it_is_measured_on():
+    """`names.axes` takes the FIRST site token and stops, which is right for
+    swap groups and wrong for drawing: an angle marked on one of its three
+    atoms is a picture of a different descriptor. Guards the arity of each kind
+    and the two names that look like something they are not - `B1-B5_angle_...`
+    carries the word angle but is a two-atom Sterimol axis, and `Pyr_angle_C1`
+    is a pyramidalisation on one atom.
+    """
+    from backend import names
+    cases = {
+        "Bond_Ni_N1_min": ("distance", ["Ni", "N1"]),
+        "Angle_N1_Ni_N2_boltz": ("angle", ["N1", "Ni", "N2"]),
+        "Dihed_N1_C1_C2_N2_max": ("dihedral", ["N1", "C1", "C2", "N2"]),
+        "Sterimol_Ni_N1_L_lowE": ("axis", ["Ni", "N1"]),
+        "B1-B5_angle_Ni-N1_min": ("axis", ["Ni", "N1"]),
+        # Carries "angle" and names one atom: a pyramidalisation, not a
+        # three-atom angle. It was `atoms` until the construction was drawn.
+        "Pyr_angle_C1_min": ("pyramid", ["C1"]),
+        "charge_NBO_C1_min": ("atoms", ["C1"]),
+        "%Vbur_atom_C1_radius_3.5_min": ("sphere", ["C1"]),
+    }
+    for name, (kind, sites) in cases.items():
+        m = names.measurement(name)
+        assert m["kind"] == kind, (name, m)
+        assert m["sites"] == sites, (name, m)
+    assert names.measurement("%Vbur_atom_C1_radius_3.5_min")["radius"] == 3.5
+    # The order is the name's own: reversing it would reverse a Sterimol axis.
+    assert names.measurement("Sterimol_N1_Ni_L_lowE")["sites"] == ["N1", "Ni"]
+
+
+def test_the_construction_is_recomputed_from_the_geometry_on_screen():
+    """The distance, angle and dihedral shown beside the structure are computed
+    from the coordinates being drawn, not read off the descriptor table - which
+    is what makes them a check on the picture rather than a caption for it. On
+    a right angle in a known frame they must come out as the known values.
+    """
+    from backend import conformers
+    xyz = "4\ncomment\nNi 0.0 0.0 0.0\nN 1.5 0.0 0.0\nC 1.5 1.0 0.0\nH 1.5 1.0 2.0\n"
+    marks = [{"label": "Ni", "index": 0}, {"label": "N1", "index": 1},
+             {"label": "C1", "index": 2}, {"label": "H1", "index": 3}]
+    d = conformers._construction(xyz, {"kind": "distance"}, marks[:2])
+    assert abs(d["value"] - 1.5) < 1e-9 and d["atoms"] == [0, 1]
+    a = conformers._construction(xyz, {"kind": "angle"}, marks[:3])
+    assert abs(a["value"] - 90.0) < 1e-9
+    t = conformers._construction(xyz, {"kind": "dihedral"}, marks)
+    assert abs(abs(t["value"]) - 90.0) < 1e-9
+    # Nothing to draw between atoms for a charge or a shift, and no invented
+    # line: `atoms` returns no construction at all.
+    assert conformers._construction(xyz, {"kind": "atoms"}, marks[:1]) is None
+    # Too few atoms resolved is not a half-drawn angle.
+    assert conformers._construction(xyz, {"kind": "angle"}, marks[:2]) is None
+
+
 def test_a_database_without_geometries_warns_rather_than_failing():
     """Geometries are optional - most databases are a table and nothing else.
     Their absence must read as "the 3D view is unavailable", not as an error.
@@ -7151,6 +7576,169 @@ def test_the_adopt_route_is_a_post_on_its_own_function():
                ("POST",))] is main.alternatives_adopt
     for (path, _m), ep in by.items():
         assert not ep.__name__.startswith("_"), f"{path} lands on a helper"
+
+
+def test_a_models_own_table_carries_raw_descriptors_under_safe_names():
+    """The CSV handed to another ML tool must be *this* model's descriptors at
+    their raw values. Preprocessed values would be scaled twice by whatever
+    reads it, and a header carrying a comma - `%Vbur_Ni_octant_-,+,-_min` is a
+    real name - corrupts the file silently."""
+    import pandas as pd
+    from backend import export
+    table = pd.DataFrame({
+        "ligand_smiles": ["CCO", "CCN", "CCC"],
+        "ligand_name": ["L1", "L2", "L3"],
+        "ddg": [0.5, -0.2, 1.1],
+    })
+    X = pd.DataFrame({
+        "ligand_smiles": ["CCO", "CCN", "CCC"],
+        "set::%Vbur_Ni_octant_-,+,-_min": [1000.0, 2000.0, 3000.0],
+        "set::unused": [0.0, 0.0, 0.0],
+    })
+    frame, rec = export.model_table(
+        {"features": ["set::%Vbur_Ni_octant_-,+,-_min"]}, "ddg", table, X)
+    assert list(frame.columns)[:3] == ["name", "SMILES", "ddg"]
+    assert frame["name"].tolist() == ["L1", "L2", "L3"]
+    safe = list(frame.columns)[3]
+    assert "," not in safe and "%" not in safe
+    assert rec["descriptor_names"][safe] == "set::%Vbur_Ni_octant_-,+,-_min"
+    assert frame[safe].tolist() == [1000.0, 2000.0, 3000.0]   # raw, not scaled
+    assert "set::unused" not in rec["descriptor_names"].values()
+    try:
+        export.model_table({"features": ["set::gone"]}, "ddg", table, X)
+    except KeyError as e:
+        assert "older version" in str(e)
+    else:
+        raise AssertionError("a descriptor missing from the matrix must refuse")
+
+
+def test_a_library_condensed_on_a_non_scf_energy_still_finds_its_geometries():
+    """`_classify` recognised only the usual SCF spellings of the energy column,
+    so a table whose energy is a machine-learned potential's
+    (`uma_energy_hartree`) was not classified at all: the scan then either
+    reported no numbering table found or fell back to ANOTHER library's, and
+    showed that library's geometries. Measured on seven real g-xTB-on-UMA
+    libraries, which all fell back to an unrelated 49-molecule table.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    pd.DataFrame({"path": ["DATA/M/conf_1/"], "xyz_name": ["g"],
+                  "inchi": ["K"], "uma_energy_hartree": [-1.0]}).to_csv(
+        root / "num.csv", index=False, encoding="utf-8")
+
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    meta = {"name": "lib", "version": "1", "computation": {}, "provenance": {},
+            "ligand_column": "SMILES"}
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "d_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+
+    (lib / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert conformers.discover(features.FeatureSet(lib), str(root))["numbering"] is None, \
+        "without the hint the table cannot be recognised - that is the premise"
+
+    meta["conformer_energy_column"] = "uma_energy_hartree"
+    (lib / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    found = conformers.discover(features.FeatureSet(lib), str(root))
+    assert found["ok"] and found["numbering"]["file"] == "num.csv"
+    assert found["numbering"]["energy_column"] == "uma_energy_hartree"
+
+
+def test_coverage_is_counted_over_the_whole_table_not_its_first_rows():
+    """`_keys` stopped after 20,000 rows. A per-conformer table of a large
+    ensemble is longer (34,094 conformers in one real library) and is in folder
+    order, so the molecules late in the alphabet never appeared: the scan said
+    92 of 114 molecules were covered and the panel would have told the chemist
+    that 22 of them have no 3D structure, when every one of them does.
+    """
+    import tempfile
+    from backend import conformers
+    path = Path(tempfile.mkdtemp()) / "big.csv"
+    keys = ["A"] * 20_000 + ["Z"]
+    pd.DataFrame({"inchi": keys}).to_csv(path, index=False, encoding="utf-8")
+    assert conformers._keys(str(path), "inchi") == {"A", "Z"}
+
+
+def test_the_condensations_name_the_energy_they_were_condensed_on():
+    """The generated metadata said `boltz` was "by SCF energy" for every library.
+    A library refined with a machine-learned potential is condensed on that
+    potential's energy, so the sentence described an ensemble that was never
+    ranked that way - and the chemist reads it on the database card.
+    """
+    from backend import orca_pipeline as op
+    said = op.condensation_meanings(["boltz", "lowE", "min"], "uma_energy_hartree")
+    assert "uma_energy_hartree" in said["boltz"] and "SCF" not in said["boltz"]
+    assert "uma_energy_hartree" in said["lowE"]
+    assert "{energy}" not in " ".join(said.values()), "a placeholder reached the card"
+    assert "SCF_energy" in op.condensation_meanings(["boltz"], None)["boltz"]
+
+
+def test_one_of_several_equally_covering_tables_is_this_librarys_own():
+    """A calculation tree can hold several libraries over the SAME ligand set -
+    seven conformer searches plus a pooled one here - so every table covers this
+    library completely and coverage cannot separate them. The tie-break fell to
+    alphabetical order, and six of the seven real libraries were handed another
+    ensemble's tables: a `_min` would then be attributed to a conformer that is
+    not in this ensemble at all.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    root = Path(tempfile.mkdtemp())
+    rows = {"path": ["DATA/M/conf_1/"], "xyz_name": ["g"], "inchi": ["K"],
+            "SCF_energy": [-1.0]}
+    for stem in ("aaa_other", "lib", "zzz_other"):
+        pd.DataFrame(rows).to_csv(root / f"{stem}_atom_numbering_results.csv",
+                                  index=False, encoding="utf-8")
+
+    d = Path(tempfile.mkdtemp()) / "lib"
+    d.mkdir()
+    (d / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES"}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "x_min": [1.0]}).to_csv(
+        d / "table.csv", index=False, encoding="utf-8")
+
+    found = conformers.discover(features.FeatureSet(d), str(root))
+    assert found["ok"]
+    assert found["numbering"]["file"] == "lib_atom_numbering_results.csv", \
+        f"took another library's table: {found['numbering']['file']}"
+
+
+def test_the_card_says_how_many_conformers_the_descriptors_came_from():
+    """The numbering table is the whole ensemble; the descriptors come from the
+    per-conformer table, which is shorter whenever the run pruned - 4,539
+    geometries against 2,848 described on one real library. The card reported
+    only the first, so a pruned conformer looked like one that could be the
+    answer to "which conformer gave this value" when nothing it holds was ever
+    used.
+    """
+    import json
+    import tempfile
+    from backend import conformers, features
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    rows = [{"path": f"DATA/M/conf_{i}/", "xyz_name": "g.xyz", "inchi": "K",
+             "E": -1.0 - i} for i in range(5)]
+    pd.DataFrame(rows).to_csv(lib / "num.csv", index=False, encoding="utf-8")
+    pd.DataFrame(rows[:2]).assign(x=[1.0, 2.0]).to_csv(
+        lib / "per.csv", index=False, encoding="utf-8")
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "SMILES",
+        "conformers": {"root": str(lib), "numbering_table": "num.csv",
+                       "per_conformer_table": "per.csv", "key_column": "inchi",
+                       "library_key_column": "inchi", "path_column": "path",
+                       "geometry_column": "xyz_name", "energy_column": "E",
+                       "atom_index_base": 1}}), encoding="utf-8")
+    pd.DataFrame({"SMILES": ["CCO"], "inchi": ["K"], "x_min": [1.0]}).to_csv(
+        lib / "table.csv", index=False, encoding="utf-8")
+
+    st = conformers.available(features.FeatureSet(lib))
+    assert st["n_conformers"] == 5 and st["n_conformers_described"] == 2
+    assert "2 of these 5" in st["pruning_note"]
 
 
 if __name__ == "__main__":

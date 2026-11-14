@@ -1,0 +1,23 @@
+{
+  "conformers": {
+    "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+    "numbering_table": "20261109_nih2_goat_diversity_gxtb_e6_r001_atom_numbering_results.csv",
+    "key_column": "inchikey",
+    "library_key_column": "inchikey",
+    "path_column": "path",
+    "geometry_column": "xyz_name",
+    "energy_column": "uma_energy_hartree",
+    "atom_index_base": 1,
+    "site_columns": [
+      "H1",
+      "Ni",
+      "H2",
+      "N1",
+      "C1",
+      "C2",
+      "N2"
+    ],
+    "_note": "From the pipeline spec nih2_goat_diversity_gxtb_e6_r001.yaml.",
+    "per_conformer_table": "20261109_nih2_goat_diversity_gxtb_e6_r001_combined_descriptors.csv"
+  }
+}

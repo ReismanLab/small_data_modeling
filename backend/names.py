@@ -226,3 +226,101 @@ def describe_groups(names: list[str]) -> dict:
         "n_unparsed": sum(1 for a in parsed
                           if all(a.get(k) is None for k in AXIS_NAMES)),
     }
+
+
+# --------------------------------------------------------------------------- #
+# what a geometric descriptor is measured on
+# --------------------------------------------------------------------------- #
+# `axes` above takes the FIRST site token and stops, which is right for swap
+# groups - a group is a group however many atoms the name mentions - and wrong
+# for drawing. `Bond_Ni_N1` is measured on two atoms, `Angle_N1_Ni_N2` on three,
+# `Dihed_N1_C1_C2_N2` on four, and a picture that marks only the first is a
+# picture of the wrong thing.
+_SITE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(" + "|".join(sorted(SITES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])")
+
+# kind -> how many atoms it is measured on, and what to draw.
+ARITY = {"distance": 2, "angle": 3, "dihedral": 4, "axis": 2, "sphere": 1,
+         "pyramid": 1, "surface": 1}
+
+
+def sites_in(name: str) -> list[str]:
+    """Every site token in a descriptor name, in the order it is written.
+
+    The order is the name's own and is not normalised: `Sterimol_Ni_N1_L` is
+    measured along Ni->N1 and `Sterimol_N1_Ni_L` along N1->Ni, so sorting them
+    would silently reverse an axis.
+    """
+    _, rest = _strip_set_prefix(name)
+    out, seen = [], set()
+    for m in _SITE_RE.finditer(rest):
+        token = m.group(1)
+        if token not in seen:           # a name never repeats a site; keeping
+            seen.add(token)             # the first occurrence is defensive
+            out.append(token)
+    return out
+
+
+def _strip_condensation(name: str) -> str:
+    for token, _ in _CONDENSATION_SUFFIXES:
+        if name.endswith("_" + token):
+            return name[: -(len(token) + 1)]
+    return name
+
+
+def measurement(name: str) -> dict:
+    """How this descriptor is measured, for drawing it on a 3D structure.
+
+    kind is one of:
+
+        distance   a bond or non-bonded separation: a line through two atoms
+        angle      three atoms, two lines meeting at the middle one
+        dihedral   four atoms, three lines
+        axis       a Sterimol-family quantity, measured along a vector between
+                   two atoms (L, B1, B5, Bmin, Bmax and their angle)
+        sphere     buried volume: a sphere of the stated radius on one atom
+        pyramid    how far out of its neighbours' plane an atom sits: the atom,
+                   its three neighbours, that plane and the perpendicular
+        surface    a solvent-accessible surface - the whole molecule's for a
+                   total area or volume, one atom's patch for a per-atom area.
+                   The ONLY kind that can name no site at all, because the
+                   quantity is the whole molecule.
+        atoms      everything else that names a site - a charge, an NMR shift.
+                   The atom is marked; there is nothing to draw between atoms,
+                   so nothing is drawn.
+
+    `sites` is truncated to the kind's arity, so a name mentioning more tokens
+    than the quantity uses cannot produce a line to an atom it does not touch.
+    """
+    _, rest = _strip_set_prefix(name)
+    stem = _strip_condensation(rest)
+    found = sites_in(stem)
+    low = stem.lower()
+    m = RADIUS_RE.search(stem)
+    radius = float(m.group(1)) if m else None
+
+    kind = "atoms"
+    # Sterimol first: `B1-B5_angle_Ni-N1` carries the word "angle" but is a
+    # Sterimol quantity on a two-atom axis, not a three-atom angle.
+    if len(found) >= 2 and (low.startswith("sterimol") or low.startswith("l_")
+                            or low.startswith("b1") or low.startswith("b5")):
+        kind = "axis"
+    elif radius is not None and "vbur" in low and found:
+        kind = "sphere"
+    elif len(found) >= 4 and low.startswith("dihed"):
+        kind = "dihedral"
+    elif len(found) >= 3 and low.startswith("angle"):
+        kind = "angle"
+    elif len(found) >= 2 and (low.startswith("bond") or low.startswith("dist")):
+        kind = "distance"
+    elif low.startswith("pyr") and found:
+        kind = "pyramid"
+    elif low.startswith("sasa"):
+        # The one kind that stands without a site: `SASA` and `SASA_Volume` are
+        # properties of the whole molecule, and the surface is still the picture
+        # of them. `SASA_C1` names an atom and gets that atom's patch.
+        kind = "surface"
+    n = ARITY.get(kind)
+    return {"name": name, "kind": kind, "sites": found[:n] if n else found,
+            "radius": radius, "all_sites": found}

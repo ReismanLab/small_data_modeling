@@ -1,0 +1,10 @@
+{
+  "path": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+  "file": "20261109_nih2_goat_default_gxtb_e6_r001_descriptors.csv",
+  "note": "orca_descriptors pipeline, spec nih2_goat_default_gxtb_e6_r001.yaml",
+  "pipeline": {
+    "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
+    "spec": "nih2_goat_default_gxtb_e6_r001.yaml",
+    "library": "nih2_goat_default_gxtb_e6_r001"
+  }
+}

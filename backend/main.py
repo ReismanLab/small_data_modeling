@@ -1355,7 +1355,12 @@ def run_conformer(run_id: str, name: str, smiles: str):
     stem = col
     if ax["condensation"]:
         stem = col.rsplit("_", 1)[0]
-    out = conformers.for_descriptor(fs, key, stem, ax["condensation"], ax["site"])
+    # `axes` knows one site; the drawing needs every atom the quantity is
+    # measured on, which is what `measurement` parses.
+    measure = _names.measurement(col)
+    out = conformers.for_descriptor(fs, key, stem, ax["condensation"],
+                                    ax["site"], measure)
+    out["measurement"] = measure
     out["descriptor"] = name
     out["molecule_key"] = key
     return ok(out)
@@ -1369,6 +1374,34 @@ def run_table(run_id: str, which: str = "modelling_table"):
     if not p.exists():
         raise HTTPException(404, f"No artifact {which}")
     return FileResponse(p, media_type="text/csv", filename=f"{run_id}-{which}.csv")
+
+
+@app.get("/api/runs/{run_id}/model-table")
+def run_model_table(run_id: str, candidate_id: str):
+    """One kept model's own table: name, SMILES, outcome, its descriptors.
+
+    The whole descriptor matrix is 500 columns of which the model uses a
+    handful, and the modelling table has no descriptors at all - so neither
+    artifact is what you hand to another ML tool to check this model. This is:
+    the same rows, the model's own descriptors, raw values, ASCII-safe headers.
+    """
+    rid = _safe_id("run id", run_id)
+    run_dir = RUNS_DIR / rid
+    results = pipeline.load_results(rid)
+    model = next((m for m in results["models"]
+                  if m["candidate_id"] == candidate_id), None)
+    if model is None:
+        raise HTTPException(404, f"Model {candidate_id} is not among the kept "
+                                 f"models of {rid}")
+    art = run_dir / "artifacts"
+    table = pd.read_csv(art / "modelling_table.csv", encoding="utf-8")
+    X_raw = pd.read_csv(art / "descriptor_matrix.csv", encoding="utf-8")
+    frame, _record = export.model_table(model, results["outcome"], table, X_raw)
+    return Response(
+        content=frame.to_csv(index=False, encoding="utf-8").encode("utf-8"),
+        media_type="text/csv",
+        headers={"Content-Disposition":
+                 f'attachment; filename="{rid}-{candidate_id}-checkml.csv"'})
 
 
 @app.post("/api/runs/{run_id}/cobra")
