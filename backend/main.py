@@ -17,7 +17,8 @@ from . import (alternatives, cache, chem, conformers, depict, descriptor_map, de
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime, schematics,
                sessions, store, thermo, validity, workflows,
-               identity, names, orca_pipeline, remote_libraries, ord_import)
+               identity, names, orca_pipeline, remote_libraries, ord_import,
+               cluster_sync)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable, utc_now
 
@@ -989,6 +990,9 @@ def coverage(session_id: str, body: dict):
         raise HTTPException(400, "Pick at least one descriptor database.")
     values, where = _lookup_values(session_id, body.get("column"))
     cov = {**features.coverage(values, body["feature_sets"]), **where}
+    # What Default mode would do about the gaps, computed here rather than in
+    # the interface so it is one tested function and the screen can only state it.
+    cov["default_gap_policy"] = workflows.choose_gap_policy(cov)
     sessions.note(session_id, "coverage_check",
                   {"feature_sets": body.get("feature_sets", []),
                    "n_complete": cov["n_complete"], "n_incomplete": cov["n_incomplete"]})
@@ -1026,6 +1030,133 @@ def request_calc(body: dict):
     if body.get("session_id"):
         sessions.note(body["session_id"], "calculation_requested", res)
     return ok(res)
+
+
+# --------------------------------------------------------------------------- #
+# cluster sync: pull a library's geometries, extract, connect
+#
+# Under /api/cluster-sync rather than /api/features/..., so none of these can be
+# swallowed by `/api/features/{key}` - the route-order trap this file has walked
+# into twice.
+# --------------------------------------------------------------------------- #
+def _sync(fn, *a, **kw):
+    try:
+        return ok(fn(*a, **kw))
+    except cluster_sync.SyncError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/cluster-sync/environment")
+def cluster_environment(repo: str = ""):
+    """What this machine offers the form: ssh host names, the gp_env python, the
+    repositories already connected, and - for a chosen one - its specs and
+    library configs. Read-only."""
+    repos = orca_pipeline.roots()
+    out = {"hosts": cluster_sync.ssh_hosts(),
+           "python": cluster_sync.find_env_python(),
+           "repos": repos, "remembered": cluster_sync.load_settings()}
+    if repo:
+        out["specs"] = cluster_sync.list_specs(repo)
+        out["configs"] = cluster_sync.list_configs(repo)
+    return ok(out)
+
+
+@app.post("/api/cluster-sync/plan")
+def cluster_plan(body: dict):
+    """A dry run: how many files and bytes the pull would move, and the exact
+    commands. Nothing is written."""
+    return _sync(cluster_sync.plan, body)
+
+
+@app.post("/api/cluster-sync/start")
+def cluster_start(body: dict):
+    return _sync(cluster_sync.start, body, bool(body.get("connect", True)))
+
+
+@app.get("/api/cluster-sync/jobs/{job_id}")
+def cluster_job(job_id: str):
+    return _sync(cluster_sync.status, job_id)
+
+
+def _row_names(session_id: str, column: str | None) -> dict[str, str]:
+    """canonical SMILES -> the chemist's own label for it, if the table has one.
+
+    The gaps window writes a SMILES list for the cluster, and a list of bare
+    SMILES is unreadable to the person who has to check it; the name column the
+    chemist annotated (role "name" or "id") is the caption they already use.
+    """
+    st = sessions.get(session_id)
+    cols = (st.get("mapping") or {}).get("columns") or {}
+    name_col = next((c for c, a in cols.items()
+                     if (a or {}).get("role") == "name"), None) or \
+        next((c for c, a in cols.items() if (a or {}).get("role") == "id"), None)
+    if not name_col:
+        return {}
+    table = sessions.clean_table(session_id)
+    key = column if column and column in table.columns else "ligand_smiles"
+    # The tidy table carries a caption column under the legacy name
+    # `ligand_name`, not under its own, so look for both.
+    if name_col not in table.columns:
+        name_col = "ligand_name" if "ligand_name" in table.columns else None
+    if not name_col or key not in table.columns:
+        return {}
+    out = {}
+    for smi, name in zip(table[key], table[name_col]):
+        k = chem.canonical_smiles(smi) if isinstance(smi, str) else None
+        if k and k not in out and isinstance(name, (str, int, float)):
+            out[k] = str(name)
+    return out
+
+
+@app.post("/api/sessions/{session_id}/gaps/{key}")
+def gaps(session_id: str, key: str, body: dict | None = None):
+    """What one library is missing for this table, and what can be done about it.
+
+    Two different gaps with two different remedies: a molecule with no row has
+    to be computed on the cluster (only if it is genuinely absent - one found as
+    a mirror image, tautomer or salt is already there); a molecule with a row but
+    blank descriptors usually has its reason in the pipeline's own
+    conformers_to_check table, and a re-extraction may fill it.
+    """
+    body = body or {}
+    values, where = _lookup_values(session_id, body.get("column"))
+    cov = features.coverage(values, [key])
+    ps = cov["per_set"][key]
+    diag = features.diagnose_absent(values, key)
+    by_cause = diag.get("by_cause") or {}
+    absent_items = [i for items in by_cause.values() for i in items]
+    names_map = _row_names(session_id, where.get("column"))
+    lines = cluster_sync.smiles_file_lines(absent_items, names_map)
+    # Where the library came from, if a pipeline: needed to say which files to
+    # edit and to offer "Sync and re-extract" with the settings used last time.
+    src_path = features.FEATURES_DIR / key / "source.json"
+    src = json.loads(src_path.read_text(encoding="utf-8")) if src_path.exists() else {}
+    pipe = src.get("pipeline") or {}
+    library = pipe.get("library")
+    remembered = cluster_sync.load_settings().get(library or key) if (library or key) else None
+    problems = {}
+    partial = ps.get("partial_ligands") or {}
+    if pipe.get("root") and library and partial:
+        fs = features.get_set(key)
+        kcol = next((c for c in ("inchikey", "inchi", "InChIKey") if c in fs.df.columns), None)
+        ik = {}
+        if kcol:
+            sub = fs.df[fs.df["_key"].isin(list(partial))]
+            ik = dict(zip(sub["_key"], sub[kcol].astype(str)))
+        got = cluster_sync.conformer_problems(pipe["root"], library, set(ik.values()))
+        problems = {"table": got.get("table"),
+                    "by_molecule": {lg: got.get("by_molecule", {}).get(ik.get(lg), [])
+                                    for lg in partial}}
+    return ok({"feature_set": key, "column": where.get("column"),
+               "absent": {"n": ps.get("n_absent", 0), "by_cause": by_cause,
+                          "counts": diag.get("counts", {}),
+                          "n_genuinely_absent": diag.get("n_genuinely_absent", 0),
+                          "smiles_lines": lines, "names": names_map},
+               "partial": {"n": ps.get("n_partial", 0), "molecules": partial,
+                           "n_blank_columns": ps.get("n_blank_columns", 0),
+                           "pipeline_reasons": problems},
+               "pipeline": pipe, "remembered": remembered,
+               "can_reextract": bool(remembered and remembered.get("repo"))})
 
 
 # --------------------------------------------------------------------------- #

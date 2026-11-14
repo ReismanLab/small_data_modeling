@@ -8053,5 +8053,255 @@ def test_the_recomputed_octants_reproduce_the_librarys_own_columns():
     assert worst < 0.2, worst
 
 
+# --------------------------------------------------------------------------- #
+# Default mode
+# --------------------------------------------------------------------------- #
+def test_the_default_preset_names_only_strategies_that_exist():
+    """A preset naming a registry key that was renamed or removed would only
+    fail when a Default-mode user pressed Run, deep inside `pipeline.run`, with
+    a KeyError about a split they never chose. Checked against the registries
+    themselves so a rename breaks here."""
+    from backend import modeling, workflows
+    p = workflows.default_preset()
+    for key in p["splits"]:
+        assert key in workflows.SPLITS, key
+    for key in p["preprocessing"]:
+        assert key in workflows.PREPROCESSING, key
+    for key in p["selection"]:
+        assert key in workflows.SELECTORS, key
+    for key in p["models"]:
+        assert key in modeling.MODELS, key
+    assert p["metric"] in workflows.METRICS
+    # and it is what the interface is served
+    assert workflows.catalog()["default_preset"] == p
+
+
+def test_the_default_preset_never_pairs_a_scale_sensitive_model_with_raw_data():
+    """`pipeline.run` refuses an unscaled recipe with ridge or kNN, because
+    unscaled ridge penalises a descriptor measured in thousands essentially not
+    at all and unscaled kNN lets the largest column choose the neighbours. A
+    preset that made that pairing would hand a Default-mode user a refusal they
+    have no control to fix - the recipe picker is hidden."""
+    from backend import modeling, workflows
+    p = workflows.default_preset()
+    needs = [m for m in p["models"] if modeling.needs_scaling(m)]
+    assert needs, "the preset is expected to include ridge and kNN"
+    for recipe in p["preprocessing"]:
+        assert workflows.recipe_scales(recipe), recipe
+
+
+def test_default_mode_tests_every_kept_model_against_chance():
+    """`n_validated` counts models in the sorted loop; anything past it gets
+    no y-randomisation and the verdict `untested`. Default mode hides the
+    "test it" decision, so the preset must cover every model it keeps - one
+    split x one recipe x the selectors, n_best each - or the leaderboard a
+    newcomer reads is half "untested"."""
+    from backend import workflows
+    p = workflows.default_preset()
+    n_workflows = len(p["splits"]) * len(p["preprocessing"]) * len(p["selection"])
+    assert p["validate"] is True
+    assert p["n_validated"] >= p["n_best"] * n_workflows, p
+
+
+def test_the_default_preset_is_the_chemists_choice():
+    """The preset's settings were chosen by the chemist and are the substance
+    of Default mode; a change to any of them is a change to what every
+    Default-mode run means, so it should be a deliberate edit to this test."""
+    from backend import workflows
+    p = workflows.default_preset()
+    assert p["splits"] == ["y_equidistant"]
+    assert p["preprocessing"] == ["standard"]
+    assert sorted(p["selection"]) == sorted(
+        ["forward_bic", "stepwise_bidirectional", "correlation_top_k", "mutual_info"])
+    assert sorted(p["models"]) == ["knn", "ols", "ridge"]
+    assert p["prefilter"]["max_correlation"] == 0.95
+    assert p["max_descriptors"] == 2
+    assert p["n_cobra"] == 0
+
+
+def test_default_mode_drops_the_incomplete_descriptors_only_when_that_keeps_more_molecules():
+    """On the PyOx library every ligand has a blank in some sparse NBO
+    lone-pair column, so "drop the molecules with a gap" kept none of 38 while
+    dropping the 204 incomplete columns kept all of them. A fixed policy either
+    way is wrong for some library: the rule is whichever keeps more molecules,
+    with ties left to the policy that does not touch the descriptor set."""
+    from backend import workflows
+    pyox = {"n_molecules_if_dropping_ligands": 0,
+            "n_molecules_if_dropping_columns": 38, "n_incomplete_columns": 204}
+    got = workflows.choose_gap_policy(pyox)
+    assert got["gaps"] == "columns" and "38" in got["reason"], got
+    tie = {"n_molecules_if_dropping_ligands": 20,
+           "n_molecules_if_dropping_columns": 20, "n_incomplete_columns": 48}
+    assert workflows.choose_gap_policy(tie)["gaps"] == "ligands"
+    fewer = {"n_molecules_if_dropping_ligands": 20,
+             "n_molecules_if_dropping_columns": 17, "n_incomplete_columns": 3}
+    assert workflows.choose_gap_policy(fewer)["gaps"] == "ligands"
+    # Units: these are molecule counts. Row counts would let replicates decide.
+    assert workflows.choose_gap_policy({})["gaps"] == "ligands"
+
+
+def test_the_interface_reads_the_default_preset_rather_than_restating_it():
+    """Two copies of "the defaults" had already drifted: `defaultsFrom` crossed
+    every `default` flag into four workflows while `default_workflows()` listed
+    two. A Default mode whose settings were typed into app.jsx would be a third
+    copy, and the run summary on screen could then describe a preset the run
+    did not use. So `presetSpec` must read `catalog.default_preset`, and none of
+    the preset's distinctive values may appear as literals in the interface's
+    code."""
+    import re
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
+    i = src.index("function presetSpec(")
+    body = src[i:i + 900]
+    assert "catalog.default_preset" in body, body[:300]
+    code = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    code = re.sub(r"(?m)^\s*//.*$", " ", code)
+    # the selector and model lists of the preset, as an array literal
+    for literal in ('"stepwise_bidirectional", "correlation_top_k"',
+                    '["ols", "ridge", "knn"]', "max_correlation: 0.95, min_variance"):
+        assert literal not in code, f"{literal!r} restates the preset in app.jsx"
+
+
+def test_default_mode_cannot_confirm_an_ee_table_without_the_temperature():
+    """ΔΔG‡ is derived when the mapping is confirmed, and T enters every value:
+    a wrong temperature rescales the whole outcome column and still looks
+    plausible. Default mode therefore asks before computing, and Confirm stays
+    disabled until the chemist ticks that the temperature is theirs; the value
+    then travels with the mapping as `temperature_k`. There is no JS runner
+    here, so the property is checked on the source: the button's disabled
+    condition names the acknowledgement, and the request carries the value."""
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
+    i = src.index("function StepData(")
+    j = src.index("function ConnectStore(", i) if "function ConnectStore(" in src[i:] else i + 40000
+    body = src[i:j]
+    assert "const needsTemp = !expert && hasEe;" in body
+    assert "(needsTemp && !(tempOk && tempValid))" in body, \
+        "Confirm must stay disabled until the temperature is acknowledged"
+    assert "temperature_k: tempNum" in body, \
+        "the confirmed temperature must be sent with the mapping"
+
+
+def test_a_swap_that_could_not_be_scored_does_not_break_the_refinement_plot():
+    """A refinement trial whose cross-validation could not be scored carries
+    `cv_r2: None`; matplotlib's barh raised on it and the plot route answered
+    500 for the whole model. Found on a real PyOx model whose only trial was
+    one. The unscored ones are counted, not drawn as zero."""
+    from backend import plots
+    scored, n = plots.scored_trials([{"cv_r2": None, "in": "a", "out": "b"},
+                                     {"cv_r2": 0.4, "in": "c", "out": "d"}])
+    assert n == 1 and [x["in"] for x in scored] == ["c"]
+    assert plots.scored_trials([]) == ([], 0)
+
+
+# --------------------------------------------------------------------------- #
+# cluster sync
+# --------------------------------------------------------------------------- #
+def test_the_cluster_pull_takes_only_two_files_never_deletes_and_never_prompts():
+    """A conformer folder on the cluster also holds the ORCA .gbw and output
+    files, hundreds of MB a molecule; the extraction reads two files. `--delete`
+    would erase local geometries the cluster has since purged. And a pull that
+    could fall back to a password prompt would hang a background thread waiting
+    for input nobody can give - or worse, invite the interface to ask for one."""
+    from backend import cluster_sync as cs
+    cmd, dest = cs.rsync_command("hpc", "/groups/lab/DATA/orca/LIB", "/tmp/repo",
+                                 "DATA/LIB")
+    assert cmd[0] == "rsync" and "--delete" not in " ".join(cmd)
+    assert "--include=optimization.xyz" in cmd and "--include=orca_condensed.json" in cmd
+    assert cmd.index("--include=*/") < cmd.index("--exclude=*"), \
+        "the directory include must come before the catch-all exclude"
+    assert "BatchMode=yes" in cmd[cmd.index("-e") + 1]
+    assert cmd[-2] == "hpc:/groups/lab/DATA/orca/LIB"
+    # every element is one argument: nothing here is ever given to a local shell
+    assert all(isinstance(c, str) for c in cmd)
+
+
+def test_the_cluster_pull_lands_where_the_spec_says_the_extraction_will_look():
+    """orca_descriptors' README pulls `<cluster>/.../LIB` with no trailing slash
+    into `DATA/`, so it arrives as `DATA/LIB` - right only when the two folder
+    names agree. With different names that command makes `DATA/<other>` and the
+    extraction, reading `data.root`, finds no conformers at all."""
+    from backend import cluster_sync as cs
+    cmd, dest = cs.rsync_command("hpc", "/g/DATA/orca/LIB", "/tmp/repo", "DATA/LIB")
+    assert cmd[-2].endswith("/LIB") and cmd[-1] == str(Path("/tmp/repo/DATA").resolve()) + "/"
+    cmd, dest = cs.rsync_command("hpc", "/g/DATA/orca/run7", "/tmp/repo", "DATA/LIB")
+    assert cmd[-2].endswith("/run7/") and cmd[-1].endswith("/DATA/LIB/")
+    assert dest.endswith("/DATA/LIB")
+
+
+def test_a_host_or_cluster_path_the_remote_shell_could_reinterpret_is_refused():
+    """The local command is an argument list, but the REMOTE end of rsync hands
+    the path to a login shell, and macOS's openrsync cannot be relied on for
+    --protect-args. So a `;`, a `$()`, a space or a glob in the path is refused
+    with the reason, not quoted and hoped for."""
+    from backend import cluster_sync as cs
+    for bad_path in ("/g/lib; rm -rf ~", "/g/$(id)", "/g/my lib", "/g/*", "/g/../etc"):
+        try:
+            cs.rsync_command("hpc", bad_path, "/tmp/repo", "DATA/LIB")
+        except cs.SyncError:
+            continue
+        raise AssertionError(f"accepted {bad_path!r}")
+    # a leading dash would be read by ssh as an option
+    for bad_host in ("hpc -oProxyCommand=x", "a;b", "-oProxyCommand=x", "me@-x"):
+        try:
+            cs.check_host(bad_host)
+        except cs.SyncError:
+            continue
+        raise AssertionError(f"accepted {bad_host!r}")
+    assert cs.check_host("") is None and cs.check_host("me@hpc.caltech.edu")
+
+
+def test_the_library_config_and_spec_are_read_with_their_own_path_rules():
+    """`library_dir` and `smiles` in a library config are relative to the config
+    file - its own first comment says so - and a spec without `data.root` has
+    nowhere to put the geometries. Both are refused or resolved by name rather
+    than silently pulled into the wrong folder."""
+    import tempfile
+    from backend import cluster_sync as cs
+    d = Path(tempfile.mkdtemp())
+    (d / "configs").mkdir()
+    (d / "configs" / "lib.yaml").write_text(
+        "library_dir: ../DATA/orca/LIB\nsmiles: ../inputs/ligands.txt\n", encoding="utf-8")
+    cfg = cs.read_library_config(d / "configs" / "lib.yaml")
+    assert cfg["smiles_file"] == str((d / "inputs" / "ligands.txt").resolve())
+    assert cfg["library_dir_is_absolute"] is False
+    (d / "spec.yaml").write_text("name: LIB\n", encoding="utf-8")
+    try:
+        cs.read_spec(d / "spec.yaml")
+    except cs.SyncError as exc:
+        assert "data.root" in str(exc)
+    else:
+        raise AssertionError("a spec without data.root was accepted")
+
+
+def test_rsync_stats_are_read_from_gnu_rsync_and_from_macos_openrsync():
+    """macOS ships openrsync, which writes "Total transferred file size: 5 B"
+    where GNU rsync writes "1,234 bytes". Parsing one form only would report a
+    pull of zero bytes on every Mac, and the size the user confirms would be a
+    lie."""
+    from backend import cluster_sync as cs
+    gnu = ("Number of files: 1,203 (reg: 698, dir: 505)\n"
+           "Number of regular files transferred: 698\n"
+           "Total transferred file size: 349,881,002 bytes\n")
+    mac = ("Number of files: 5\nNumber of files transferred: 2\n"
+           "Total transferred file size: 5 B\n")
+    g, m = cs.parse_stats(gnu), cs.parse_stats(mac)
+    assert g["n_files_to_transfer"] == 698 and g["bytes_to_transfer"] == 349881002
+    assert m["n_files_to_transfer"] == 2 and m["bytes_to_transfer"] == 5
+
+
+def test_the_smiles_list_for_the_cluster_holds_only_genuinely_absent_molecules():
+    """A molecule found as its mirror image, a tautomer or a salt is already in
+    the library. Sending it to the cluster would compute it twice and add a
+    duplicate under a second key; the fix for it is the folding or the input.
+    The file is in orcadesc's `smiles:` format - SMILES, a space, a name."""
+    from backend import cluster_sync as cs
+    absent = [{"cause": None, "query": "c1ccncc1"},
+              {"cause": "stereochemistry", "query": "C[C@H](N)O"},
+              {"cause": None, "query": "CCN"}]
+    lines = cs.smiles_file_lines(absent, {"c1ccncc1": "L40 imidazoline"})
+    assert lines == ["c1ccncc1 L40_imidazoline", "CCN"], lines
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

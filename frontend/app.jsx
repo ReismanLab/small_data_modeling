@@ -806,6 +806,7 @@ function ColumnRoles({ session, catalog, ann, setAnn, enc, setEnc, mode, setMode
   const kind = keyKindOf(ann);
   const nAnnotated = cols.filter(c => ann[c] && ann[c].role !== "ignore").length;
   const nSug = cols.filter(c => sug[c] && sug[c].role !== "ignore").length;
+  const expert = useUiMode() === "expert";
   const wholeOk = structure.length > 0 && fpSpec;
   const inFingerprint = (c) => mode === "whole" && ann[c] && ann[c].role === "input"
     && ann[c].identity === "smiles";
@@ -854,7 +855,7 @@ function ColumnRoles({ session, catalog, ann, setAnn, enc, setEnc, mode, setMode
         <table className="grid">
           <thead><tr>
             <th>column</th><th>values</th><th>looks like</th><th>role</th>
-            <th>kind</th><th>keyed by</th><th>descriptors</th>
+            <th>kind</th>{expert && <><th>keyed by</th><th>descriptors</th></>}
           </tr></thead>
           <tbody>
             {cols.map(col => {
@@ -882,6 +883,7 @@ function ColumnRoles({ session, catalog, ann, setAnn, enc, setEnc, mode, setMode
                       {labelKinds.map(k => <option key={k} value={k}>{KIND_LABEL[k] || k}</option>)}
                     </select>}
                   </td>
+                  {expert && <>
                   <td>
                     {a.role === "input" && <select value={a.identity}
                         onChange={ev => setField(col, "identity", ev.target.value)}>
@@ -934,6 +936,7 @@ function ColumnRoles({ session, catalog, ann, setAnn, enc, setEnc, mode, setMode
                           <span className="muted"> {spec.why_not}</span>}
                       </>}
                   </td>
+                  </>}
                 </tr>);
             })}
           </tbody>
@@ -948,7 +951,7 @@ function ColumnRoles({ session, catalog, ann, setAnn, enc, setEnc, mode, setMode
           keep their own encoder beside the fingerprint - a temperature is not
           inside the SMILES - and structure columns lose theirs, because they
           are. */}
-      {inputs.length > 0 && <div className="card">
+      {expert && inputs.length > 0 && <div className="card">
         <h2>How the reaction is represented</h2>
         <div className="row">
           <Pick on={mode !== "whole"} onClick={() => setMode("per_input")}
@@ -1098,6 +1101,13 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
   // card badly; "recent" is where a chemist who has been here before starts.
   const [source, setSource] = useState("upload");
   const fileRef = useRef();
+  const expert = useUiMode() === "expert";
+  // Default mode asks for the reaction temperature BEFORE ee is turned into
+  // ΔΔG‡, because the conversion happens when the mapping is confirmed and
+  // every free energy in the table depends on it. Expert mode asks on the
+  // Workflows step instead (DdgPrompt), where it always has.
+  const [tempK, setTempK] = useState("298.15");
+  const [tempOk, setTempOk] = useState(false);
 
   /* Re-reading the file at a different header row re-detects the columns, so the
      dropdowns must follow the new detection rather than keep names that may no
@@ -1106,7 +1116,24 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
   useEffect(() => {
     if (!session) return;
     const m = session.mapping || {};
-    setAnn({ ...(m.columns || {}) });
+    const savedCols = m.columns || {};
+    const sug = (session.detected || {}).suggested_columns || {};
+    /* Default mode applies the detection's suggestions itself - but only while
+       nothing has been annotated, so it never overwrites a choice, and the table
+       stays on screen to be checked and confirmed: a wrongly guessed label is a
+       wrong model with no symptom. Done HERE, not in ColumnRoles: a child's
+       effect runs before its parent's, so this reset used to wipe them. */
+    const untouched = !Object.values(savedCols).some(a => a && a.role && a.role !== "ignore");
+    if (!expert && untouched && Object.values(sug).some(a => a && a.role !== "ignore")) {
+      setAnn({ ...sug });
+      setPolicy(session.replicate_policy || "mean");
+      setColEnc(Object.fromEntries(Object.entries(sug).filter(([, a]) =>
+        a && ["input", "descriptor"].includes(a.role) && a.identity === "numeric")
+        .map(([c]) => [c, { encoder: "numeric", params: {} }])));
+      setMode("per_input");
+      return;
+    }
+    setAnn({ ...savedCols });
     setPolicy(session.replicate_policy || "mean");
     // The saved plan, split back into the per-column encoders and the
     // whole-reaction choice it was built from.
@@ -1118,7 +1145,14 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
       delete saved[fpCol];
     } else setMode("per_input");
     setColEnc(saved);
+    const t0 = ((session.clean || {}).ddg_conversion || {}).temperature_k;
+    if (t0) setTempK(String(t0));
   }, [session && session.session_id, hash]);
+
+  const hasEe = Object.values(ann).some(a => a && a.role === "label" && a.kind === "ee");
+  const tempNum = Number(tempK);
+  const tempValid = tempNum >= 150 && tempNum <= 600;
+  const needsTemp = !expert && hasEe;
 
   const upload = async (file) => {
     setBusy(true); setError(null);
@@ -1138,7 +1172,8 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
       setSession(await post(`/api/sessions/${session.session_id}/mapping`,
         { columns: ann,
           column_encoders: buildPlan(session.detected.all_columns, ann, colEnc, mode, fp),
-          replicate_policy: policy }));
+          replicate_policy: expert ? policy : "mean",
+          ...(needsTemp ? { temperature_k: tempNum } : {}) }));
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
 
@@ -1252,12 +1287,16 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
         <div className="grid2">
           <div>
             <label className="field">When the same {noun1} was measured more than once</label>
-            <select value={policy} onChange={e => setPolicy(e.target.value)}>
-              <option value="mean">average the replicates</option>
-              <option value="median">take the median</option>
-              <option value="first">keep the first row</option>
-              <option value="none">keep every row separately</option>
-            </select>
+            {expert
+              ? <select value={policy} onChange={e => setPolicy(e.target.value)}>
+                  <option value="mean">average the replicates</option>
+                  <option value="median">take the median</option>
+                  <option value="first">keep the first row</option>
+                  <option value="none">keep every row separately</option>
+                </select>
+              : <span>the measurements are averaged
+                  <span className="muted"> (Expert mode offers the median, the first
+                  row, or keeping every row)</span></span>}
           </div>
           <div className="muted" style={{ alignSelf: "end" }}>
             {/* From the confirmed key, so it is the count the run will see.
@@ -1345,10 +1384,37 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
               : <Issues items={shown} />}
           </>;
         })()}
+        {needsTemp && <div className="issue info" style={{ marginTop: 14 }}>
+          <b>ee will be converted to &Delta;&Delta;G&#8225;, the outcome Default mode
+            models.</b>
+          <div className="fix">
+            <div className="row">
+              <span>Reaction temperature</span>
+              <input type="number" step="0.01" min="150" max="600" style={{ width: 90 }}
+                     value={tempK} onChange={e => { setTempK(e.target.value); setTempOk(false); }} />
+              <span>K{tempValid && Math.abs(tempNum - 273.15) > 0.001 &&
+                ` (${(tempNum - 273.15).toFixed(1)} °C)`}</span>
+              <label className="row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={tempOk} disabled={!tempValid}
+                       onChange={e => setTempOk(e.target.checked)} />
+                this is the temperature the reaction was run at</label>
+              <Info>
+                <p className="hint">&Delta;&Delta;G&#8225; = RT&#183;ln[(100&nbsp;+&nbsp;ee)/(100&nbsp;&minus;&nbsp;ee)]
+                  is the free-energy difference between the two transition states,
+                  which the descriptors act on roughly linearly; ee compresses
+                  exactly the region you care about. T enters every value, so a
+                  wrong temperature rescales the whole outcome column. 298.15 K is
+                  25 &deg;C. Accepted between 150 and 600 K.</p>
+              </Info>
+            </div>
+            {!tempValid && <div>Enter a temperature between 150 and 600 K.</div>}
+          </div>
+        </div>}
         <div className="row" style={{ marginTop: 14 }}>
           <button className="primary" onClick={confirm}
-                  disabled={busy || !liveKind}
-                  title={liveKind ? "" : "Annotate at least one reaction input, or the reaction id"}>
+                  disabled={busy || !liveKind || (needsTemp && !(tempOk && tempValid))}
+                  title={!liveKind ? "Annotate at least one reaction input, or the reaction id"
+                    : needsTemp && !tempOk ? "Confirm the reaction temperature first" : ""}>
             {busy ? "Checking..." : "Confirm and continue"}
           </button>
           {!liveKind && <span className="muted">
@@ -1691,6 +1757,297 @@ function StructureStore({ fs, setError }) {
 
    Nothing is written into the repository: the table is read in place and the
    generated metadata is kept in this project. */
+/* Pull a library down from the cluster, extract it, connect it - the laptop
+   half of orca_descriptors, run from here (`backend/cluster_sync.py`). Two files
+   decide everything: the spec (name, and where the geometries must land) and the
+   library config handed to `orcadesc submit` (where the cluster wrote them, and
+   the SMILES list). A dry run comes first, so the size is confirmed before
+   anything moves; nothing is written on the cluster and no password is ever
+   asked for - a key loaded with ssh-add is the only way in. */
+function ClusterSync({ onDone, setError, preset }) {
+  const [open, setOpen] = useState(!!preset);
+  const [env, setEnv] = useState(null);
+  const [f, setF] = useState({ repo: "", spec: "", config: "", host: "",
+                               library_dir: "", python: "", key: "", jobs: 4,
+                               ...(preset || {}) });
+  const [plan, setPlan] = useState(null);
+  const [job, setJob] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const set = (patch) => { setPlan(null); setF(x => ({ ...x, ...patch })); };
+
+  const loadEnv = (repo) => api(`/api/cluster-sync/environment${repo
+      ? `?repo=${encodeURIComponent(repo)}` : ""}`)
+    .then(e => { setEnv(e);
+      setF(x => ({ ...x, repo: x.repo || repo || (e.repos || [])[0] || "",
+                   python: x.python || e.python || "" })); })
+    .catch(e => setError(e.message));
+  useEffect(() => { if (open) loadEnv(f.repo); }, [open]);
+  useEffect(() => { if (open && f.repo) loadEnv(f.repo); }, [f.repo]);
+
+  // Picking a spec fills in what was used for that library last time.
+  const pickSpec = (file) => {
+    const s = ((env && env.specs) || []).find(x => x.file === file);
+    const r = s && env.remembered && env.remembered[s.name];
+    set({ spec: file, ...(r ? { config: r.config || "", host: r.host || "",
+                                library_dir: r.library_dir || "",
+                                key: r.key || "" } : {}) });
+  };
+
+  const dry = async () => {
+    setBusy(true); setError(null); setPlan(null);
+    try { setPlan(await post("/api/cluster-sync/plan", f)); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const go = async () => {
+    setBusy(true); setError(null);
+    try { setJob(await post("/api/cluster-sync/start", f)); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  useEffect(() => {
+    if (!job || job.status !== "running") return;
+    const t = setInterval(() => api(`/api/cluster-sync/jobs/${job.job_id}`)
+      .then(j => { setJob(j); if (j.status === "done") onDone && onDone(j); })
+      .catch(() => {}), 2000);
+    return () => clearInterval(t);
+  }, [job && job.job_id, job && job.status]);
+
+  if (!open) return (
+    <button className="ghost" onClick={() => setOpen(true)}>
+      Get a library from the cluster</button>);
+
+  const mb = (b) => b == null ? "?" : b > 1e9 ? `${(b / 1e9).toFixed(2)} GB`
+    : b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} kB`;
+  const specs = (env && env.specs) || [];
+  const configs = (env && env.configs) || [];
+  return (
+    <div className="card" style={{ background: "#fbfcfe", width: "100%" }}>
+      <Info title="Get a library from the cluster" level="h2"><p className="hint">The
+          laptop half of orca_descriptors, done for you: copy each conformer&rsquo;s
+          <code> optimization.xyz</code> and <code>orca_condensed.json</code> from
+          the cluster into the repository&rsquo;s <code>DATA/</code> folder, run
+          <code> desc_utils.run all</code> with the pipeline&rsquo;s own
+          environment, then connect the tables it writes. Only those two files per
+          conformer travel (about 0.5 MB each); nothing on the cluster is changed;
+          nothing here is deleted. The connection uses your SSH key - load it with
+          <code> ssh-add</code> first; this page never asks for a password.</p></Info>
+      <div className="grid2">
+        <div>
+          <label className="field">orca_descriptors folder on this computer</label>
+          <input type="text" value={f.repo} style={{ width: "100%" }}
+                 placeholder="/Users/you/Desktop/orca_descriptors"
+                 onChange={e => set({ repo: e.target.value })} />
+        </div>
+        <div>
+          <label className="field">Spec (which molecules, which descriptors)</label>
+          <select value={f.spec} onChange={e => pickSpec(e.target.value)}
+                  style={{ width: "100%" }}>
+            <option value="">choose a spec...</option>
+            {specs.map(s => <option key={s.file} value={s.file} disabled={!!s.error}>
+              {s.file}{s.name ? ` - ${s.name}` : ""}{s.error ? " (unreadable)" : ""}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="field">Library config (the file given to orcadesc submit)</label>
+          <select value={f.config} onChange={e => set({ config: e.target.value })}
+                  style={{ width: "100%" }}>
+            <option value="">none - type the cluster folder instead</option>
+            {configs.map(c => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="field">Cluster folder (library_dir)</label>
+          <input type="text" value={f.library_dir} style={{ width: "100%" }}
+                 placeholder={f.config ? "read from the config" : "/groups/yourlab/DATA/orca/LIB"}
+                 onChange={e => set({ library_dir: e.target.value })} />
+        </div>
+        <div>
+          <label className="field">Cluster (SSH host)</label>
+          <input type="text" value={f.host} list="ssh-hosts" style={{ width: "100%" }}
+                 placeholder="blank = a folder on this computer or a mounted drive"
+                 onChange={e => set({ host: e.target.value })} />
+          <datalist id="ssh-hosts">
+            {((env && env.hosts) || []).map(h => <option key={h} value={h} />)}
+          </datalist>
+        </div>
+        <div>
+          <label className="field">gp_env python</label>
+          <input type="text" value={f.python} style={{ width: "100%" }}
+                 placeholder="~/miniconda3/envs/gp_env/bin/python"
+                 onChange={e => set({ python: e.target.value })} />
+          {env && !env.python && !f.python && <span className="muted">Not found
+            automatically - <code>conda env list</code> shows where it is.</span>}
+        </div>
+        <div>
+          <label className="field">Name it here</label>
+          <input type="text" value={f.key} placeholder="the spec's library name"
+                 onChange={e => set({ key: e.target.value })} />
+        </div>
+        <div>
+          <label className="field">Parallel jobs for the extraction</label>
+          <input type="number" min={1} max={32} value={f.jobs} style={{ width: 70 }}
+                 onChange={e => set({ jobs: +e.target.value || 1 })} />
+        </div>
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <button className="primary" onClick={dry}
+                disabled={busy || !f.repo || !f.spec || (!f.config && !f.library_dir)}>
+          {busy && !plan ? "Asking the cluster..." : "Check what would be copied"}</button>
+        {!preset && <button className="ghost" onClick={() => setOpen(false)}>Close</button>}
+      </div>
+
+      {plan && <div className="issue info" style={{ marginTop: 12 }}>
+        <b>{plan.n_files_to_transfer ?? "?"} file(s), {mb(plan.bytes_to_transfer)}, to
+          copy for {plan.library}</b>
+        <div className="fix">
+          This writes into <code>{plan.dest}</code> and adds date-stamped tables to the
+          repository folder - the same places the manual workflow does. Then:
+          <pre className="cmd">{(plan.commands.pull || []).join(" ")}{"\n"}
+            {plan.commands.extract ? plan.commands.extract.join(" ")
+              : "(gp_env python not found - give its path above)"}</pre>
+          <button className="primary" onClick={go}
+                  disabled={busy || !plan.python_found || (job && job.status === "running")}>
+            Copy, extract and connect</button>
+        </div>
+      </div>}
+
+      {job && <div className={`issue ${job.status === "failed" ? "error"
+          : job.status === "done" ? "info" : "warning"}`} style={{ marginTop: 12 }}>
+        <b>{job.status === "running" ? `Running: ${job.stage}...`
+          : job.status === "done" ? `Done - connected as ${job.key}`
+          : `Stopped at ${job.stage}`}</b>
+        <div className="fix">
+          {job.error && <p>{job.error}</p>}
+          {(job.steps || []).map((s, i) => <div key={i}>{s.stage}: exit {s.exit_code}
+            {s.n_files_to_transfer != null ? `, ${s.n_files_to_transfer} file(s)` : ""}</div>)}
+          {job.tables && <div>Tables: {Object.entries(job.tables).map(([k, v]) =>
+            `${k}${v.new ? " (new)" : ""}`).join(", ")}</div>}
+          {job.log_tail && <details><summary>Log</summary>
+            <pre className="cmd">{job.log_tail}</pre></details>}
+          <div className="muted">Recorded in data/cluster_sync/{job.job_id}/job.json</div>
+        </div>
+      </div>}
+    </div>
+  );
+}
+
+/* What one library is missing for this table, in two parts with two remedies
+   (`POST /api/sessions/{id}/gaps/{key}`). A molecule with no row has to be
+   computed - only if it is genuinely absent; one found as a mirror image,
+   tautomer or salt is already there. A molecule with a row but blank
+   descriptors usually has its reason in the pipeline's conformers_to_check
+   table, and a re-extraction may fill it. Nothing here runs on the cluster: the
+   window writes the SMILES list and the commands, and the pull back is the
+   ClusterSync panel. */
+function GapsWindow({ setKey, session, cov, setError, onClose, onRequest, onRefreshed }) {
+  const [g, setG] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [resync, setResync] = useState(false);
+  useEffect(() => {
+    post(`/api/sessions/${session.session_id}/gaps/${encodeURIComponent(setKey)}`, {})
+      .then(setG).catch(e => { setError(e.message); onClose(); });
+  }, [setKey]);
+  const text = g ? g.absent.smiles_lines.join("\n") + (g.absent.smiles_lines.length ? "\n" : "") : "";
+  const download = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+    a.download = `${setKey}_to_compute.txt`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); }
+    catch (e) { setError("The browser would not copy; use Download instead."); }
+  };
+  const rem = (g && g.remembered) || {};
+  const cfg = rem.config || "<your library config>.yaml";
+  const recoverable = g ? Object.entries(g.absent.by_cause || {})
+    .filter(([cause]) => cause !== "absent") : [];
+
+  return (
+    <div className="modal-back" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()}>
+        <div className="spread">
+          <h2>Fill the gaps in {setKey}</h2>
+          <button className="ghost" onClick={onClose}>Close</button>
+        </div>
+        {!g && <p className="muted">Looking...</p>}
+        {g && <>
+          <h3>{g.absent.n} molecule(s) not in the database</h3>
+          {recoverable.length > 0 && <div className="issue info">
+            <b>Some of these are in the database under another form</b>
+            <div className="fix">{recoverable.map(([cause, items]) =>
+              <div key={cause}><b>{cause}</b>: {items.length} -{" "}
+                {(items[0] || {}).message}</div>)}
+              They are left off the list below: computing them again would add a
+              duplicate under a second name. Fix the input, or rely on the folding.</div>
+          </div>}
+          {g.absent.smiles_lines.length > 0 ? <>
+            <p>{g.absent.smiles_lines.length} to compute, in the format of an
+              orcadesc <code>smiles:</code> file - SMILES, then your name for it:</p>
+            <pre className="cmd">{text}</pre>
+            <div className="row">
+              <button className="primary" onClick={download}>Download .txt</button>
+              <button className="ghost" onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+              <button className="ghost" onClick={() => onRequest(null)}>
+                Also record a calculation request</button>
+            </div>
+            <p style={{ marginTop: 12 }}><b>Then, on the cluster</b> (nothing here runs
+              there):</p>
+            <ol>
+              <li>Add these lines to the SMILES file your library config names
+                {rem.config ? <> (<code>{cfg}</code>)</> : ""}.</li>
+              <li>Run the submit again. Finished molecules are skipped, so only the new
+                ones are computed:
+                <pre className="cmd">orcadesc submit {cfg}{"\n"}orcadesc status {cfg}</pre></li>
+              <li>When the jobs have finished, come back and use <b>Sync and
+                re-extract</b> below (or <i>Get a library from the cluster</i>).</li>
+            </ol>
+          </> : g.absent.n > 0 ? <p className="muted">None of them needs computing.</p>
+            : <p className="muted">Every molecule of your table has a row.</p>}
+
+          <h3 style={{ marginTop: 18 }}>{g.partial.n} molecule(s) with some
+            descriptors blank</h3>
+          {g.partial.n > 0 && <>
+            <p className="muted">{g.partial.n_blank_columns} descriptor column(s) are
+              blank for at least one of them. The pipeline leaves a value blank when a
+              conformer could not be numbered or its ORCA job did not finish, and for
+              sparse terms (a third NBO lone pair, say) that exist only in some
+              conformers.</p>
+            <details><summary>Which molecules, which columns, and why</summary>
+              <pre className="cmd">{Object.entries(g.partial.molecules).slice(0, 60)
+                .map(([lg, cols]) => {
+                  const why = ((g.partial.pipeline_reasons || {}).by_molecule || {})[lg] || [];
+                  return `${(g.absent.names || {})[lg] || lg}\n  blank: ${cols.slice(0, 8).join(", ")}`
+                    + (cols.length > 8 ? `, and ${cols.length - 8} more` : "")
+                    + (why.length ? `\n  pipeline: ${why.slice(0, 3).join("; ")}` : "");
+                }).join("\n")}</pre>
+            </details>
+          </>}
+
+          <h3 style={{ marginTop: 18 }}>Sync and re-extract</h3>
+          {g.pipeline && g.pipeline.root
+            ? <>
+                <p className="muted">Copy the latest geometries from the cluster, run the
+                  extraction again and reconnect - after new molecules have finished,
+                  or after the spec gained descriptors.</p>
+                {!resync && <button className="primary" onClick={() => setResync(true)}>
+                  Sync and re-extract</button>}
+                {resync && <ClusterSync setError={setError} onDone={onRefreshed}
+                  preset={{ repo: rem.repo || g.pipeline.root,
+                            spec: rem.spec || "", config: rem.config || "",
+                            host: rem.host || "", library_dir: rem.library_dir || "",
+                            python: rem.python || "", key: rem.key || setKey,
+                            jobs: rem.jobs || 4 }} />}
+              </>
+            : <p className="muted">This database was not connected from a descriptor
+                pipeline, so the app does not know how to re-extract it. Connect it with
+                <i> Get a library from the cluster</i> or <i>Connect a descriptor
+                pipeline</i>, or send the list above to whoever computes it.</p>}
+        </>}
+      </div>
+    </div>
+  );
+}
+
 function ConnectPipeline({ onDone, setError }) {
   const [open, setOpen] = useState(false);
   const [path, setPath] = useState("");
@@ -2238,6 +2595,8 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
   const [batch, setBatch] = useState(null);
+  const [gapsFor, setGapsFor] = useState(null);   // the library the gaps window is open on
+  const expert = useUiMode() === "expert";
 
   const loadSets = useCallback(() => {
     api("/api/features").then(d => setSets(d.feature_sets))
@@ -2268,6 +2627,19 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
         { feature_sets: chosen, session_id: session.session_id }));
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
+
+  /* Default mode checks coverage by itself whenever the ticked set changes, and
+     takes the gap policy the backend chose (`workflows.choose_gap_policy`):
+     whichever of "drop the molecules" and "drop the descriptors" keeps more
+     molecules. Debounced, so ticking three databases is one request. */
+  useEffect(() => {
+    if (expert || !chosen.length) return;
+    const t = setTimeout(() => { check(); }, 350);
+    return () => clearTimeout(t);
+  }, [chosen.join("|"), expert]);
+  useEffect(() => {
+    if (!expert && cov && cov.default_gap_policy) setGaps(cov.default_gap_policy.gaps);
+  }, [cov, expert]);
 
   const requestCalc = async (setKey, ligands) => {
     setBusy(true);
@@ -2339,6 +2711,7 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             </>}
             {/* also offered for an empty store: the first batch has to get in
                 somehow, and that is exactly when the set is not yet usable */}
+            {expert && <>
             <StructureStore fs={fs} setError={setError} />
             <DescriptorSpreadStore fs={fs} sessionId={session.session_id}
                                    setError={setError} />
@@ -2346,22 +2719,33 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
               onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
             <RemoveSet fs={fs} setError={setError}
               onDone={() => { setChosen(chosen.filter(k => k !== fs.key)); setCov(null); loadSets(); }} />
+            </>}
             {!fs.usable && fs.layout === "append-only-batches" &&
               <div className="muted" style={{ marginTop: 6 }}>
                 Connected, but empty so far — add a first batch of descriptors.</div>}
           </Pick>
         ))}
         <div className="row" style={{ marginTop: 12 }}>
-          <button className="primary" onClick={check} disabled={!chosen.length || busy}>
-            {busy ? "Checking..." : "Check my molecules against these"}
-          </button>
+          {expert
+            ? <button className="primary" onClick={check} disabled={!chosen.length || busy}>
+                {busy ? "Checking..." : "Check my molecules against these"}
+              </button>
+            : <span className="muted">{busy ? "Checking your molecules..."
+                : chosen.length ? "" : "Tick a database - your molecules are checked against it straight away."}</span>}
           <ConnectStore setError={setError}
             onDone={() => { setCov(null); loadSets(); }} />
         </div>
+        <ClusterSync setError={setError}
+          onDone={() => { setCov(null); loadSets(); }} />
+        {expert && <>
         <ConnectPipeline setError={setError}
           onDone={() => { setCov(null); loadSets(); }} />
         <RemoteLibraries setError={setError}
           onInstalled={() => { setCov(null); loadSets(); }} />
+        </>}
+        {!expert && <p className="muted" style={{ marginTop: 8 }}>Downloading a published
+          library, connecting a whole descriptor pipeline, and the per-database tools are
+          in Expert mode.</p>}
         {/* This whole step is optional when the descriptors are columns of the
             uploaded file. Without saying so, a chemist who ticked their own
             columns on the Data step is stuck here being asked to pick a
@@ -2424,9 +2808,12 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
                 {v.n_partial > 0 &&
                   <span className="tag borderline">{v.n_partial} missing some descriptors</span>}
               </div>
-              {v.n_missing > 0 && <button className="ghost"
-                onClick={() => requestCalc(k, v.missing_ligands)}>
-                Request these calculations</button>}
+              {v.n_missing > 0 && <div className="row">
+                {expert && <button className="primary"
+                  onClick={() => setGapsFor(k)}>Fill the gaps</button>}
+                <button className="ghost"
+                  onClick={() => requestCalc(k, v.missing_ligands)}>
+                  Request these calculations</button></div>}
             </div>
             {v.n_partial > 0 && <div className="issue warning" style={{ marginTop: 6 }}>
               <b>{v.n_blank_columns} descriptor(s) are blank for some of these
@@ -2459,7 +2846,16 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             </details>}
           </div>
         ))}
-        {cov.n_incomplete > 0 && <>
+        {cov.n_incomplete > 0 && !expert && cov.default_gap_policy &&
+          <div className="issue info">
+            <b>{gaps === "columns"
+              ? `The ${cov.n_incomplete_columns} descriptors with a gap are left out`
+              : `The ${cov.n_incomplete_molecules} molecule(s) with a gap are left out`}</b>
+            <div className="fix">Chosen because {cov.default_gap_policy.reason}.
+              Nothing is filled in with a made-up value. Expert mode lets you choose
+              differently.</div>
+          </div>}
+        {cov.n_incomplete > 0 && expert && <>
           <Info title="What to do about the gaps"><p className="hint">Three things, and they are exclusive. Dropping the
             <b> descriptors</b> is often the better trade and there used to be no
             way to ask for it: on these databases the commonest gap is the handed
@@ -2519,9 +2915,12 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             columns instead of ligands makes previously-incomplete ligands
             complete, so `n_complete` is the wrong number for that option. */}
       </div>}
-      <PrefilterPanel session={session} featureSets={chosen} drop={drop}
-                      dropCols={dropCols}
-        spec={spec} setSpec={setSpec} setError={setError} />
+      {expert
+        ? <PrefilterPanel session={session} featureSets={chosen} drop={drop}
+                          dropCols={dropCols}
+            spec={spec} setSpec={setSpec} setError={setError} />
+        : cov && <DefaultPrefilterLine session={session} featureSets={chosen}
+                   drop={drop} dropCols={dropCols} spec={spec} />}
       {cov && <div className="card">
         <div className="row" style={{ marginTop: 12 }}>
           <button type="button" className="primary"
@@ -2540,13 +2939,74 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
       {message && <div className="card"><div className="issue info">
         <b>Calculation requested</b><div className="fix">{message}</div></div></div>}
 
+      {gapsFor && <GapsWindow setKey={gapsFor} session={session} cov={cov}
+        setError={setError} onClose={() => setGapsFor(null)}
+        onRequest={(ligs) => requestCalc(gapsFor, ligs)}
+        onRefreshed={() => { setGapsFor(null); setCov(null); loadSets(); }} />}
     </>
+  );
+}
+
+/* Default mode's first pass, stated rather than configured: the preset's
+   threshold, and how many descriptors it leaves, counted by the same endpoint the
+   Expert panel uses so the two modes cannot report different numbers. */
+function DefaultPrefilterLine({ session, featureSets, drop, dropCols, spec }) {
+  const [data, setData] = useState(null);
+  const pf = spec.prefilter;
+  useEffect(() => {
+    if (!pf || !featureSets.length) return;
+    setData(null);
+    post(`/api/sessions/${session.session_id}/prefilter`, {
+      feature_sets: featureSets, drop_incomplete: drop,
+      drop_incomplete_columns: !!dropCols,
+      min_variance: pf.min_variance, max_correlation: pf.max_correlation,
+    }).then(setData).catch(() => setData({ failed: true }));
+  }, [featureSets.join("|"), drop, dropCols, pf && pf.max_correlation]);
+  if (!pf) return null;
+  const at = data && data.at_setting;
+  return (
+    <div className="card">
+      <Info title="First pass over the descriptors" level="h2"><p className="hint">Before any model is fitted,
+          descriptors that barely vary are removed, then one of every pair correlated
+          above |r|&nbsp;{pf.max_correlation} - two readings of the same property
+          would otherwise each take a place in the search. It never looks at your
+          outcome, so it cannot create a correlation. Expert mode draws how the count
+          changes with the threshold.</p></Info>
+      <p className="muted">{!data ? "Counting..."
+        : data.failed || !at ? "Could not count them here; the run will report it."
+        : <>{at.n_out} of {at.n_in} descriptors remain: {at.n_dropped_near_zero_variance}
+            {" "}near-constant and {at.n_dropped_correlated} near-duplicate
+            (|r|&nbsp;&gt;&nbsp;{pf.max_correlation}) removed.</>}</p>
+    </div>
   );
 }
 
 /* ----------------------------------------------------- step 3: workflows --- */
 /* Which options start ticked comes from the backend registries, so adding a
    strategy there needs no change here. */
+/* Default mode vs Expert mode. Default hides every control a newcomer does not
+   need and runs `catalog.default_preset`; Expert is the full interface. Read
+   through a context, because the steps that change are several components deep
+   and threading a prop through each would touch every signature. Named "uiMode"
+   because ColumnRoles already has a `mode` - per-input vs whole-reaction. */
+const UiModeCtx = React.createContext("expert");
+const useUiMode = () => React.useContext(UiModeCtx);
+
+/* The preset, translated into this interface's spec keys. Every value comes from
+   the backend's `workflows.default_preset()`; nothing here restates one, so a
+   change to the preset is a change in one place. A test scans this file for
+   that. */
+function presetSpec(catalog) {
+  const p = (catalog && catalog.default_preset) || {};
+  const keys = ["splits", "preprocessing", "selection", "models", "test_size",
+                "prefilter", "max_descriptors", "n_best", "n_best_scope", "refine",
+                "swap_source", "refine_rounds", "validate", "n_permutations",
+                "n_validated", "cobra", "n_cobra", "metric", "cv_folds"];
+  const out = { manual_features: [] };
+  for (const k of keys) if (k in p) out[k] = p[k];
+  return out;
+}
+
 function defaultsFrom(catalog) {
   const on = (list) => list.filter(x => x.default).map(x => x.key);
   return {
@@ -2959,7 +3419,12 @@ function resolvedProtocol(nLigands, testSize, cvFolds, looMax, noun = "molecules
 
 function StepWorkflows({ catalog, spec, setSpec, session, setSession, setError,
                         featureSets, drop, dropCols, goNext }) {
+  const uiMode = useUiMode();
   if (!catalog) return <div className="card"><p className="muted">Loading options...</p></div>;
+  if (uiMode === "default")
+    return <DefaultWorkflows catalog={catalog} spec={spec} setSpec={setSpec}
+             session={session} setSession={setSession} setError={setError}
+             goNext={goNext} />;
 
   // How this session identifies a ligand. Read from the session, because it
   // decides which splits can run at all.
@@ -3376,6 +3841,95 @@ function StepWorkflows({ catalog, spec, setSpec, session, setSession, setError,
   );
 }
 
+/* Default mode's Workflows step: one card that says what will run, asks the one
+   question the preset cannot answer for you (how many descriptors a model may
+   use), and shows the temperature the outcome was derived at. Every label is
+   read from the catalog, so it describes the preset the run will use. */
+function DefaultWorkflows({ catalog, spec, setSpec, session, setSession, setError,
+                           goNext }) {
+  const [changingT, setChangingT] = useState(false);
+  const clean = (session && session.clean) || {};
+  const outcomes = clean.available_outcomes || [];
+  const tK = (clean.ddg_conversion || {}).temperature_k;
+  const labelOf = (list, key) => ((list || []).find(x => x.key === key) || {}).label || key;
+  const nMol = clean.n_molecules || clean.rows_out;
+  const proto = resolvedProtocol(nMol, spec.test_size, spec.cv_folds,
+                                 catalog.loo_max_molecules, rowNoun(session, 2));
+  const nWf = spec.splits.length * spec.preprocessing.length * spec.selection.length;
+  const kept = spec.n_best * nWf;
+  const maxD = spec.max_descriptors;
+  const maxOk = Number.isInteger(maxD) && maxD >= 1 && maxD <= 10;
+  const blocked = !outcomes.includes(spec.outcome) || !maxOk ||
+                  unscaledClashes(catalog, spec).length > 0;
+
+  if (outcomes.length === 0) return (
+    <div className="card"><h2>This table has no measured outcome</h2>
+      <p className="hint">Mark the column holding ee, yield or another measurement as
+        a <b>label</b> on the Data step.</p></div>);
+
+  return (
+    <div className="card">
+      <h2>What will be run</h2>
+      <p className="hint">Default mode chooses these settings for you. Switch to
+        Expert mode at the top to change any of them.</p>
+
+      <p><b>Outcome:</b>{" "}
+        {spec.outcome === "ddg"
+          ? <>&Delta;&Delta;G&#8225;, derived from ee at <b>{tK ?? 298.15} K</b>
+              {" "}<button className="link" type="button"
+                onClick={() => setChangingT(!changingT)}>change</button></>
+          : <>{outcomeLabel(spec.outcome)}{outcomes.includes("ee") ? "" :
+              " - there is no ee column, so this label is modelled as it is"}</>}
+      </p>
+      {changingT && <DdgPrompt spec={{ ...spec, ddg_answered: false }}
+        setSpec={(s) => { setSpec({ ...s, outcome: "ddg" }); setChangingT(false); }}
+        session={session} setSession={setSession} setError={setError} />}
+
+      <div className="row" style={{ margin: "14px 0", alignItems: "center" }}>
+        <label className="field" style={{ margin: 0 }}>
+          How many descriptors may a model use?</label>
+        <input type="number" min={1} max={10} step={1} style={{ width: 70 }}
+               value={maxD ?? ""}
+               onChange={e => setSpec({ ...spec,
+                 max_descriptors: e.target.value === "" ? null : Math.round(+e.target.value) })} />
+        <span className="muted">Start with 2: a two-descriptor model is one you can
+          read and argue with. Raise it if no model passes.</span>
+      </div>
+      {!maxOk && <div className="issue warning"><b>Enter a whole number from 1 to 10.</b></div>}
+
+      <table className="grid summary">
+        <tbody>
+          <tr><td>Hold-out</td><td>{holdOutLabel(spec.test_size)},{" "}
+            {spec.splits.map(k => labelOf(catalog.splits, k)).join(", ")}</td></tr>
+          <tr><td>Train / validation</td><td>{proto
+            ? (proto.loo ? `leave one out over ${proto.trainLigands} training ${rowNoun(session, 2)}`
+               : `${proto.folds}-fold, averaged over ${proto.repeats} fold assignments`)
+              + ` - ${proto.why}` : "decided from the number of molecules"}</td></tr>
+          <tr><td>First pass</td><td>{spec.prefilter
+            ? `near-constant descriptors, and near-duplicates above |r| ${spec.prefilter.max_correlation}, removed`
+            : "off"}</td></tr>
+          <tr><td>Preprocessing</td><td>{spec.preprocessing.map(k =>
+            labelOf(catalog.preprocessing, k)).join(", ")}</td></tr>
+          <tr><td>Descriptor selection</td><td>{spec.selection.map(k =>
+            labelOf(catalog.selection, k)).join("; ")}</td></tr>
+          <tr><td>Models</td><td>{spec.models.map(k =>
+            labelOf(catalog.models, k)).join(", ")}</td></tr>
+          <tr><td>Kept</td><td>the best {spec.n_best} of each of the {nWf} workflows
+            (up to {kept}), ranked by cross-validated {String(spec.metric || "rmse").toUpperCase()}</td></tr>
+          <tr><td>Checked</td><td>{spec.refine ? "descriptor swaps among near-duplicates; " : ""}
+            every kept model against {spec.n_permutations} shuffled outcomes.
+            The COBRA battery runs from a model&rsquo;s card when you want it.</td></tr>
+        </tbody>
+      </table>
+
+      <div className="row" style={{ marginTop: 16 }}>
+        <button className="primary" onClick={goNext} disabled={blocked}>
+          Estimate the time</button>
+      </div>
+    </div>
+  );
+}
+
 /* ----------------------------------------------------------- step 4: run --- */
 function expandWorkflows(spec) {
   const out = [];
@@ -3416,6 +3970,8 @@ function toRunSpec(spec, featureSets, drop, dropCols) {
     // The number the train/validation loop DECIDES by. R2 is reported whatever
     // this is; see the METRICS registry for what it does and does not change.
     metric: spec.metric || "rmse",
+    // Which screen built these settings. Recorded in the manifest only.
+    interface_mode: spec.interface_mode || "expert",
     // `descriptor_columns`, `identity_kind` and `file_sha256_16` are deliberately
     // NOT sent: `main._session_identity` fills them from the session, for the
     // same reason `project_name` is read there - they are facts about the upload,
@@ -6819,7 +7375,11 @@ function StepResults({ runId, setError, openRun }) {
               {res.dataset.n_rows > res.dataset.n_ligands
                 ? ` over ${res.dataset.n_rows} rows` : ""}
               with {res.dataset.n_descriptors} descriptors from{" "}
-              {res.spec.feature_sets.join(", ")}. Ranked by cross-validated R2, with any
+              {res.spec.feature_sets.join(", ")}. Ranked by cross-validated{" "}
+              {/* The run's own metric, not a fixed phrase: this read "R2" while
+                  the default ranking metric was RMSE. */}
+              {({ rmse: "RMSE", mae: "MAE", r2: "R2" })[(res.spec || {}).metric || "rmse"]
+                || (res.spec || {}).metric}, with any
               model that fails — or was never given — a statistical check pushed down.</p>
             {res.feature_provenance.n_incomplete > 0 &&
               <div className="issue warning">
@@ -7922,10 +8482,33 @@ function App() {
     const t = setInterval(refreshStatus, 60000);
     return () => clearInterval(t);
   }, [step]);
+  /* Default or Expert. Remembered per browser, because it is a preference about
+     the person rather than about the data; a blocked store (private window)
+     simply starts in Default every time. */
+  const [uiMode, setUiModeState] = useState(() => {
+    try { return localStorage.getItem("workbench-mode") === "expert" ? "expert" : "default"; }
+    catch (e) { return "default"; }
+  });
+  const setUiMode = (m) => {
+    if (m === uiMode) return;
+    // Going to Expert keeps every setting - Expert simply shows them. Coming back
+    // to Default replaces them with the preset, which can undo choices, so ask.
+    if (m === "default" && catalog &&
+        !window.confirm("Default mode uses its own settings for the run. "
+          + "Replace the workflow settings you chose in Expert mode?")) return;
+    try { localStorage.setItem("workbench-mode", m); } catch (e) {}
+    setUiModeState(m);
+    if (m === "default" && catalog)
+      setSpec(s => ({ ...s, ...presetSpec(catalog), interface_mode: "default" }));
+    else setSpec(s => ({ ...s, interface_mode: m }));
+  };
+
   useEffect(() => {
     api("/api/workflows").then(c => {
       setCatalog(c);
       setSpec(s => ({ ...s, ...defaultsFrom(c),
+        ...(uiMode === "default" ? presetSpec(c) : {}),
+        interface_mode: uiMode,
         thresholds: { ...s.thresholds, ...c.default_thresholds } }));
     }).catch(e => setError(e.message));
   }, []);
@@ -7969,10 +8552,17 @@ function App() {
                                     candidateId={route.candidateId} />;
 
   return (
-    <>
+    <UiModeCtx.Provider value={uiMode}>
       <header className="top">
         <h1>Reaction correlation workbench</h1>
         <span className="muted">data - descriptors - workflows - models - provenance</span>
+        <div className="mode-switch" role="group" aria-label="Interface mode"
+             title="Default: load your data, tick a database, and get a set of models with settings chosen for you. Expert: every control.">
+          <button className={uiMode === "default" ? "on" : ""}
+                  onClick={() => setUiMode("default")}>Default</button>
+          <button className={uiMode === "expert" ? "on" : ""}
+                  onClick={() => setUiMode("expert")}>Expert</button>
+        </div>
         <div className="env">
           {status && <>
             <span title={status.rdkit
@@ -8042,7 +8632,7 @@ identical step recurs. Clearing it costs time, never results.">
           openRun={(id) => { setRunId(id); setStep(4); }}
           goScreening={() => setStep(5)} />}
       </main>
-    </>
+    </UiModeCtx.Provider>
   );
 }
 
