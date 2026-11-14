@@ -52,24 +52,86 @@ not found, or the number is lower, install Python from
 one step that is easy to miss and the one that causes "python is not
 recognized" later. Then close the terminal, open a new one, and check again.
 
-### 2. Get the code
+### 2. Check you have git
 
-With git, which also makes updating one command later:
+git is what fetches the code and, later, updates it with one command. Most
+machines that have never been used for programming do not have it.
+
+```bash
+git --version
+```
+
+Any version will do - if it prints a number, skip to the next step. If it is
+not found, install it in the terminal:
+
+**macOS.** Apple ships git with the command line developer tools, and asking
+for git is enough to be offered them:
+
+```bash
+xcode-select --install
+```
+
+A dialog box appears; click **Install** and wait (a few minutes). If you have
+[Homebrew](https://brew.sh), `brew install git` works too and gives you a newer
+git than Apple's.
+
+**Windows.** In PowerShell:
+
+```powershell
+winget install --id Git.Git -e
+```
+
+Then **close PowerShell and open a new one** - a newly installed program is not
+on the PATH of a window that was already open, which is the usual reason
+`git --version` still fails right after installing. If `winget` is not found
+(Windows 10 without the App Installer), download the installer from
+[git-scm.com/download/win](https://git-scm.com/download/win) and accept every
+default.
+
+**Linux.** Whichever matches your distribution:
+
+```bash
+sudo apt install git            # Debian, Ubuntu
+sudo dnf install git            # Fedora, RHEL
+sudo pacman -S git              # Arch
+```
+
+Check it took:
+
+```bash
+git --version
+```
+
+You do not need a GitHub account, and you do not need to configure a name or an
+email: those are for *writing* commits, and installing the app only reads.
+
+### 3. Get the code
 
 ```bash
 git clone https://github.com/ReismanLab/modeling_app.git
 cd modeling_app
 ```
 
-Without git, download the ZIP from the repository's green **Code** button,
-unzip it somewhere you will find again (not inside the Downloads folder, where
-it is easy to delete by accident), and `cd` into the unzipped folder.
+That makes a `modeling_app` folder inside whatever folder your terminal is in -
+your home folder, if you have not moved. `cd ~/Desktop` first if you would
+rather have it on the Desktop.
+
+If the clone asks for a username and password, or says *repository not found*,
+the repository is private and your account needs access to it - ask whoever
+sent you here rather than retyping the password, since GitHub stopped accepting
+account passwords on the command line.
+
+If you would rather not use git at all, download the ZIP from the repository's
+green **Code** button, unzip it somewhere you will find again (not inside the
+Downloads folder, where it is easy to delete by accident), and `cd` into the
+unzipped folder. Everything works, except that updating means downloading a
+fresh ZIP each time.
 
 Everything from here on is run **from inside that folder**. If a command says
 "no such file", you are probably somewhere else: `pwd` on macOS and Linux, `cd`
 alone on Windows, tells you where you are.
 
-### 3. Start it
+### 4. Start it
 
 ```bash
 python3 run.py
@@ -93,7 +155,7 @@ start in seconds.
 > which is `.venv\Scripts\python.exe` there. `run.py` branches on the platform,
 > so it is the one entry point that works everywhere.
 
-### 4. Confirm the install is healthy
+### 5. Confirm the install is healthy
 
 Optional, and the fastest way to find out that something is wrong before you
 trust a number. In a second terminal, in the same folder:
@@ -132,6 +194,7 @@ and says what is missing when you ask for them:
 | what you see | what it means |
 |---|---|
 | `python: command not found` | Python is not installed, or not on your PATH. Try `python3`, or `py` on Windows; otherwise reinstall from python.org with **Add to PATH** ticked. |
+| `git: command not found`, or `git` opens a help page and nothing else | git is not installed, or you installed it in a window that was already open - close the terminal, open a new one, and check `git --version` again. See step 2. |
 | `No module named venv`, or the virtual environment cannot be created | On Debian or Ubuntu: `sudo apt install python3-venv`. |
 | The install fails part-way | Run `python3 run.py --install` again - a half-finished download is the usual cause. If it keeps failing, delete the `.venv` folder and start over. |
 | `Address already in use` | The app is already running in another window, or something else has port 8000. Use `python3 run.py --port 8011` and open that port instead. |
