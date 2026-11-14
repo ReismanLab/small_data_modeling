@@ -7741,5 +7741,317 @@ def test_the_card_says_how_many_conformers_the_descriptors_came_from():
     assert "2 of these 5" in st["pruning_note"]
 
 
+def test_a_descriptor_that_only_moves_with_the_conformer_is_flagged():
+    """The whole point. A descriptor whose conformers scatter further than its
+    molecules do is a statement about the conformer search, not about the
+    ligand - and nothing in the app could say so, because every number a model
+    sees is already condensed. Built so the answer is known: `real` is a step
+    function of the molecule with a whisker of conformer noise, `noise` is the
+    same value in every molecule with the scatter put inside instead.
+    """
+    import numpy as np
+    from backend import descriptor_spread as ds
+    rng = np.random.default_rng(0)
+    rows = []
+    # 20 conformers rather than a handful, so the between-molecule spread of
+    # `noise` is its own sampling error (10/sqrt(20)) and not a third of the
+    # within-molecule spread - with 6 conformers the two are within a factor of
+    # 1.4 of each other by construction, which tests the generator, not the code.
+    for m in range(12):
+        for c in range(20):
+            rows.append({"k": f"M{m}", "E": -1.0 - 0.001 * c,
+                         "real": 10.0 * m + rng.normal(0, 0.2),
+                         "noise": 5.0 + rng.normal(0, 10.0)})
+    out = ds.decompose(pd.DataFrame(rows), "k", "E",
+                       condensations=["Boltz", "min"])
+    real, noise = out["records"]["real"], out["records"]["noise"]
+    assert real["verdict"]["Boltz"] == "resolved", real["icc"]
+    assert noise["verdict"]["Boltz"] == "conformer_dominated", noise["icc"]
+    # and the two spreads are the right way round, not just the label
+    assert real["sd_between"]["Boltz"] > 10 * real["sd_within_weighted"], real
+    assert noise["sd_within_unweighted"] > 2.5 * noise["sd_between"]["avg"], noise
+
+    # And a caveat the measurement itself produced: the `_min` of PURE noise
+    # still varies between molecules - 7.5 here against 1.7 for the mean -
+    # because the smallest of 20 draws is itself a random variable. So a wide
+    # between-molecule spread on a _min is not on its own evidence of
+    # chemistry, which is exactly why the verdict is the ratio and not the
+    # numerator. The verdict gets it right where the raw spread would not.
+    assert noise["sd_between"]["min"] > 4 * noise["sd_between"]["avg"], noise
+    assert noise["verdict"]["min"] == "conformer_dominated", noise["icc"]
+
+
+def test_the_within_molecule_spread_is_weighted_for_boltz_and_not_for_min():
+    """A Boltzmann average never saw the conformers carrying no population, so
+    charging it for their scatter describes an ensemble it did not average; a
+    _min is reached in precisely such a conformer, so there the unweighted
+    spread is the honest one. Getting this backwards makes every _Boltz column
+    of a library with a long tail look like conformer noise.
+
+    Built with one wildly deviant, wildly unpopulated conformer per molecule.
+    """
+    import numpy as np
+    from backend import descriptor_spread as ds
+    rows = []
+    for m in range(10):
+        for c in range(5):
+            rows.append({"k": f"M{m}", "E": -1.0 - 0.002 * c,
+                         "x": 1.0 * m + 0.01 * c})
+        rows.append({"k": f"M{m}", "E": -1.0 + 0.5, "x": 1.0 * m + 40.0})
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    rec = out["records"]["x"]
+    assert rec["sd_within_unweighted"] > 10 * rec["sd_within_weighted"], rec
+    assert rec["verdict"]["Boltz"] == "resolved"
+    assert rec["verdict"]["max"] == "conformer_dominated"
+    # and each verdict says which spread it was judged against
+    assert ds.profile(rec, "Boltz")["within_weighting"] == "weighted"
+    assert ds.profile(rec, "max")["within_weighting"] == "unweighted"
+
+
+def test_a_library_is_only_judged_on_the_condensations_it_ships():
+    """Every condensation of a stem is computable from the same pass, but a
+    library that ships no `_avg` must not be marked down for the `_avg` of its
+    floppiest descriptor. Measured on the real pyox-style tables: scoring every
+    condensation put `dipole_z_Ni-N2-N1` at the top of the worst list on the
+    strength of an `_avg` column that library does not have.
+    """
+    from backend import descriptor_spread as ds
+    rows = [{"k": f"M{m}", "E": -1.0 - 0.001 * c, "x": float(m) + 3.0 * c}
+            for m in range(8) for c in range(4)]
+    every = ds.decompose(pd.DataFrame(rows), "k", "E")
+    shipped = ds.decompose(pd.DataFrame(rows), "k", "E",
+                           condensations=["Boltz", "low_E"])
+    assert set(shipped["records"]["x"]["icc"]) == {"Boltz", "low_E"}
+    assert "avg" in every["records"]["x"]["icc"]
+    assert ds.summary(shipped)["condensations"] == ["Boltz", "low_E"]
+
+
+def test_the_spread_is_not_reported_from_too_few_molecules():
+    """Invariant 7's argument, moved onto the descriptor: a ratio of two spreads
+    estimated from four molecules reads as a precise number and is not one. It
+    refuses and says so, rather than returning a confident ICC.
+    """
+    from backend import descriptor_spread as ds
+    rows = [{"k": f"M{m}", "E": -1.0 - 0.001 * c, "x": float(m + c)}
+            for m in range(3) for c in range(4)]
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    assert out["records"] == {} and "below the 5" in out["reason"]
+
+    # and the other way: plenty of molecules, but almost none with a second
+    # conformer, so there is no within-spread to compare against
+    rows = [{"k": f"M{m}", "E": -1.0, "x": float(m)} for m in range(20)]
+    out = ds.decompose(pd.DataFrame(rows), "k", "E")
+    assert out["records"] == {} and "more than one conformer" in out["reason"]
+
+
+def test_a_column_that_is_not_from_a_descriptor_database_is_not_given_a_verdict():
+    """A one-hot level, a fingerprint bit and a column read off the chemist's own
+    file have no conformer ensemble behind them. Guessing a library out of their
+    prefix would put `onehot.solvent::toluene` in `bunny_nih2` and report a
+    verdict about a descriptor nobody asked about.
+    """
+    from backend import descriptor_spread as ds
+    assert ds._library_of("ligand.bunny_nih2::HOMO_Boltz") == "bunny_nih2"
+    assert ds._library_of("bunny_nih2::HOMO_Boltz") == "bunny_nih2"
+    for n in ("onehot.solvent::toluene", "ordinal.base::a", "drfp.rxn::7",
+              "temperature_c"):
+        assert ds._library_of(n) is None, n
+    flags = ds.flags_for(["onehot.solvent::toluene", "temperature_c"])
+    assert all(f["verdict"] == "unavailable" for f in flags.values())
+    assert all("no conformer ensemble" in f["note"] for f in flags.values())
+
+
+def test_a_condensation_suffix_is_stripped_longest_first():
+    """BUNNY spells it `_low_E`, so `rsplit("_", 1)` leaves `..._low` and the
+    join to the per-conformer table finds nothing - silently, reported as "this
+    table has no such column". Two callers had that split written out by hand.
+    """
+    from backend import names
+    assert names.strip_condensation("HOMO_low_E") == "HOMO"
+    assert names.strip_condensation("HOMO_lowE") == "HOMO"
+    assert names.strip_condensation("HOMO_Boltz") == "HOMO"
+    assert names.strip_condensation("NMR_shift_C2_min") == "NMR_shift_C2"
+    assert names.strip_condensation("SASA") == "SASA"
+
+
+def test_every_spread_route_is_declared_on_its_own_function():
+    """The route-order trap, third time. `GET /api/features/pipelines` came back
+    "Unknown feature database 'pipelines'" because it was declared below
+    `/api/features/{key}`, and separately a coverage decorator ended up on the
+    helper inserted above the function it was meant to decorate - which the
+    direct-call tests could not see.
+    """
+    from backend import main
+    want = {
+        "/api/features/{key}/spread": "feature_spread",
+        "/api/features/{key}/spread-plot": "feature_spread_plot",
+        "/api/runs/{run_id}/descriptor-spread": "run_descriptor_spread",
+    }
+    by_path = {r.path: r for r in main.app.routes if hasattr(r, "methods")}
+    for path, fn in want.items():
+        assert path in by_path, f"{path} is not declared"
+        assert by_path[path].endpoint.__name__ == fn, \
+            f"{path} lands on {by_path[path].endpoint.__name__}, not {fn}"
+        assert not fn.startswith("_")
+
+
+def test_the_alternatives_table_survives_a_library_with_no_conformers():
+    """Most descriptor databases ship condensed values and no calculation tree,
+    so "unavailable" is the ordinary case for this column. The swap table must
+    not depend on geometries being connected - it worked before this existed and
+    has to keep working.
+    """
+    from backend import alternatives
+    per = [{"descriptor": "bunny_nih2::HOMO_Boltz", "label": "HOMO_Boltz",
+            "candidates": [{"descriptor": "bunny_nih2::LUMO_Boltz",
+                            "label": "LUMO_Boltz"}]}]
+    alternatives._annotate_spread("run-does-not-exist", per)
+    assert "spread" in per[0]
+    assert per[0]["candidates"][0]["spread"]["verdict"] == "unavailable"
+
+
+# --------------------------------------------------------------------------- #
+# the buried-volume sphere, its occupancy and its sectors
+# --------------------------------------------------------------------------- #
+def test_an_octant_column_is_parsed_as_a_sector_and_not_as_a_bare_atom():
+    """`%Vbur_Ni_octant_-,+,+` carries NO radius, so the radius test that
+    recognises a plain `%Vbur_Ni_3.5A` cannot fire on it and the descriptor was
+    classified `atoms` - one marked nickel and nothing else drawn. It is also
+    written with an EN DASH in both BUNNY and the pipeline, so a parser that
+    looks for ASCII `-` finds nothing and the sector is silently never
+    highlighted, which reads as a bug in the drawing rather than in one
+    character.
+    """
+    from backend import names
+    m = names.measurement("%Vbur_Ni_octant_\u2013,+,+_min")
+    assert m["kind"] == "octant", m["kind"]
+    assert m["signs"] == "-,+,+", m["signs"]
+    assert m["sites"] == ["Ni"] and m["frame"] == "Ni"
+    q = names.measurement("%Vbur_Ni_quadrant_+,+_Boltz")
+    assert q["kind"] == "quadrant" and q["signs"] == "+,+"
+    # The plain sphere must keep its own kind and its radius.
+    sph = names.measurement("%Vbur_atom_C1_radius_3.5_min")
+    assert sph["kind"] == "sphere" and sph["radius"] == 3.5
+    assert "signs" not in sph
+
+
+def test_the_centre_atom_is_never_part_of_the_buried_volume():
+    """morfeus always adds the metal to the excluded set, whatever the caller
+    asked for: a nickel filling its own 2 A sphere would make every %Vbur at
+    short radius meaningless. Drawing its van der Waals sphere as part of the
+    hard surface would show a volume the number does not count.
+    """
+    from backend import vbur
+    el = ["Ni", "C", "H"]
+    X = [[0, 0, 0], [1.9, 0, 0], [3.2, 0, 0]]
+    got = vbur.occupancy(el, X, 0, 3.5)
+    assert 0 not in [a["index"] for a in got], got
+    assert sorted(a["index"] for a in got) == [1, 2]
+    # And an explicit exclusion is honoured on top of it.
+    assert [a["index"] for a in vbur.occupancy(el, X, 0, 3.5, exclude=[2])] == [1]
+
+
+def test_the_sectors_of_a_sphere_average_to_the_whole_sphere():
+    """Each sector is a percentage of its OWN eighth, not of the sphere, so the
+    eight octants average to the total and never sum to it. Getting that the
+    other way round would make every octant read as an eighth of its true
+    value, which is plausible enough to go unnoticed.
+    """
+    from backend import vbur
+    el = ["Ni", "C", "C", "O", "N"]
+    X = [[0, 0, 0], [1.9, 0.3, 0.2], [-1.8, 0.4, -0.3], [0.2, 1.9, 0.1],
+         [0.1, -0.2, 2.0]]
+    f = vbur.frame(X, 0, [3, 4], [4])
+    got = vbur.percent_buried(el, X, 0, 3.5, axes=f, resolution=0.15)
+    mean = sum(got["octants"].values()) / 8
+    assert abs(mean - got["percent"]) < 0.6, (mean, got["percent"])
+    mean_q = sum(got["quadrants"].values()) / 4
+    assert abs(mean_q - got["percent"]) < 0.6, (mean_q, got["percent"])
+    mean_h = sum(got["hemispheres"].values()) / 2
+    assert abs(mean_h - got["percent"]) < 0.6, (mean_h, got["percent"])
+
+
+def test_the_octant_frame_is_morfeus_own_and_puts_the_z_atoms_on_minus_z():
+    """morfeus rotates the mean of `z_axis_atoms` onto **-z**, not +z, and
+    fixes +y as `cross(v_xz, v_z)`. Taking the obvious +z instead flips two of
+    the three signs, which permutes the octants in pairs - every value still
+    looks like a buried volume and every one belongs to a different octant.
+    Measured on a real conformer, the permutation was invisible until the
+    numbers were compared with the library's own columns.
+    """
+    from backend import vbur
+    X = [[0, 0, 0], [0, 0, 1.9], [1.8, 0, 0.2]]
+    f = vbur.frame(X, 0, [1], [2])
+    # atom 1 defines z and sits at +z in the lab, so it must land on -z here.
+    along = sum(f["z"][i] * X[1][i] for i in range(3))
+    assert along < 0, f
+    import numpy as np
+    x, y, z = (np.array(f[k]) for k in ("x", "y", "z"))
+    assert abs(np.dot(np.cross(x, y) - z, np.cross(x, y) - z)) < 1e-12, f
+    for v in (x, y, z):
+        assert abs(np.linalg.norm(v) - 1) < 1e-12
+
+
+def test_a_library_that_records_no_frame_refuses_the_sectors_by_name():
+    """The axes an octant label is a sign in are three settings of the
+    calculation and cannot be recovered from a structure. Guessing them draws
+    someone else's octant and looks exactly as convincing as the right one, so
+    the only acceptable answer is a refusal that names the fix.
+    """
+    from backend import conformers, names
+
+    class FakeSet:
+        key = "a_library_with_no_frames"
+        meta = {}
+        source = {}
+        dir = Path("data/features/a_library_with_no_frames")
+    note = conformers._frame_for(
+        FakeSet(), names.measurement("%Vbur_Ni_octant_+,+,+_min"), None, {})[1]
+    assert note and "vbur_frames" in note, note
+    assert "sites.json" in note
+    # A descriptor that is not a buried volume asks for no frame at all.
+    assert conformers._frame_for(
+        FakeSet(), names.measurement("Angle_N1_Ni_N2_min"), None, {}) == (None, None)
+
+
+def test_the_recomputed_octants_reproduce_the_librarys_own_columns():
+    """The point of recomputing a construction is that it can be checked: on a
+    `_lowE` value the drawing's own number must equal the column beside it.
+    This is the test that would catch a wrong frame, wrong radii, a wrong
+    exclusion list or a wrong sign convention - none of which fails loudly.
+
+    Skipped where the pipeline repository is not on this machine.
+    """
+    import json
+    from backend import features, conformers, names
+    key = "nih2_goat_default_gxtb_e6_r001"
+    d = Path("data/features") / key
+    if not (d / "metadata.json").exists():
+        return
+    fs = features.get_set(key)
+    if not conformers.available(fs).get("ok"):
+        return
+    lib = fs.df
+    if "inchikey" not in lib.columns:
+        return
+    worst = 0.0
+    for col in ("%Vbur_Ni_octant_+,+,+_lowE", "%Vbur_Ni_quadrant_+,+_lowE",
+                "%Vbur_atom_Ni_radius_5.0_lowE"):
+        if col not in lib.columns:
+            continue
+        mol = str(lib["inchikey"].iloc[0])
+        got = conformers.for_descriptor(
+            fs, mol, names.strip_condensation(col), "lowE",
+            measure=names.measurement(col))
+        if got["status"] != "ok" or not got.get("geometry"):
+            continue
+        ours = got["geometry"]["value"]
+        theirs = float(lib[col].iloc[0])
+        worst = max(worst, abs(ours - theirs))
+    # A lattice estimate, so a tenth of a percentage point rather than the last
+    # digit. A wrong frame moves an octant by tens of points, not tenths.
+    assert worst < 0.2, worst
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

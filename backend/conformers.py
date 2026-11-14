@@ -33,7 +33,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import fukui as _fukui
-from . import names, sites
+from . import names, sites, vbur
 
 BLOCK = "conformers"
 
@@ -85,6 +85,40 @@ def source(fs) -> tuple[dict | None, str | None]:
             out.update(cfg)
             return out, f"{label} {BLOCK}"
     return None, None
+
+
+# The key of the octant/quadrant frames block, read the same way as the
+# conformer block: the installation's overlay first, then the library's own
+# metadata. A connected library usually lives in a folder this project must
+# not write into, so an overlay is the only place a correction can go.
+FRAMES = "vbur_frames"
+
+
+def frames(fs) -> dict:
+    """The buried-volume frames this library declares, keyed by column label.
+
+    `{}` when it declares none - which is the usual case and not a fault. A
+    frame is three choices made by the calculation; a library that does not
+    record them simply cannot have its octants drawn, and the panel says so
+    rather than picking axes that look plausible.
+    """
+    import json
+    for block in (_overlay(fs), fs.meta or {}):
+        got = (block or {}).get(FRAMES)
+        if got:
+            return dict(got)
+    return {}
+
+
+def _overlay(fs) -> dict:
+    import json
+    path = sites.overlay_path(fs)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                # noqa: BLE001
+        return {}
 
 
 def missing_source_note(library: str, from_pipeline: bool = False) -> str:
@@ -329,8 +363,80 @@ def for_descriptor(fs, key_value: str, column: str,
             "This library's numbering table does not say which atom is "
             + ", ".join(missing) + ", so "
             + ("it is" if len(missing) == 1 else "they are") + " not marked.")
-    out["geometry"] = _construction(out["xyz"], measure, marks)
+    frame, frame_note = _frame_for(fs, measure, row, cfg)
+    out["vbur_frame_note"] = frame_note
+    out["geometry"] = _construction(out["xyz"], measure, marks, frame)
     return out
+
+
+def _frame_for(fs, measure: dict | None, row, cfg: dict
+               ) -> tuple[dict | None, str | None]:
+    """The buried-volume frame for this descriptor, with its atoms resolved.
+
+    Only for the buried-volume kinds: every other descriptor is drawn on atoms
+    alone and a frame would be scaffolding around nothing.
+
+    A sector column names its frame (`%Vbur_**Ni**_octant_...`); a plain
+    `%Vbur_atom_Ni_radius_3.5` names none, so a frame centred on the same atom
+    is used for its axes - the axes are a property of the molecule and not of
+    the radius. Its radius and exclusions are NOT taken from the frame: those
+    two columns were computed by different calls, and on a real conformer the
+    difference is 36.8% against 33.1% because the frame excludes the hydrides.
+    """
+    kind = (measure or {}).get("kind")
+    if kind not in ("sphere",) and kind not in names.SECTOR_KINDS:
+        return None, None
+    declared = frames(fs)
+    site = ((measure or {}).get("sites") or [None])[0]
+    if not declared:
+        return None, (
+            f"'{fs.key}' does not record the axes its buried-volume sectors "
+            f"are signs in, so the sphere is drawn and its hemispheres, "
+            f"quadrants and octants are not. They are three settings of the "
+            f"calculation - the centre, the z direction and the atom fixing "
+            f"the xz plane - and nothing in a structure or a column name says "
+            f"what they were. Add a `vbur_frames` block to "
+            f"data/features/{fs.key}/sites.json, or re-connect the library "
+            f"from its pipeline spec, which declares them.")
+    want = (measure or {}).get("frame")
+    cfgf = declared.get(want) if want else None
+    if cfgf is None:
+        hits = [v for v in declared.values() if v.get("centre") == site]
+        cfgf = hits[0] if len(hits) == 1 else None
+    if cfgf is None:
+        return None, (
+            f"'{fs.key}' declares the buried-volume frames "
+            f"{sorted(declared)} and none of them is "
+            + (f"'{want}'" if want else f"centred on {site}")
+            + ", so the sectors are not drawn. Taking another frame would "
+              "label the picture with someone else's axes.")
+    atoms = ([cfgf.get("centre")] + list(cfgf.get("z_axis_atoms") or [])
+             + list(cfgf.get("xz_plane_atoms") or [])
+             + list(cfgf.get("exclude") or []))
+    missing = [a for a in atoms if a not in getattr(row, "index", [])
+               or pd.isna(row.get(a))]
+    if missing:
+        return None, (
+            "This library's numbering table does not say which atom is "
+            + ", ".join(sorted(set(str(m) for m in missing)))
+            + ", so the frame its octant labels are signs in cannot be placed "
+              "on this conformer.")
+    base = int(cfg["atom_index_base"])
+    at = lambda label: int(row[label]) - base
+    return {
+        "label": want or cfgf.get("centre"),
+        "centre": at(cfgf["centre"]),
+        "z_axis_atoms": [at(a) for a in cfgf["z_axis_atoms"]],
+        "xz_plane_atoms": [at(a) for a in cfgf["xz_plane_atoms"]],
+        "exclude": [at(a) for a in (cfgf.get("exclude") or [])],
+        "radius": float(cfgf.get("radius") or 0) or None,
+        "include_hs": bool(cfgf.get("include_hs", True)),
+        "source": cfgf.get("source"),
+        "atom_labels": {"centre": cfgf["centre"],
+                        "z_axis_atoms": list(cfgf["z_axis_atoms"]),
+                        "xz_plane_atoms": list(cfgf["xz_plane_atoms"]),
+                        "exclude": list(cfgf.get("exclude") or [])},
+    }, None
 
 
 # --------------------------------------------------------------------------- #
@@ -368,7 +474,7 @@ def _cross(a, b):
             a[0] * b[1] - a[1] * b[0]]
 
 
-def _construction(xyz, measure, marks) -> dict | None:
+def _construction(xyz, measure, marks, frame=None) -> dict | None:
     """What to draw, and the value the geometry itself gives.
 
     The value is recomputed from the coordinates rather than taken from the
@@ -401,12 +507,8 @@ def _construction(xyz, measure, marks) -> dict | None:
 
     if kind == "pyramid":
         return _pyramid(xyz, idx[0], labels[0], (measure or {}).get("name", ""))
-    if kind == "sphere":
-        return {"kind": "sphere", "atoms": idx, "labels": labels,
-                "radius": (measure or {}).get("radius"),
-                "value": (measure or {}).get("radius"), "unit": "\u00c5",
-                "text": (f"a sphere of radius "
-                         f"{(measure or {}).get('radius')} \u00c5 on {labels[0]}")}
+    if kind == "sphere" or kind in names.SECTOR_KINDS:
+        return _buried(xyz, measure, idx, labels, frame)
     if kind in ("distance", "axis"):
         d = _norm(_sub(p[1], p[0]))
         if kind == "axis":
@@ -745,8 +847,7 @@ def _library_stems(fs) -> set[str]:
     except Exception:                                # noqa: BLE001
         return out
     for c in cols:
-        ax = _names.axes(str(c))
-        out.add(str(c).rsplit("_", 1)[0] if ax["condensation"] else str(c))
+        out.add(_names.strip_condensation(str(c)))
     return out
 
 
@@ -951,6 +1052,134 @@ def _neighbours(els, co, centre: int) -> list[int]:
         d = _norm(_sub(co[centre], co[j]))
         if 0.1 < d <= BOND_SCALE * (rcov(els[centre]) + rcov(els[j])):
             out.append(j)
+    return out
+
+
+# How the sector names in a column map onto what is drawn. One table, so a
+# column name and a highlighted wedge cannot come to mean different things.
+SECTOR_SETS = {"hemisphere": vbur.HEMISPHERE_SIGNS,
+               "quadrant": vbur.QUADRANT_SIGNS,
+               "octant": vbur.OCTANT_SIGNS}
+
+
+def _elements(xyz: str) -> list[str]:
+    lines = str(xyz).splitlines()
+    try:
+        n = int(lines[0].split()[0])
+    except (IndexError, ValueError):
+        return []
+    out = []
+    for line in lines[2:2 + n]:
+        f = line.split()
+        if len(f) < 4:
+            return []
+        out.append(f[0])
+    return out
+
+
+def _occupancy_note(frame) -> str:
+    """What the drawn spheres are. The exclusions are named because an atom
+    left out of the volume is drawn nowhere, and a reader looking at a hydride
+    that is not there would read it as a drawing fault rather than as the
+    calculation's own setting."""
+    head = (f"van der Waals spheres at Bondi radii scaled by "
+            f"{vbur.RADII_SCALE}, which is what the calculation used. The "
+            f"centre atom is always left out of the volume")
+    excl = ((frame or {}).get("atom_labels") or {}).get("exclude") or []
+    if not excl:
+        return head + "."
+    return head + f", and this frame also excludes {', '.join(str(x) for x in excl)}."
+
+
+def _buried(xyz, measure, idx, labels, frame) -> dict | None:
+    """A buried-volume sphere, what fills it, and - with a frame - its sectors.
+
+    The percentage is recomputed from the coordinates on screen, as every other
+    construction here is, and that is what makes the picture checkable: on a
+    `_lowE`, `_min` or `_max` it must agree with the column beside it. Verified
+    against both morfeus and the library's own columns to under 0.1 percentage
+    points on real conformers.
+
+    The sphere is drawn whether or not a frame is known; only the sectors need
+    one. So a library that records no frame loses the octant wedges and keeps
+    everything else, which is the right way round.
+    """
+    kind = (measure or {}).get("kind")
+    sector = kind in names.SECTOR_KINDS
+    radius = (measure or {}).get("radius")
+    exclude, include_hs = (), True
+    if sector:
+        # A sector column carries no radius of its own: the sphere is the one
+        # the frame was computed on, hydrides excluded and all.
+        if not frame or not frame.get("radius"):
+            return None
+        radius, exclude = frame["radius"], frame.get("exclude") or ()
+        include_hs = frame.get("include_hs", True)
+    if not radius:
+        return None
+    el = _elements(xyz)
+    pts = _coords(xyz)
+    if not el or len(el) != len(pts):
+        return None
+    centre = idx[0]
+    axes = None
+    if frame:
+        axes = vbur.frame(pts, frame["centre"], frame["z_axis_atoms"],
+                          frame["xz_plane_atoms"])
+    buried = vbur.percent_buried(el, pts, centre, radius, exclude=exclude,
+                                 include_hs=include_hs, axes=axes)
+    signs = vbur.normalise_signs((measure or {}).get("signs") or "") or None
+    value = buried["percent"]
+    if sector and signs:
+        table = {"hemisphere": buried["hemispheres"],
+                 "quadrant": buried["quadrants"],
+                 "octant": buried["octants"]}[kind]
+        value = (table or {}).get(signs)
+    occupied = vbur.occupancy(el, pts, centre, radius, exclude, include_hs)
+    out = {
+        "kind": kind, "atoms": idx, "labels": labels, "radius": float(radius),
+        "value": value, "unit": "%",
+        "signs": signs,
+        "sector_signs": SECTOR_SETS.get(kind),
+        "sphere_radius": float(radius),
+        "buried": buried,
+        "occupancy": {
+            "atoms": [{"index": a["index"], "element": a["element"],
+                       "radius": a["radius"]} for a in occupied],
+            "excluded": [int(i) for i in exclude],
+            "include_hs": bool(include_hs),
+            "centre": centre,
+            "note": _occupancy_note(frame),
+        },
+    }
+    if frame and axes:
+        out["frame"] = dict(axes)
+        out["frame"].update({
+            "label": frame.get("label"),
+            "centre": frame["centre"],
+            "z_axis_atoms": list(frame["z_axis_atoms"]),
+            "xz_plane_atoms": list(frame["xz_plane_atoms"]),
+            "atom_labels": frame.get("atom_labels"),
+            "source": frame.get("source"),
+            "note": (
+                "The z axis points AWAY from the atoms that define it: the "
+                "calculation puts their mean on -z (morfeus' own convention), "
+                "and the signs in the column name are signs in this frame. "
+                "+y is cross(xz-plane atom, z-axis atom), +x completes it."),
+        })
+    name = labels[0] if labels else "the centre"
+    if sector:
+        out["text"] = (f"the {signs} {kind} of a {radius} \u00c5 sphere on "
+                       f"{name}: {value:.1f}% buried"
+                       if value is not None else
+                       f"the {signs} {kind} of a {radius} \u00c5 sphere on {name}")
+        out["label"] = f"{kind} {signs} {value:.1f}%" if value is not None else kind
+    else:
+        out["text"] = (f"a sphere of radius {radius} \u00c5 on {name}, "
+                       f"{value:.1f}% of it buried"
+                       if value is not None else
+                       f"a sphere of radius {radius} \u00c5 on {name}")
+        out["label"] = f"%Vbur {value:.1f}%" if value is not None else name
     return out
 
 

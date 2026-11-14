@@ -13,11 +13,11 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (alternatives, cache, chem, conformers, depict, descriptor_map, export, features, featurestore, ingest,
+from . import (alternatives, cache, chem, conformers, depict, descriptor_map, descriptor_spread, export, features, featurestore, ingest,
                catalogue, collinearity, interactive, modeling, pipeline, plots,
                prefilter, runtime, schematics,
                sessions, store, thermo, validity, workflows,
-               identity, orca_pipeline, remote_libraries, ord_import)
+               identity, names, orca_pipeline, remote_libraries, ord_import)
 from .paths import FRONTEND_DIR, RUNS_DIR
 from .provenance import to_jsonable, utc_now
 
@@ -702,6 +702,47 @@ def feature_structures(key: str):
     return ok(conformers.available(features.get_set(key)))
 
 
+@app.get("/api/features/{key}/spread")
+def feature_spread(key: str, session_id: str | None = None):
+    """Between-molecule against within-molecule spread, for every descriptor.
+
+    The triage question before a run: does this descriptor separate MY molecules
+    by more than its own conformers scatter? `session_id` restricts it to the
+    dataset's molecules, which is the only form of the question worth asking -
+    a spread measured over a 1,000-molecule library says nothing about whether a
+    descriptor separates the 17 ligands in front of you.
+    See `descriptor_spread`."""
+    fs = features.get_set(key)
+    mols = _clean(session_id)["ligands"] if session_id else None
+    res = descriptor_spread.for_set(fs, mols)
+    if res.get("ok"):
+        res["summary"] = descriptor_spread.summary(res)
+    return ok(res)
+
+
+@app.get("/api/features/{key}/spread-plot")
+def feature_spread_plot(key: str, name: str, condensation: str | None = None,
+                        session_id: str | None = None):
+    """One descriptor's conformer strips, molecule by molecule.
+
+    The condensation decides which within-molecule spread the verdict beside the
+    plot is judged against, so it has to arrive. It may be a suffix on `name` -
+    how a model's column is written - or the explicit `condensation`, which is
+    how the Descriptors step asks: there the names come from the per-conformer
+    table and carry no suffix at all, and a stem on its own has no verdict."""
+    fs = features.get_set(key)
+    mols = _clean(session_id)["ligands"] if session_id else None
+    col = str(name).split("::")[-1]
+    stem = names.strip_condensation(col)
+    cond = condensation or names.axes(col)["condensation"]
+    detail = descriptor_spread.per_molecule(fs, stem, mols, condensation=cond)
+    if not detail.get("ok"):
+        return ok(detail)
+    res = descriptor_spread.for_set(fs, mols, columns=[stem])
+    prof = descriptor_spread.profile((res.get("records") or {}).get(stem), cond)
+    return ok(interactive.conformer_spread(detail, prof))
+
+
 @app.post("/api/features/{key}/structures/scan")
 def feature_structures_scan(key: str, body: dict):
     """Look in a folder for the tables that locate this database's geometries.
@@ -1315,6 +1356,51 @@ def run_descriptor(run_id: str, name: str):
         RUNS_DIR / _safe_id("run", run_id), name))
 
 
+@app.get("/api/runs/{run_id}/descriptor-spread")
+def run_descriptor_spread(run_id: str, name: str, plot: bool = True):
+    """How much of this descriptor's variation across the run's molecules is
+    real, and how much is which conformer the search happened to find.
+
+    The model card's companion to the distribution plot. The distribution shows
+    where each molecule sits along the descriptor; this shows how far that
+    molecule's own conformers would have moved it. Restricted to the molecules
+    of the run, because that is the set the coefficient was fitted on.
+    See `descriptor_spread`."""
+    run_dir = RUNS_DIR / _safe_id("run", run_id)
+    lib = descriptor_spread._library_of(name)
+    if lib is None:
+        return ok({"ok": False, "descriptor": name, "reason": (
+            "This is not a descriptor-database column - a column read off your "
+            "own file, a one-hot level or a fingerprint bit has no conformer "
+            "ensemble behind it, so there is no within-molecule spread to "
+            "compare with.")})
+    X = pd.read_csv(run_dir / "artifacts" / "descriptor_matrix.csv",
+                    encoding="utf-8")
+    mols = [str(x) for x in X["ligand_smiles"].dropna().unique()] \
+        if "ligand_smiles" in X.columns else None
+    fs = features.get_set(lib)
+    col = str(name).split("::")[-1]
+    stem = names.strip_condensation(col)
+    cond = names.axes(col)["condensation"]
+    res = descriptor_spread.for_set(fs, mols, columns=[stem])
+    if not res.get("ok"):
+        return ok({"ok": False, "descriptor": name, "library": lib,
+                   "reason": res.get("reason")})
+    prof = descriptor_spread.profile((res.get("records") or {}).get(stem), cond)
+    out = {"ok": True, "descriptor": name, "library": lib,
+           "profile": prof, "restricted": res.get("restricted"),
+           "n_molecules": res.get("n_molecules"),
+           "n_conformers": res.get("n_conformers"),
+           "thresholds": {"resolved": descriptor_spread.RESOLVED,
+                          "marginal": descriptor_spread.MARGINAL}}
+    if plot:
+        detail = descriptor_spread.per_molecule(fs, stem, mols,
+                                                condensation=cond)
+        out["plot"] = (interactive.conformer_spread(detail, prof)
+                       if detail.get("ok") else detail)
+    return ok(out)
+
+
 @app.get("/api/runs/{run_id}/descriptor-map")
 def run_descriptor_map(run_id: str, name: str, candidate_id: str | None = None):
     """One descriptor drawn: a schematic of the quantity, the molecules' common
@@ -1352,9 +1438,7 @@ def run_conformer(run_id: str, name: str, smiles: str):
         return ok({"status": "not_found", "reason": (
             f"'{lib}' has no row for this structure, so its conformers cannot "
             f"be located.")})
-    stem = col
-    if ax["condensation"]:
-        stem = col.rsplit("_", 1)[0]
+    stem = _names.strip_condensation(col)
     # `axes` knows one site; the drawing needs every atom the quantity is
     # measured on, which is what `measurement` parses.
     measure = _names.measurement(col)

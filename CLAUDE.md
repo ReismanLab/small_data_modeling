@@ -661,6 +661,75 @@ tells a twist from its mirror image - so it is printed with its sign and the
 IUPAC convention it is measured under. The regression test reflects a molecule
 and asserts the angle does not move while the dihedral flips.
 
+**The buried-volume sphere can be filled in, and its sectors drawn**
+(`backend/vbur.py`, the "Buried volume" controls on the 3D panel). Three things
+that look like one and are not:
+
+- **The sphere** stays a wireframe - a solid 5 Å ball hides the molecule it is
+  measured on.
+- **The hard surface** is what the number counts: the van der Waals spheres of
+  the atoms reaching into it, **clipped at the sphere**. Not clipped it is a
+  blob of whole molecule - at 3 Å on a donor atom 29 of 36 atoms qualify - and
+  the picture then shows which atoms are near rather than what is buried. The
+  clip is per triangle of a 16×32 tessellation, one winding only: duplicating
+  a lit opaque triangle for the second winding puts two coincident surfaces in
+  the depth buffer and the ball comes out speckled black.
+- **The sectors** are the hemispheres, quadrants and octants. They nest, and
+  the drawing follows: an octant column switched to quadrants fills in the
+  quadrant that octant lies in, which is exactly the N1/N2 hemisphere rule.
+  Only the named sector is filled; the other seven are numbered only when the
+  partition was asked for, since eight label boxes over one molecule is
+  unreadable.
+
+**The axis frame is not recoverable and is therefore declared, never guessed**
+(`vbur_frames` in the library's metadata, written by `orca_pipeline.vbur_frames`
+from the spec's `descriptors.orca.xyz.quadrants`). A frame is three settings of
+the calculation - the centre, the z direction, the atom fixing the xz plane -
+and nothing in a structure or a column name says what they were. A library
+without one keeps the sphere and the hard surface, and the three sector buttons
+are disabled with the reason and the fix. **A wrong frame does not look wrong**:
+it permutes the octants in pairs, and every value still reads as a buried
+volume.
+
+**It is morfeus' frame, followed exactly, and the sign of z is the trap.**
+morfeus rotates the mean of `z_axis_atoms` onto **-z**, not +z, and fixes +y as
+`cross(v_xz, v_z)`. Taking the obvious +z flips two of the three signs. The
+percentages are recomputed on a 0.1 Å lattice (Bondi radii × 1.17, the centre
+always excluded, hydrides excluded where the frame says so), so they agree with
+morfeus and with the library's own columns to **under 0.1 percentage points** -
+verified on real conformers for all eight octants, all four quadrants and the
+total. A sector is a percentage of its own eighth, so the eight octants
+**average** to the total and never sum to it.
+
+**The frame's exclusions belong to the frame, not to every %Vbur column.**
+`%Vbur_atom_Ni_radius_5.0` and `%Vbur_Ni_octant_*` were written by different
+calls: measured on one conformer, 36.8% against 33.1%, the difference being the
+two hydrides the quadrant frame excludes. A plain sphere therefore borrows the
+frame's *axes* - which are a property of the molecule - and never its radius or
+its exclusions.
+
+**A connected numbering table can be older than the descriptor table it
+belongs to, and nothing said so** - which is how the frame check found it.
+Five of the installed `nih2_*_gxtb` libraries held the `20261109` numbering
+against `20261110` descriptors, so for every molecule whose N1/N2 the
+`20261110` hemisphere pass swapped, the marked site atoms and the drawn
+octants were the other nitrogen's. Measured on `BCXWBFWXWGPUJW`: the eight
+octants came back as a clean permutation of the column, out by up to **34.7
+percentage points**, while two other molecules agreed to 0.05. Re-connecting
+each library from its pipeline spec fixed all five (worst disagreement now
+0.086 points), and `nih2_goat_nif1_ewin6` was re-connected as well - its
+overlay named a `20261112` numbering table that **does not exist**, so its 3D
+view was refusing outright. The `20261112` run wrote no numbering table of its
+own; that the `20261110` one still describes its descriptors was checked the
+same way (32 octants over 4 molecules, worst 0.097) rather than assumed.
+
+**The octant check is the only thing that catches this**, and that is the
+general point: a stale numbering table changes WHICH atom a label names
+without changing one column name, one count or one file date that the
+interface shows. `LNiH2_library_002` is deliberately left on its `20260923`
+table - its numbering is not stale, and re-connecting it would move it to a
+different library version (`20261111`), which is a decision and not a repair.
+
 **Sterimol is the exception and the discrepancy is expected.** L, B1 and B5 have
 directions that no table carries, so `sterimol.py` recomputes the whole
 construction: the substituent is what stays attached to the second atom once
@@ -730,6 +799,76 @@ the first line), so a glob for `*.molden` finds nothing even when the flag
 works; and `--molden [THRESHOLD]` takes an optional energy threshold on
 virtual-orbital printing, default 2 Eh, which is the dial on the file size the
 ~1 GB per library estimate was made without.
+
+**A descriptor's variation across molecules is compared with its variation
+across one molecule's conformers** (`descriptor_spread.py`,
+`GET /api/features/{key}/spread|spread-plot`, `GET /api/runs/{id}/descriptor-spread`,
+the "Conformer spread" panel on the Descriptors step and a third tab on the
+descriptor view). A condensed value is one number standing in for an ensemble;
+the ICC `s2_between / (s2_between + s2_within)` says how much of it is the
+molecule. Bands: resolved >= 0.8, marginal, conformer-dominated < 0.5. **It is a
+flag and never a filter** - a flagged descriptor that still passes the
+permutation test is a finding.
+
+- **It discriminates, which is the only reason to show it.** On
+  `nih2_goat_default_gxtb_e6_r001` (113 molecules, 3,958 conformers, 241
+  descriptors): 111 resolved, 95 marginal, 27 conformer-dominated. The bottom is
+  chemically coherent - the hydride-site Fukui indices and the backbone
+  dihedrals, i.e. the floppy coordinates.
+- **Restricting to the dataset's molecules changes the answer completely, and
+  that is the question worth asking.** The same library over the 21 ligands of
+  one real session: **109 of 241 conformer-dominated against 27 over all 113**.
+  Those ligands are more alike than the library is, so the between-molecule
+  spread collapses while the conformer spread does not. A spread measured over
+  the whole library says nothing about whether a descriptor separates the
+  ligands in front of you, so `session_id` / the run's molecules are passed
+  everywhere.
+- **The within-spread is weighted per condensation and getting it backwards
+  inverts verdicts.** A `_Boltz` never saw the unpopulated conformers, so it is
+  judged against the Boltzmann-weighted spread; a `_min`/`_max` is reached in
+  exactly such a conformer, so it is judged unweighted. Measured:
+  `Dihed_N1_C1_C2_N2` 4.71 unweighted against 3.29 weighted. `BASIS` holds the
+  pairing and the one-line reason, which the interface prints rather than
+  restating.
+- **The weighted variance uses reliability weights and an effective-count
+  guard.** `1 - sum(w^2)` rather than `(n-1)/n`, or the weighted spread is
+  systematically the smaller for no reason but the estimator; and a molecule
+  whose weight sits on one conformer (`n_eff = 1/sum(w^2)` below
+  `MIN_EFFECTIVE`) contributes none, since averaging its ~0 variance in reports
+  every `_Boltz` as better resolved than it is.
+- **A library is judged only on the condensations it ships**
+  (`shipped_condensations`, read off the column names). Scoring every
+  computable condensation put `dipole_z_Ni-N2-N1` top of the worst list on the
+  strength of an `_avg` column that library does not have - and the three BUNNY
+  sets disagree with each other about which they carry.
+- **A `_min`/`_max` of pure noise still varies between molecules**, because the
+  extreme over n draws is itself a random variable - measured in the test at
+  7.5 against 1.7 for the mean. So the verdict is the ratio and never the
+  numerator. Separately, the conformer *range* correlates with the conformer
+  *count* (r = 0.43 for `SASA`), so a `_min` partly reports how hard the search
+  tried; flagged above `RANGE_VS_N_FLAG` as `search_size_note`.
+- **The worst list is stems, and a stem has no verdict.** The per-conformer
+  table holds un-suffixed names, so `summary()["worst"]` carries the worst
+  condensation beside each stem and the plot route takes `condensation`
+  explicitly. Without it the panel answered "this column carries no
+  condensation suffix" about the descriptor it had just ranked worst.
+- **The swap table carries the band** (`alternatives._annotate_spread`), which
+  is the column that decides a swap: on a real model `fzero_mulliken_C2_max`
+  correlates with the chosen `fzero_mulliken_C2_boltz` at **r = 0.98** and sits
+  at **ICC 0.79 against 0.87** - interchangeable by correlation, not
+  interchangeable in fact. It mutates in place and never raises, because most
+  databases ship no per-conformer table and "unavailable" is the ordinary case.
+- **Refuses, with the cause and the fix.** Fewer than `MIN_MOLECULES` (5)
+  molecules or fewer than `MIN_MULTI_CONFORMER` (3) with a second conformer:
+  invariant 7's argument moved onto the descriptor. No per-conformer table (the
+  three BUNNY sets, every MolSSI download): says so and names the `extract`
+  re-run. None of the dataset's molecules in the database: names the Coverage
+  panel. A one-hot level, a fingerprint bit or a file column: no ensemble
+  behind it, and `_library_of` refuses to guess a library out of the prefix.
+- **`names.strip_condensation` is public and is the only way to do it.**
+  `conformers._library_stems` and `main.run_conformer` each had
+  `rsplit("_", 1)` written out by hand, which leaves `..._low` for BUNNY's
+  `_low_E` spelling and silently joins to nothing.
 
 **A descriptor can also be drawn, and the site it is measured on cannot be
 inferred** (`sites.py`, `schematics.py`, `descriptor_map.py`,

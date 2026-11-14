@@ -411,6 +411,7 @@ def for_model(run_id: str, candidate_id: str,
                                 min_r, max_candidates, descriptor)
     out["descriptors"] = per_descriptor
     out["n_candidates_total"] = sum(len(d["candidates"]) for d in per_descriptor)
+    _annotate_spread(run_id, per_descriptor)
 
     if not score or not out["n_candidates_total"]:
         if not out["n_candidates_total"]:
@@ -478,3 +479,38 @@ def for_model(run_id: str, candidate_id: str,
         f"re-run as a model in its own right and judged on the hold-out and the "
         f"permutation test.")
     return out
+
+
+def _annotate_spread(run_id: str, per_descriptor: list[dict]) -> None:
+    """Mark each descriptor and each alternative with its conformer-spread band.
+
+    This is the column that decides a swap. Two descriptors correlated at 0.97
+    are, by the correlation alone, interchangeable readings of one property -
+    but if one is condensed from an ensemble whose conformers scatter further
+    than the molecules do and the other is not, they are not interchangeable at
+    all, and the cross-validated delta between them is a difference between a
+    measurement and a coin. The band is shown beside |r| for exactly that
+    reason.
+
+    Mutates in place and never raises: most descriptor databases ship condensed
+    values with no per-conformer table behind them, so "unavailable" is the
+    ordinary case rather than a failure, and the alternatives table must not
+    depend on a library having geometries connected.
+    """
+    from . import descriptor_spread as spread
+    from .paths import RUNS_DIR
+    names_wanted: list[str] = []
+    for d in per_descriptor:
+        names_wanted.append(d["descriptor"])
+        names_wanted.extend(c["descriptor"] for c in d["candidates"])
+    if not names_wanted:
+        return
+    try:
+        mols = spread.molecules_of_run(RUNS_DIR / run_id)
+        flags = spread.flags_for(sorted(set(names_wanted)), mols)
+    except Exception:                                    # noqa: BLE001
+        return
+    for d in per_descriptor:
+        d["spread"] = flags.get(d["descriptor"])
+        for c in d["candidates"]:
+            c["spread"] = flags.get(c["descriptor"])
