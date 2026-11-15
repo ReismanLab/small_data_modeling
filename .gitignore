@@ -65,3 +65,7 @@ data/features/_removed/
 
 # The list of connected descriptor pipelines is absolute paths on one machine.
 data/pipelines.json
+
+# cluster sync jobs: logs and job records, one folder each, and the settings
+# remembered per library (paths on one machine)
+data/cluster_sync/

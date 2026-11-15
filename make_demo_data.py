@@ -97,6 +97,19 @@ def metadata(name: str, label: str, note: str) -> dict:
     }
 
 
+def demo_seed(key: str) -> int:
+    """A seed for one demo library, the same in every Python process.
+
+    It was `abs(hash(key)) % 2**31`. Python randomises string hashes per process
+    (PYTHONHASHSEED), so every fresh install generated different synthetic
+    descriptors, and the self-test's CV R2 - documented as "0.7794, the same
+    number every time" - came out 0.3561 in one clean checkout and 0.8332 in
+    another of the same commit. CRC32 of the name is fixed by the bytes.
+    """
+    import zlib
+    return zlib.crc32(key.encode("utf-8"))
+
+
 def main() -> None:
     rng = np.random.default_rng(7)
     smis = ligands(60)
@@ -108,7 +121,7 @@ def main() -> None:
     for key, label, shift, scale in specs:
         d = FEAT / key
         d.mkdir(parents=True, exist_ok=True)
-        df = descriptors(smis, np.random.default_rng(abs(hash(key)) % 2**31), shift, scale)
+        df = descriptors(smis, np.random.default_rng(demo_seed(key)), shift, scale)
         # leave 6 ligands out of the second database, to exercise coverage warnings
         if key == "freeligand_demo":
             df = df.iloc[:-6].reset_index(drop=True)

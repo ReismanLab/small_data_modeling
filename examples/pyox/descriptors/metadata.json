@@ -1,0 +1,138 @@
+{
+  "name": "pyox_example",
+  "label": "PyOx example (L-NiH2, 49 ligands)",
+  "version": "20261111",
+  "description": "The LNiH2_library_002 pyox library, 49 ligands. Re-extracted 2026-11-11 with every atom of the oxazoline and pyridine rings numbered and described: all 55 pairwise distances among the 11 ring atoms, their ring angles and torsions, per-atom buried volume/SASA/pyramidalisation, and ring-level shape, puckering and HOMA. This install had no metadata.json at all, so the app inferred one and offered every numeric column as a descriptor - including n_conformers and the DFT CPU-hour columns. They are excluded here.",
+  "ligand_column": "smiles_ligand",
+  "identity_kind": "smiles",
+  "exclude_columns": [
+    "all_conformers_completed",
+    "dft_cpu_hours",
+    "dft_frequency_cpu_hours",
+    "dft_nmr_cpu_hours",
+    "dft_optimization_cpu_hours",
+    "dft_oxidation_cpu_hours",
+    "dft_reduction_cpu_hours",
+    "dft_singlepoint_cpu_hours",
+    "inchi",
+    "inchi_folder",
+    "inchikey",
+    "inchikey_folder",
+    "ligand_class",
+    "ligand_type",
+    "n_conformer_folders",
+    "n_conformers",
+    "n_conformers_completed",
+    "numbering_backend",
+    "numbering_notes",
+    "numbering_status",
+    "smiles_noH",
+    "smiles"
+  ],
+  "descriptor_sites": {
+    "atoms": [
+      "H1",
+      "Ni",
+      "H2",
+      "N1",
+      "C1",
+      "C2",
+      "N2",
+      "PyC3",
+      "PyC4",
+      "PyC5",
+      "PyC6",
+      "OxC4",
+      "OxC5",
+      "OxO"
+    ],
+    "_note": "H1/H2 are the donor each hydride is trans to: H1 trans to N2, H2 trans to N1, decided per conformer from the H-Ni-N angles (desc_utils/trans.py). N1/N2 need no correction here: every ligand is pyox, so N1 is the aromatic nitrogen by the pyox_orient stage and the hemisphere pass skips the class by definition. THE RING LABELS USE EACH RING'S OWN NUMBERING AND THE CORE FOUR DO NOT: N1 is the pyridine N1 but C1 is its C2, and C2/N2 are the oxazoline's C2 and N3. That is why the ring carbons start at 3 and 4. The core names were fixed long before the rings were described and every saved model and run folder on disk reads them.",
+    "atom_map": {
+      "N1": {
+        "smarts": "[n;$(n1ccccc1)]",
+        "atom": 0,
+        "note": "The pyridine nitrogen. PyOx exception to the donor-atom convention: N1 is the aromatic nitrogen, N2 the aliphatic one."
+      },
+      "N2": {
+        "smarts": "[N;R;$([N]=C)]",
+        "atom": 0,
+        "note": "The oxazoline nitrogen."
+      },
+      "C1": {
+        "smarts": "[c;$(c(:n)-[#6]=[#7])]",
+        "atom": 0,
+        "note": "The pyridine carbon bonded to N1 and to the oxazoline carbon. C1 and C2 follow their nitrogens."
+      },
+      "C2": {
+        "smarts": "[#6;$([#6](=[#7])-c:n)]",
+        "atom": 0,
+        "note": "The oxazoline C=N carbon, bonded to N2."
+      },
+      "Ni": {
+        "smarts": "[Ni]",
+        "atom": 0,
+        "note": "The nickel of the L-Ni(H)2 complex the descriptors were computed on. The structure stored in this library is the free ligand, so it has no nickel atom to mark."
+      },
+      "H1": {
+        "smarts": "[NiH1]",
+        "atom": 0,
+        "note": "A hydride of the L-Ni(H)2 complex. The stored structure is the free ligand, so there is no hydride to mark."
+      },
+      "H2": {
+        "smarts": "[NiH1]",
+        "atom": 0,
+        "note": "The second hydride of the L-Ni(H)2 complex. The stored structure is the free ligand, so there is no hydride to mark."
+      },
+      "OxC4": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 4,
+        "note": "Oxazoline C4 - the stereocentre-bearing carbon. In the core labels the oxazoline's C2 is `C2` and its N3 is `N2`. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "OxC5": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 5,
+        "note": "Oxazoline C5, bonded to the ring oxygen. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "OxO": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 6,
+        "note": "Oxazoline O1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "PyC3": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 7,
+        "note": "Pyridine C3. The ring labels use the RING's own numbering, which the core four do not: N1 is the pyridine N1 but C1 is its C2, so the ring carbons start at 3. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "PyC4": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 8,
+        "note": "Pyridine C4, para to N1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "PyC5": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 9,
+        "note": "Pyridine C5. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      },
+      "PyC6": {
+        "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+        "atom": 10,
+        "note": "Pyridine C6, the other carbon bonded to N1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+      }
+    },
+    "_atom_map_note": "Which atom each descriptor site is, for this installation of the library. Read before the library's own metadata.json, because the library lives in a folder this project must not write into. Authored with `python descriptors.py sites NiH2_pyox --try ...` and checked against all 49 of its structures; the N1/N2 assignment follows the documented PyOx exception (N1 aromatic, N2 aliphatic) and C1/C2 follow their nitrogens. Confirm it against the calculation that produced the descriptors before reading a highlight as a fact."
+  },
+  "provenance": {
+    "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
+    "source": "/Users/julesschleinitz/Desktop/NN_modeling_test/pyox_v1",
+    "notes": "Re-extracted in full on 2026-11-11 (orca_descriptors_prod, spec specs/lnih2_l2_pyox.yaml): 349 conformers, 889 per-conformer columns, aggregated to 49 x 3298. The trans pass reported 0 of 349 swapped on the re-run, which is the idempotency control - the numbering was already in the trans convention. This SUPERSEDES the 2026-11-10 column exchange, which was not complete. That shortcut rested on every H1 descriptor having an H2 twin, so exchanging the paired columns would equal a real extraction. It holds for the geometric and charge families and FAILS for the sparse NBO lone-pair columns: the installed 20261021 table carried 72 genuinely unpaired H1 columns (lp3/lp4/lp5_H1 occupancy, energy, bond_index) with no H2 counterpart to swap with, because a lone pair of that rank is found on one hydride in some conformers and on the other in others, so the column set itself is asymmetric. Those kept the pre-trans assignment while every other H-site column was exchanged. Measured against this re-extraction: 47 of 2404 shared numeric columns differ, and every one of them is an lp5_H1 column. The same shortcut WAS sound for the g-xTB libraries, checked the same way - their only apparently-unpaired columns are Angle_H2_Ni_H1, which names both hydrides. New in this version: the oxazoline and pyridine ring atoms (PyC3-PyC6, OxC4, OxC5, OxO), numbered by a third SMARTS stage taken from the SAME pattern as the pyox orientation stage, verified on all 49 structures for element and closed ring walk. Ring geometry is described by `distances` rather than `bonds` because a bonds entry also builds a Sterimol vector and cutting a ring bond disconnects nothing. HOMA (Krygowski, J. Chem. Inf. Comput. Sci. 1993, 33, 70) is computed for the PYRIDINE ONLY: the oxazoline is saturated, where HOMA returns a confident large negative number against aromatic reference lengths. Measured here, pyridine HOMA runs 0.878-0.995 (median 0.993) and the oxazoline pucker 0.007-0.324 A. NICS is NOT in this library and cannot be added from these calculations: the probe is a ghost atom that must be present in the ORCA input, and the stored NMR covers only the 37 real atoms, as isotropic shift and anisotropy with no tensor. It needs a new NMR single point. Pre-change files are in orca_descriptors_prod/pre_trans_backup/ and the previous table remains alongside this one as 20261021_LNiH2_library_002_descriptors.csv.\n\n2026-11-12: exclude_columns and computation were restored from the superseded LNiH2_library_002 entry (now in data/features/_removed/). Rebuilding this metadata for the re-extraction had dropped seven bookkeeping exclusions, and `all_conformers_completed` was consequently being counted and offered as a descriptor; the count is 3288, not 3289. `computation.level_of_theory` is blank because the pipeline spec does not record it - metadata_problems flags that, which is better than a confident wrong provenance."
+  },
+  "computation": {
+    "method": "DFT",
+    "software": "ORCA",
+    "level_of_theory": "",
+    "geometry": "Conformers optimised; descriptors taken from optimization.xyz in each DATA/LNiH2_library_002/<molecule>/<conformer>/ folder.",
+    "conformer_protocol": "Condensed with min, max, lowE, boltz at 298.15 K, grouped on inchi.",
+    "descriptor_engine": "orca_descriptors (desc_utils) + morfeus + DescriPyTor"
+  },
+  "structure_column_note": "smiles_ligand was added to this copy of the table. The pipeline's own smiles and smiles_noH columns in the 20261111 table hold the species perceived from the Ni complex geometry (the dihydro tautomer, a different compound), and agree with the row's own InChIKey for 0 of 49 rows, so no ligand would ever match them. smiles_ligand is the free-ligand structure for the same InChIKey, taken from the 20261021 table of the same library and kept only where its recomputed InChIKey equals the row's own inchi column - 49 of 49."
+}

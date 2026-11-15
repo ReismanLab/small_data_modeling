@@ -280,7 +280,7 @@ criterion and the reported figures describe one set of fits. Be precise about th
 scope, because it is easy to expect more: **within one workflow the training rows
 are fixed, so SST and n are fixed, so RMSE and R2 are both monotone in SSE and
 rank candidates identically** — verified over 25 candidates on 40 rows, and
-selftest reproduces 0.7794 unchanged. It does not change which descriptors are
+selftest reproduces its own score unchanged (0.7794 when this was written; 0.802 since the demo seed was fixed - see below). It does not change which descriptors are
 selected or which swaps are accepted inside a workflow. What it changes: the
 leaderboard *across* workflows, where different hold-outs mean different SST and
 n (measured: R2 and RMSE disagree on 18% of random pairs), and what the number
@@ -1996,6 +1996,18 @@ stated.** `plots.cobra_axis_values`: R²-like clipped to [0, 1]; errors and
 bootstrap spreads become 1 − value/(outcome range); the chance metrics become
 1 − value. So outward is better on every axis, which is the only property a radar
 is good for, and the raw values stay in the table beside it.
+
+**The self-test's number is 0.802, and it was not reproducible before.**
+`make_demo_data.py` seeded each synthetic library with `abs(hash(key))`, and
+Python randomises string hashes per process, so every fresh install generated
+different descriptors: two clean checkouts of one commit gave CV R² 0.3561 and
+0.8332, and the documented 0.7794 no longer reproduced anywhere. `demo_seed` is
+CRC32 of the library name. Measured in two clean checkouts under
+PYTHONHASHSEED 11 and 22: both 0.802, both selecting exactly the planted
+`buried_volume` and `homo`.
+`test_the_demo_descriptors_are_the_same_in_every_python_process` runs the draw
+under two hash seeds. A machine with demo data generated before the fix keeps
+its old numbers until `data/demo/` and `data/features/*_demo/` are regenerated.
 
 **The interface is served with `no-store` *and* an mtime-stamped URL.** Neither
 alone was enough: babel-standalone fetches `app.jsx` through a cache entry the

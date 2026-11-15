@@ -29,6 +29,25 @@ header.top {
 header.top h1 { font-size: 17px; margin: 0; font-weight: 650; }
 header.top .env { margin-left: auto; font-size: 12px; color: var(--muted); }
 
+/* Default / Expert. A segmented control rather than a checkbox, because both
+   are real places to be and neither is "off". */
+.mode-switch { display: inline-flex; flex-shrink: 0; border: 1px solid var(--line);
+               border-radius: 999px; overflow: hidden; }
+.mode-switch button { border: 0; background: var(--card); color: var(--muted);
+                      padding: 5px 14px; font-size: 13px; cursor: pointer; }
+.mode-switch button.on { background: var(--blue); color: #fff; }
+.mode-switch button + button { border-left: 1px solid var(--line); }
+
+/* A modal for the gaps window: fixed over the page, scrolls inside. */
+.modal-back { position: fixed; inset: 0; background: rgba(28, 37, 48, .35);
+              z-index: 50; display: flex; align-items: flex-start;
+              justify-content: center; padding: 6vh 16px; overflow: auto; }
+.modal { background: var(--card); border-radius: 10px; max-width: 860px;
+         width: 100%; padding: 22px 26px; box-shadow: 0 10px 40px rgba(0,0,0,.2); }
+.modal h2 { margin-top: 0; }
+pre.cmd { background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+          padding: 10px 12px; overflow-x: auto; font-size: 12.5px; }
+
 nav.steps { display: flex; gap: 6px; padding: 14px 26px 0; flex-wrap: wrap; }
 nav.steps button {
   border: 1px solid var(--line); background: var(--card); color: var(--muted);
@@ -271,7 +290,7 @@ dl.kv dd { margin: 0; }
   body { background: #fff; color: #000; font-size: 11px; }
   header.top { border: 0; padding: 0 0 6px; margin-bottom: 8px;
                border-bottom: 1px solid #000; }
-  header.top .env { display: none; }
+  header.top .env, .mode-switch { display: none; }
   main { max-width: none; padding: 0; margin: 0; }
 
   /* Cards are screen furniture: on paper they are just sections. */
@@ -319,3 +338,8 @@ dl.kv dd { margin: 0; }
   img, canvas { max-width: 100% !important; height: auto !important; }
   a { color: #000; text-decoration: none; }
 }
+
+/* Default mode's run summary: a two-column list of sentences, so its cells wrap
+   instead of taking the grid's one-line-with-ellipsis rule. */
+table.grid.summary td { white-space: normal; max-width: none; }
+table.grid.summary td:first-child { white-space: nowrap; color: var(--muted); width: 1%; }

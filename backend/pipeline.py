@@ -127,6 +127,10 @@ DEFAULT_SPEC = {
     # Carried so the run can be found again by what it was for rather than by its
     # id. Set from the session by main.start_run; a label, never an identifier.
     "project_name": "",
+    # "default" or "expert": which screen built this spec. Recorded, never read
+    # by the modelling, so a manifest says whether the settings were chosen or
+    # taken from `workflows.default_preset()`.
+    "interface_mode": None,
     "validate": True,
     "n_validated": 5,
     "n_permutations": 50,

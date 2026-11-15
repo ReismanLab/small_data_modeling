@@ -1377,7 +1377,103 @@ def catalog() -> dict:
             "metrics": [{"key": k, **{kk: vv for kk, vv in v.items()}}
                         for k, v in METRICS.items()],
             "metric_default": DEFAULT_METRIC,
-            "loo_max_molecules": int(LOO_MAX_LIGANDS)}
+            "loo_max_molecules": int(LOO_MAX_LIGANDS),
+            "default_preset": default_preset()}
+
+
+# --------------------------------------------------------------------------- #
+# Default mode
+#
+# The interface has two modes. Expert is every control, as before. Default is
+# for someone who has a table and wants models: the screens hide everything
+# below, and the run uses this preset. It is defined HERE and served in
+# `catalog()` because a preset written into `app.jsx` is a second copy of the
+# defaults, and the two copies we already had - `defaultsFrom` crossing every
+# `default` flag into four workflows and `default_workflows()` below listing two
+# - had already drifted apart.
+#
+# The choices are the chemist's, not inferred:
+#   - one split, y-equidistant (BUNNY SI 6.1.2), so the hold-out covers the
+#     outcome range evenly and every selector is compared on the same partition;
+#   - four selectors, two filters and two wrappers, because which one finds a
+#     model on 20-40 ligands is the actual question;
+#   - MVLR, ridge and kNN - one unpenalised linear model whose equation can be
+#     read, one shrunk, one non-linear - all on `standard`, which scales, as
+#     ridge and kNN need;
+#   - a first pass at |r| 0.95, so near-duplicate readings of one property do not
+#     each take a slot in the stepwise search;
+#   - every kept model tested against a shuffled outcome, so no row in Default
+#     mode reads "untested";
+#   - COBRA left to the model card (n_cobra 0): at ~3,000 fits a model it is what
+#     turns minutes into hours, and it earns its cost on two or three finalists.
+# --------------------------------------------------------------------------- #
+DEFAULT_MODE_MAX_DESCRIPTORS = 2
+
+
+def default_preset() -> dict:
+    """The run settings Default mode uses, with the interface's wording."""
+    selection = ["forward_bic", "stepwise_bidirectional", "correlation_top_k",
+                 "mutual_info"]
+    n_best = 5
+    return {
+        "splits": ["y_equidistant"],
+        "preprocessing": ["standard"],
+        "selection": selection,
+        "models": ["ols", "ridge", "knn"],
+        "test_size": DEFAULT_TEST_SIZE,
+        "prefilter": {"min_variance": 1e-4, "max_correlation": 0.95},
+        # Asked on the Workflows screen, pre-filled. Two descriptors is a model a
+        # chemist can read and argue with; the one-per-three-training-rows guard
+        # still reports when the request goes above it.
+        "max_descriptors": DEFAULT_MODE_MAX_DESCRIPTORS,
+        "n_best": n_best,
+        "n_best_scope": "per_workflow",
+        "refine": True,
+        "swap_source": "correlated_twins",
+        "refine_rounds": 3,
+        "validate": True,
+        "n_permutations": 50,
+        # One splitting x one recipe x len(selection) workflows, n_best each.
+        "n_validated": n_best * len(selection),
+        "cobra": True,
+        "n_cobra": 0,
+        "metric": DEFAULT_METRIC,
+        "cv_folds": None,
+    }
+
+
+def choose_gap_policy(cov: dict) -> dict:
+    """Default mode's answer to "a descriptor is missing for some molecules".
+
+    Of the two policies that never invent a value - drop the molecules with a
+    gap, or drop the descriptors with a gap - take the one that keeps more
+    MOLECULES. A molecule is the thing a dataset of 20-40 ligands is short of; a
+    descriptor library is not short of columns. Ties go to dropping molecules,
+    which leaves the descriptor set as the library shipped it.
+
+    Measured on the PyOx example: every one of 38 ligands has a blank in some
+    sparse NBO lone-pair column, so dropping molecules keeps NONE while dropping
+    the 204 incomplete columns keeps all 38 with 3,084 descriptors. A fixed
+    "drop the molecules" default would have stopped the run with nothing to
+    model and a message about the user's spreadsheet.
+
+    Counted in molecules rather than rows, because replicate rows of one ligand
+    are one molecule; `features.coverage` reports both.
+    """
+    by_mol = cov.get("n_molecules_if_dropping_ligands")
+    by_col = cov.get("n_molecules_if_dropping_columns")
+    if by_mol is None or by_col is None:
+        return {"gaps": "ligands", "reason": "coverage did not report both counts"}
+    n_cols = cov.get("n_incomplete_columns") or 0
+    if by_col > by_mol:
+        return {"gaps": "columns",
+                "reason": (f"dropping the {n_cols} descriptor(s) with a gap keeps "
+                           f"{by_col} molecules; dropping the molecules with a gap "
+                           f"would keep {by_mol}")}
+    return {"gaps": "ligands",
+            "reason": (f"dropping the molecules with a gap keeps {by_mol}, as many "
+                       f"as dropping the {n_cols} incomplete descriptor(s) would "
+                       f"({by_col}), and leaves every descriptor in")}
 
 
 def default_workflows() -> list[dict]:

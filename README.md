@@ -28,338 +28,89 @@ in full in [REFERENCES.md](REFERENCES.md).
 > [VERIFY.md](VERIFY.md)). What is known to be unfinished is listed in
 > [CLAUDE.md](CLAUDE.md) under *Known limits*.
 
-## Installing it
+## Getting started
 
-You need **Python 3.11 or newer** and nothing else. Everything the app uses is
-installed into a virtual environment inside the project folder, so nothing is
-added to your system Python and uninstalling is deleting the folder.
-
-If you have never used a terminal: on macOS open **Terminal** (⌘-space, type
-"terminal"); on Windows open **PowerShell** (Start menu, type "powershell"); on
-Linux open your usual one. Every command below is typed there, one line at a
-time, pressing Return after each.
-
-### 1. Check you have Python
-
-```bash
-python3 --version
-```
-
-On Windows use `python --version`. You want `3.11` or higher. If the command is
-not found, or the number is lower, install Python from
-[python.org/downloads](https://www.python.org/downloads/) - on Windows tick
-**"Add python.exe to PATH"** on the first screen of the installer, which is the
-one step that is easy to miss and the one that causes "python is not
-recognized" later. Then close the terminal, open a new one, and check again.
-
-### 2. Check you have git
-
-git is what fetches the code and, later, updates it with one command. Most
-machines that have never been used for programming do not have it.
-
-```bash
-git --version
-```
-
-Any version will do - if it prints a number, skip to the next step. If it is
-not found, install it in the terminal:
-
-**macOS.** Apple ships git with the command line developer tools, and asking
-for git is enough to be offered them:
-
-```bash
-xcode-select --install
-```
-
-A dialog box appears; click **Install** and wait (a few minutes). If you have
-[Homebrew](https://brew.sh), `brew install git` works too and gives you a newer
-git than Apple's.
-
-**Windows.** In PowerShell:
-
-```powershell
-winget install --id Git.Git -e
-```
-
-Then **close PowerShell and open a new one** - a newly installed program is not
-on the PATH of a window that was already open, which is the usual reason
-`git --version` still fails right after installing. If `winget` is not found
-(Windows 10 without the App Installer), download the installer from
-[git-scm.com/download/win](https://git-scm.com/download/win) and accept every
-default.
-
-**Linux.** Whichever matches your distribution:
-
-```bash
-sudo apt install git            # Debian, Ubuntu
-sudo dnf install git            # Fedora, RHEL
-sudo pacman -S git              # Arch
-```
-
-Check it took:
-
-```bash
-git --version
-```
-
-You do not need a GitHub account, and you do not need to configure a name or an
-email: those are for *writing* commits, and installing the app only reads.
-
-### 3. Get the code
+**Install:** Python 3.11+, then
 
 ```bash
 git clone https://github.com/ReismanLab/modeling_app.git
 cd modeling_app
-```
-
-That makes a `modeling_app` folder inside whatever folder your terminal is in -
-your home folder, if you have not moved. `cd ~/Desktop` first if you would
-rather have it on the Desktop.
-
-If the clone asks for a username and password, or says *repository not found*,
-the repository is private and your account needs access to it - ask whoever
-sent you here rather than retyping the password, since GitHub stopped accepting
-account passwords on the command line.
-
-If you would rather not use git at all, download the ZIP from the repository's
-green **Code** button, unzip it somewhere you will find again (not inside the
-Downloads folder, where it is easy to delete by accident), and `cd` into the
-unzipped folder. Everything works, except that updating means downloading a
-fresh ZIP each time.
-
-Everything from here on is run **from inside that folder**. If a command says
-"no such file", you are probably somewhere else: `pwd` on macOS and Linux, `cd`
-alone on Windows, tells you where you are.
-
-### 4. Start it
-
-```bash
 python3 run.py
 ```
 
-On Windows: `python run.py`, or `py run.py` if that is not found.
+and open <http://127.0.0.1:8000>. The first run takes a few minutes to set
+itself up. Never used a terminal, don't have git or Python, or something went
+wrong: [docs/INSTALL.md](docs/INSTALL.md) goes step by step, Windows included.
 
-The first run creates `.venv/` and downloads the packages - several minutes and
-a few hundred megabytes, with a lot of output. It is finished when it prints
+**First analysis:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md) walks through the
+PyOx example in [`examples/pyox`](examples/pyox/README.md) - 41 ligands, ee and
+yield, and the descriptor library computed for them - from upload to a ranked
+list of models, with screenshots of every screen.
 
-```
-  Open your browser at:  http://127.0.0.1:8000
-```
+## Documentation
 
-Open that address in your browser and you have the app. Stop it with **Ctrl-C**
-in the terminal (Ctrl, not ⌘, on macOS too). Later runs skip the install and
-start in seconds.
-
-> `./run.sh` does exactly the same thing on macOS and Linux. On Windows use
-> `python run.py`: `run.sh` is a bash script and hard-codes `.venv/bin/python`,
-> which is `.venv\Scripts\python.exe` there. `run.py` branches on the platform,
-> so it is the one entry point that works everywhere.
-
-### 5. Confirm the install is healthy
-
-Optional, and the fastest way to find out that something is wrong before you
-trust a number. In a second terminal, in the same folder:
-
-```bash
-./.venv/bin/python selftest.py
-```
-
-It walks the whole pipeline without the browser and should end by reporting
-**CV R² 0.7794** - the same number every time, because it plants a correlation
-and checks that it is recovered. On Windows the interpreter is
-`.venv\Scripts\python`.
-
-### Updating it
-
-```bash
-git pull
-python3 run.py --install
-```
-
-The `--install` reinstalls the requirements, which is only needed when they
-have changed; `python3 run.py` alone is enough otherwise.
-
-### Optional extras
-
-Two things are left out of the install because they are large, and the app runs
-and says what is missing when you ask for them:
-
-```bash
-./.venv/bin/python -m pip install robert                      # the ROBERT handoff
-./.venv/bin/python -m pip install torch transformers rxnfp    # the learned reaction fingerprint (~2.5 GB)
-```
-
-### If something goes wrong
-
-| what you see | what it means |
+| | |
 |---|---|
-| `python: command not found` | Python is not installed, or not on your PATH. Try `python3`, or `py` on Windows; otherwise reinstall from python.org with **Add to PATH** ticked. |
-| `git: command not found`, or `git` opens a help page and nothing else | git is not installed, or you installed it in a window that was already open - close the terminal, open a new one, and check `git --version` again. See step 2. |
-| `No module named venv`, or the virtual environment cannot be created | On Debian or Ubuntu: `sudo apt install python3-venv`. |
-| The install fails part-way | Run `python3 run.py --install` again - a half-finished download is the usual cause. If it keeps failing, delete the `.venv` folder and start over. |
-| `Address already in use` | The app is already running in another window, or something else has port 8000. Use `python3 run.py --port 8011` and open that port instead. |
-| The page loads but is blank | The interface fetches React, Babel and Bokeh from CDNs, so the first load needs internet. |
-| `python3 run.py` works but `./run.sh` says "permission denied" | `chmod +x run.sh`, or just use `python3 run.py`. |
-| Numbers do not reproduce | You are probably running a different interpreter from the one `run.py` built - see the table in the next section. This project pins `scikit-learn` and `pandas` deliberately. |
+| [INSTALL.md](docs/INSTALL.md) | installing Python, git and the app; updating; the optional extras; what to do when something fails |
+| [USER_GUIDE.md](docs/USER_GUIDE.md) | every screen, in **Default mode** (load the data, tick a database, get models) and **Expert mode** (every control and its default) |
+| [STATISTICS.md](docs/STATISTICS.md) | every number the app shows - CV R², the two hold-out statistics, the permutation p-value, the verdict, VIF, the COBRA battery, the conformer ICC - what it is and how to read it |
+| [VISUALIZATIONS.md](docs/VISUALIZATIONS.md) | every plot, from the parity plot to the 3D conformer view, and what to look for in each |
+| [ORCA_DESCRIPTORS.md](docs/ORCA_DESCRIPTORS.md) | bringing in a library from [orca_descriptors](https://github.com/ReismanLab/orca_descriptors): pulling it from the cluster, connecting it, the 3D geometries, and what to do about missing molecules |
 
-## Running it
+## Two modes
 
-Once installed, every later start is:
+The switch at the top right of every page.
 
-```bash
-python3 run.py
-```
+- **Default** - for a first look at a dataset. You load the table, check the
+  column guesses, confirm the reaction temperature (ee becomes ΔΔG‡), tick a
+  descriptor database and say how many descriptors a model may use. The app
+  removes near-duplicate descriptors, picks whichever way of handling missing
+  values keeps more molecules, holds out a y-equidistant 20%, searches with four
+  selectors (forward BIC, Sigman-style stepwise MVLR, top-k, mutual
+  information) and three model families (MVLR, ridge, kNN), and tests every kept
+  model against shuffled outcomes. The settings come from one place,
+  `workflows.default_preset()`, and are listed before the run.
+- **Expert** - every control on every screen, as below.
 
-Then open <http://127.0.0.1:8000>. Stop it with Ctrl-C.
-
-To reinstall dependencies after pulling changes, or to serve somewhere else:
-
-```bash
-python run.py --install
-python run.py --port 8011
-```
-
-### Running the other scripts
-
-The commands below spell out the virtual environment's interpreter, because the
-bare `python` on a machine with conda or several Pythons installed is usually
-**not** the one `run.py` created - and this project pins `scikit-learn` and
-`pandas` deliberately, so the wrong interpreter will not reproduce a published
-coefficient.
-
-| | macOS / Linux | Windows |
-|---|---|---|
-| the interpreter | `./.venv/bin/python` | `.venv\Scripts\python` |
-| the test suite | `./.venv/bin/python tests/test_layer.py` | `.venv\Scripts\python tests\test_layer.py` |
-| the self-test | `./.venv/bin/python selftest.py` | `.venv\Scripts\python selftest.py` |
-| descriptor status | `./.venv/bin/python descriptors.py status --verify` | `.venv\Scripts\python descriptors.py status --verify` |
-
-Everywhere else in this repository's documentation you will see
-`./.venv/bin/python`; on Windows substitute `.venv\Scripts\python`.
-
-No descriptor databases yet? Generate synthetic ones and a messy demo table:
-
-```bash
-./.venv/bin/python make_demo_data.py   # writes data/features/*_demo and data/demo/
-./.venv/bin/python selftest.py         # walks the whole pipeline without the browser
-```
-
-`selftest.py` is the fastest way to confirm an install is healthy. It checks
-that a planted correlation is recovered (CV R² 0.7794, the same number every
-time), that the manifest records every step, that plots render, that a saved
-model can screen new molecules, and that a repeated run comes back from cache
-with identical numbers.
+A run records which mode built its settings.
 
 ## What happens, in order
 
 Seven tabs: **Data**, **Descriptors**, **Workflows**, **Run**, **Results**,
 **Screening**, **Library**. The first five are the stages of a run; the last two
-are places you come back to.
+are places you come back to. Briefly - the [user guide](docs/USER_GUIDE.md) has
+the detail:
 
-1. **Name your project.** Leave it blank and the filename is used; rename it
-   at any time. The name is what the library lists a run under; the file's own
-   hash is the identity underneath, so two projects may safely share a name.
-
-2. **Load the data.** Either upload an Excel or CSV table (the header row is
-   detected, and can be overridden), or paste an **Open Reaction Database**
-   dataset id and the app downloads it and flattens it into a table - one column
-   per input role, the solvent pooled from every role, one column per
-   measurement, with a report of every choice it made.
-
-3. **Say what each column is.** Every column starts *ignored*; a one-click
-   suggestion fills in what detection found, and you correct it. A column is a
-   **label** (ee, yield, or anything else under its own name), the **reaction
-   id**, a **reaction input** (reactant, reagent, catalyst, solvent, product,
-   condition - each read as a structure, a name or a number), a **descriptor**
-   already in the file, a **name or code** used only as a caption, or ignored.
-   The row key follows: the id if you gave one, else the combination of the
-   inputs - and with one structure column that is its canonical SMILES, so a
-   ligand table behaves exactly as a ligand table should. Rows with identical
-   inputs are replicates; the app tells you how many reactions were measured
-   more than once and asks whether to average them or keep every row grouped.
-   Anything wrong becomes a numbered warning with the spreadsheet rows involved
-   and what to do about it. Errors block; warnings do not.
-
-4. **Descriptors.** Pick one or more databases. They can live here, on a synced
-   group folder (see [data/features/README.md](data/features/README.md)), or be
-   **downloaded** from the MolSSI Descriptor Libraries, where seventeen
-   published libraries are catalogued with their real download URLs. Coverage is
-   checked molecule by molecule, distinguishing molecules *absent* from a
-   database from those *missing one descriptor*; enantiomers are folded onto the
-   library's stored configuration, and the 48 handedness-dependent descriptors
-   are withheld rather than mislabelled. An optional **first pass** removes
-   near-constant and near-duplicate descriptors before any modelling, with the
-   descriptor-count curve drawn so the correlation threshold is a choice rather
-   than a convention - click the curve to set it.
-
-   How the reaction is represented follows the annotations: each input can have
-   its own encoder (a database lookup by structure, one-hot or ordinal for a
-   category, numeric for a condition), or the whole reaction can become a
-   **DRFP** or **rxnfp** fingerprint built from the structure columns, with the
-   conditions kept as numbers beside it.
-
-5. **Workflows.** If your table has an ee column, ΔΔG‡ is derived from it at a
-   temperature you can set and becomes the default outcome, with the question
-   put explicitly. Then checklists, each with the reasoning behind an ⓘ:
-
-   - **Train / test splitting** - random, y-equidistant (the BUNNY protocol),
-     binned-by-outcome, scaffold, cluster, Kennard-Stone, leave-one-group-out,
-     or no hold-out; one hold-out fraction for the run, with each split
-     recording the fraction it actually achieved. Every split moves whole
-     molecules or whole reactions together.
-   - **Preprocessing** - five recipes; scaling is fitted on training rows only,
-     and a model that needs scaling is refused with the one recipe that skips it.
-   - **Descriptor selection** - top-k by correlation, forward BIC, LASSO,
-     random-forest importance, mutual information, the Sigman-style
-     **bidirectional stepwise MVLR** search (leave-one-out Q² in closed form,
-     intra-model R² ≤ 0.5), or a **chemist's choice** of named descriptors with
-     the pruned near-duplicates of each offered as alternatives. Selection is
-     refitted inside every cross-validation fold, and the descriptor count is
-     capped at one per three training rows.
-   - **Model families** - MVLR, ridge, LASSO, elastic net, PLS, random forest,
-     gradient boosting, Gaussian process, SVR, k-nearest neighbours.
-   - **Refinement and validity** - swap each retained descriptor for the
-     near-duplicate that preprocessing pruned, y-randomisation, the COBRA
-     battery, and how many models to keep per workflow.
-
-   The inner train/validation protocol is chosen from the molecule count
-   (leave-one-out below 16, otherwise 5-fold repeated five times) and stated
-   before the run. Every combination you tick becomes a separate workflow, all
-   of them compared, and the estimate screen prices the run stage by stage.
-
-6. **Run.** Each workflow is fitted with every chosen model family across its
-   hyperparameter grid. Selection and preprocessing are refitted inside every
-   fold; the hold-out set is scored once and never used to choose. The best
-   models per workflow are refined by descriptor swapping, tested against a
-   shuffled outcome with the whole search repeated, and put through the COBRA
-   battery: leave-one-molecule-out Q², scaled y-scrambling, bootstrap stability
-   of predictions and coefficients, the error when the *best* few are held out,
-   and a simulated optimisation campaign scored by precision and recall.
-
-7. **Results.** A leaderboard with one row per kept model - one per
-   architecture and descriptor set, the other hyperparameters recorded on it -
-   showing cross-validated R² and RMSE, both hold-out statistics, p against
-   chance, the verdict (*pass*, *untested*, *borderline*, *fail*; an untested
-   model never ranks above a tested pass) and the COBRA metrics. **detail ↗**
-   opens one model on its own page: the equation, captioned by estimator so a
-   ridge equation is not read as least squares; every descriptor clickable to
-   its distribution across the molecules and the library's own record of how it
-   was computed; collinearity as pairwise R² and VIF; the plots; the swaps; the
-   battery. Tests that were skipped for cost can be run per model afterwards.
-   The split is drawn once per distinct partition, molecule on hover.
-
-8. **Keeping a model.** Saving writes the fitted estimator, the fitted
-   preprocessing and a metadata file naming the run, the dataset hash, the
-   database file hashes, the code version and the environment.
-
-9. **Screening.** Starts from the data: choose the file the models were fitted
-   on, the databases and the outcome, and get an exhaustive sortable table of
-   *every* model ever kept on that data, saved or not. Tick some and screen the
-   whole library: a prediction per model, the mean, the spread, an Excel export
-   with the provenance beside it, and one 2D map of the molecule space per model
-   with the measured molecules drawn as outlined squares on the same colour
-   scale. Under ee or ΔΔG‡ the map keeps the most *selective* candidates in
-   either direction, not the most positive.
+1. **Data.** Upload an Excel or CSV table, or import an **Open Reaction
+   Database** dataset, and say what each column is: a reaction input (keyed by
+   structure, name or number), a label (ee, yield, anything else), the id, a
+   descriptor already in the file, a caption, or ignored. Rows with identical
+   inputs are replicates. Problems become numbered warnings naming the
+   spreadsheet rows.
+2. **Descriptors.** Tick one or more descriptor databases - local, on a synced
+   group folder, [pulled from the cluster](docs/ORCA_DESCRIPTORS.md), connected
+   from an orca_descriptors repository, or downloaded from the MolSSI
+   Descriptor Libraries. Coverage is checked molecule by molecule, enantiomers
+   are folded onto the library's stored configuration, and an optional first
+   pass removes near-constant and near-duplicate descriptors. Inputs can also be
+   one-hot, ordinal or numeric, or the whole reaction a DRFP/rxnfp fingerprint.
+3. **Workflows.** ΔΔG‡ derived from ee at your temperature; train/test splits
+   (random, y-equidistant, binned, scaffold, cluster, Kennard-Stone,
+   leave-one-group-out, none); preprocessing recipes; descriptor selection
+   (top-k, forward BIC, LASSO, random-forest importance, mutual information,
+   bidirectional stepwise MVLR, or your own list); model families; refinement
+   and validity tests. Every combination is a separate workflow, all compared.
+4. **Run.** Priced stage by stage before it starts. Selection and preprocessing
+   are refitted inside every fold, every split keeps a molecule's rows
+   together, and the hold-out is scored once and never used to choose.
+5. **Results.** A leaderboard ranked verdict-first, each model on its own page:
+   the equation, every descriptor clickable to its distribution and its site on
+   the molecule (in 3D when the geometries are connected), collinearity, plots,
+   alternative descriptors, the COBRA battery.
+6. **Screening.** Every model ever kept on a dataset, saved or not; score a
+   whole library, with the mean, the spread, a map of the molecule space and an
+   Excel export carrying the provenance.
+7. **Library.** Past runs, saved models, the cache.
 
 ## A database that keeps growing
 
@@ -426,10 +177,12 @@ backend/
   features.py         descriptor databases, coverage, enantiomer folding
   featurestore.py     append-only batch stores, for a database that grows
   remote_libraries.py the MolSSI descriptor libraries that can be downloaded
+  orca_pipeline.py    connecting an orca_descriptors repository, library by library
+  cluster_sync.py     pulling a library from the cluster, extracting, connecting
   encoders.py         per-column representation: numeric, library, one-hot, ordinal
   rxn_fingerprints.py whole-reaction fingerprints: DRFP and rxnfp
   prefilter.py        the unsupervised first pass and its descriptor-count curve
-  workflows.py        splitting / preprocessing / selection registries
+  workflows.py        splitting / preprocessing / selection registries, Default-mode preset
   splits.py           standalone splits: Kennard-Stone, leave-one-class-out
   modeling.py         model zoo, grouped inner cross-validation
   sparse_mlr.py       bidirectional stepwise MLR (Sigman protocol, reimplemented)
@@ -454,6 +207,13 @@ frontend/
   index.html          loads React and Babel from a CDN - no build step
   app.jsx             the whole interface
   app.css
+docs/                 install, user guide, statistics, visualizations, orca_descriptors
+  images/             screenshots, regenerated by scripts/capture_screenshots.py
+examples/
+  pyox/               the worked example: measurements and a descriptor library
+  *.py                runnable examples (jupytext; make_notebooks.py builds notebooks)
+scripts/
+  capture_screenshots.py  re-takes every screenshot in docs/ from a running app
 data/
   features/           descriptor databases, or pointers to them
   sessions/           uploaded tables and their column decisions
@@ -461,6 +221,7 @@ data/
   saved_models/       kept models with full metadata
   benchmarks/         published datasets and the reproduction plan
   cache/              content-addressed step cache
+  cluster_sync/       one folder per cluster pull: commands, log, table hashes
 ```
 
 A new split, recipe, selector, model family or encoder is one entry in the

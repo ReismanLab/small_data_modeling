@@ -132,6 +132,19 @@ def _model(results: dict, candidate_id: str | None):
                    f"{results.get('run_id')}")
 
 
+def scored_trials(trials: list[dict]) -> tuple[list[dict], int]:
+    """The swaps that have a cross-validated score, and how many did not.
+
+    A swap whose cross-validation could not be scored is recorded with
+    `cv_r2: None`. Handed to `barh` it raised a TypeError, so the plot route
+    returned a 500 for any model with such a trial - one PyOx model's only
+    trial was one. They are left off the bars and counted in the title, rather
+    than drawn as zero, which would read as a measured R2 of 0.
+    """
+    scored = [x for x in trials if x.get("cv_r2") is not None]
+    return scored, len(trials) - len(scored)
+
+
 def render(run_id: str, kind: str, candidate_id: str | None = None,
            workflow_id: str | None = None, refresh: bool = False) -> Path:
     run_id = _safe("run id", run_id)
@@ -306,12 +319,14 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
         m = _model(results, candidate_id)
         trials = (m.get("refinement") or {}).get("trials") or []
         fig, ax = _fig(6.0, max(3.0, 0.24 * len(trials[:25]) + 1))
-        if not trials:
-            ax.text(0.5, 0.5, "No descriptor swaps were attempted", ha="center",
-                    va="center")
+        scored, n_unscored = scored_trials(trials)
+        if not scored:
+            ax.text(0.5, 0.5, "No descriptor swaps were attempted" if not trials
+                    else f"{n_unscored} swap(s) tried; none could be scored",
+                    ha="center", va="center")
             ax.set_axis_off()
         else:
-            t = trials[:25][::-1]
+            t = scored[:25][::-1]
             labels = [f"{x['out'].split('::')[-1]} -> {x['in'].split('::')[-1]}"
                       for x in t]
             vals = [x["cv_r2"] for x in t]
@@ -322,7 +337,8 @@ def render(run_id: str, kind: str, candidate_id: str | None = None,
                            label=f"before refinement ({base})")
                 ax.legend(fontsize=7)
             ax.set_xlabel("cross-validated R2 after the swap")
-            ax.set_title("Descriptor swaps tried")
+            ax.set_title("Descriptor swaps tried" + (
+                f" ({n_unscored} could not be scored, not shown)" if n_unscored else ""))
 
     elif kind == "cobra_radar":
         m = _model(results, candidate_id)
