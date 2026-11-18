@@ -2995,14 +2995,12 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
         <div className="row" style={{ marginTop: 12 }}>
           <button type="button" className="primary"
                   onClick={() => goNext(drop, dropCols)}
-                  disabled={keptMolecules < 8}>
+                  disabled={keptMolecules < 1}>
             Continue with {keptMolecules} molecule{keptMolecules === 1 ? "" : "s"}
             {keptRows > keptMolecules ? ` (${keptRows} rows)` : ""}
           </button>
-          {keptMolecules < 8 && <span className="muted">
-            At least 8 distinct molecules are needed to model anything. This option
-            leaves {keptMolecules}
-            {keptRows > keptMolecules ? ` (over ${keptRows} rows)` : ""}.</span>}
+          {keptMolecules < 10 && <span className="issue warning">
+            you lazy you have less than 10 datapoints!</span>}
         </div>
       </div>}
 
@@ -7451,6 +7449,8 @@ function StepResults({ runId, setError, openRun }) {
               {({ rmse: "RMSE", mae: "MAE", r2: "R2" })[(res.spec || {}).metric || "rmse"]
                 || (res.spec || {}).metric}, with any
               model that fails — or was never given — a statistical check pushed down.</p>
+            {res.dataset.small_dataset_warning &&
+              <div className="issue warning">{res.dataset.small_dataset_warning}</div>}
             {res.feature_provenance.n_incomplete > 0 &&
               <div className="issue warning">
                 <b>{res.feature_provenance.n_incomplete} row(s) had missing
