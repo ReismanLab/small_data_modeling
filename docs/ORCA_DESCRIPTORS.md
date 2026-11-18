@@ -6,6 +6,51 @@ job per conformer, and descriptors computed from the output. This page covers
 three ways to get its results into the workbench, for modelling **and** for the
 3D views. It uses the PyOx library as the worked example.
 
+## Quick start: from SMILES to models
+
+The short version. Each step links to the detail.
+
+**On the cluster** — [orca_descriptors' own README](https://github.com/ReismanLab/orca_descriptors#readme)
+covers this part:
+
+1. Write your ligands in a text file, one SMILES per line, a name after it if
+   you like.
+2. Copy `configs/orca_library_example.yaml` to `<LIB>.yaml` and set two lines:
+   `library_dir` (where the results go on the cluster) and `smiles` (your file).
+3. Submit, then check until every molecule has finished:
+
+   ```bash
+   orcadesc submit <LIB>.yaml
+   orcadesc status <LIB>.yaml
+   ```
+
+**On your laptop, once** — see the [Install section of its README](https://github.com/ReismanLab/orca_descriptors#install-laptop-once):
+
+4. Clone orca_descriptors and create its `gp_env` conda environment.
+5. Add a spec for the library: copy `specs/lnih2_pyox.yaml` to
+   `specs/<LIB>.yaml` and set `name` and `data.root: DATA/<LIB>`. It says which
+   atoms are labelled and which descriptors to compute.
+
+**In the workbench:**
+
+6. Load your measurements on the **Data** step ([user guide](USER_GUIDE.md#1-load-the-table)).
+7. On the **Descriptors** step, click **Get a library from the cluster** and fill
+   in the orca_descriptors folder, the spec, the library config and the SSH
+   host. Click **Connect** and answer what the cluster asks: your password, and
+   a Duo code if it uses one.
+8. Click **Check what would be copied**, then **Copy, extract and connect**.
+   This copies the geometries down, computes the descriptors on your laptop and
+   adds the library to the list ([detail](#1-get-a-library-from-the-cluster)).
+9. Tick the new library and carry on as in the [user guide](USER_GUIDE.md#4-tick-a-descriptor-database):
+   coverage, workflows, run.
+
+**Later — molecules missing?** On the Coverage card, **Fill the gaps** lists
+the SMILES still to compute. Add them to your SMILES file, run
+`orcadesc submit <LIB>.yaml` again (finished molecules are skipped), and when
+the jobs are done use **Sync and re-extract** ([detail](#the-fill-the-gaps-window)).
+
+---
+
 | you have | use | the 3D view |
 |---|---|---|
 | a library computed on the cluster, not yet on your laptop | [**Get a library from the cluster**](#1-get-a-library-from-the-cluster): copies the geometries, runs the extraction, connects the result | yes |

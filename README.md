@@ -47,6 +47,12 @@ PyOx example in [`examples/pyox`](examples/pyox/README.md) - 41 ligands, ee and
 yield, and the descriptor library computed for them - from upload to a ranked
 list of models, with screenshots of every screen.
 
+**Your own descriptors from the cluster:** the
+[quick start](docs/ORCA_DESCRIPTORS.md#quick-start-from-smiles-to-models) is
+nine steps from a list of SMILES, through
+[orca_descriptors](https://github.com/ReismanLab/orca_descriptors) on the
+cluster, to a library ticked in the app and ready to model.
+
 ## Documentation
 
 | | |
@@ -55,7 +61,7 @@ list of models, with screenshots of every screen.
 | [USER_GUIDE.md](docs/USER_GUIDE.md) | every screen, in **Default mode** (load the data, tick a database, get models) and **Expert mode** (every control and its default) |
 | [STATISTICS.md](docs/STATISTICS.md) | every number the app shows - CV R², the two hold-out statistics, the permutation p-value, the verdict, VIF, the COBRA battery, the conformer ICC - what it is and how to read it |
 | [VISUALIZATIONS.md](docs/VISUALIZATIONS.md) | every plot, from the parity plot to the 3D conformer view, and what to look for in each |
-| [ORCA_DESCRIPTORS.md](docs/ORCA_DESCRIPTORS.md) | bringing in a library from [orca_descriptors](https://github.com/ReismanLab/orca_descriptors): pulling it from the cluster, connecting it, the 3D geometries, and what to do about missing molecules |
+| [ORCA_DESCRIPTORS.md](docs/ORCA_DESCRIPTORS.md) | a nine-step quick start, then bringing in a library from [orca_descriptors](https://github.com/ReismanLab/orca_descriptors): pulling it from the cluster, connecting it, the 3D geometries, and what to do about missing molecules |
 
 ## Two modes
 
