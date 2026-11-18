@@ -1,7 +1,7 @@
 {
   "name": "nih2_pooled7_gxtb_e6_r001",
   "label": "nih2 pooled7 gxtb e6 r001",
-  "version": "20261110",
+  "version": "20261111",
   "description": "Produced by the orca_descriptors pipeline from nih2_pooled7_gxtb_e6_r001.yaml; one row per molecule, condensed over its conformers.",
   "ligand_column": "smiles",
   "identity_kind": "smiles",
@@ -18,7 +18,7 @@
     "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
     "computed_on": "20261110",
     "source": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_pooled7_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261110_nih2_pooled7_gxtb_e6_r001_pruning.csv."
+    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_pooled7_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261110_nih2_pooled7_gxtb_e6_r001_pruning.csv. The H1/H2 labels were re-assigned on 2026-11-10 by the spec's new `trans` block (desc_utils/trans.py): H1 trans to N2, H2 trans to N1, decided per conformer from the H-Ni-N angles and recorded in 20261110_nih2_pooled7_gxtb_e6_r001_trans.csv. 41,158 of 82,271 numbered conformers swapped - the old labels were the xyz atom order, so close to a coin flip; the smallest deciding margin was 64 degrees and only 2 conformers (of UBWMXPSQXYYPJG-HUUCEWRRSA-N) have no trans pair and keep their match-order labels. The per-conformer descriptors were not recomputed from the geometries: every H1 column has an H2 twin and the two were exchanged on the swapped conformers, then re-aggregated. That is exact, not an approximation - a true re-extraction under the new numbering was run on 15 swapped conformers and agreed with the exchange on all 255 numeric columns to better than 1e-6. 160 of 200 numeric H-site columns moved; none of the 771 other numeric columns did. The pre-change tables are in orca_descriptors_prod/pre_trans_backup/. RESOLVED 2026-11-11: this library was fully re-extracted from the geometries with the hemisphere pass applied first (22 of its 45 non-pyox molecules swapped N1/N2, 69 pyox kept N1 aromatic) and the trans pass re-derived against those corrected nitrogens (37,042 of 82,271 conformers swapped; 2 have no trans pair). Re-running both passes on the result now swaps 0 and 0, which is the control the original defect failed. The descriptor values are recomputed, not exchanged: 616 of 652 N/C-site columns and 12 of 16 dipole columns moved with the nitrogens, 160 of 200 hydride columns moved, and none of the 103 columns that depend on neither did. The 32 octant and 16 quadrant columns are PRESENT for the first time (48 new columns, 1016 descriptors against 968): their frame is defined by N1->N2, so they could not have been carried over. Files: 20261111_* in orca_descriptors_prod; the 20261110 tables it replaces are stale and should not be read."
   },
   "descriptor_groups": {
     "all": [],
@@ -48,7 +48,7 @@
       "C2",
       "N2"
     ],
-    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261110_nih2_pooled7_gxtb_e6_r001_atom_numbering_results.csv."
+    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261111_nih2_pooled7_gxtb_e6_r001_atom_numbering_results.csv. N1/N2 (and C1/C2 with them) are BUNNY's convention: N2 is the bulkier donor by buried-volume hemispheres at 6.5 A, decided on each molecule's lowest conformer; pyox ligands keep N1 aromatic. H1/H2 are the donor each hydride is trans to: H1 is trans to N2 and H2 is trans to N1, decided per conformer from the H-Ni-N angles. Before 20261111 the hydride labels were the two atoms' positions in the xyz file and carried no chemical meaning, and the nitrogens had never been through the hemisphere pass."
   },
   "exclude_columns": [
     "inchi_folder",

@@ -1,7 +1,7 @@
 {
   "name": "nih2_goat_nif1_ewin6_gxtb_e6_r001",
   "label": "nih2 goat nif1 ewin6 gxtb e6 r001",
-  "version": "20261110",
+  "version": "20261112",
   "description": "Produced by the orca_descriptors pipeline from nih2_goat_nif1_ewin6_gxtb_e6_r001.yaml; one row per molecule, condensed over its conformers.",
   "ligand_column": "smiles",
   "identity_kind": "smiles",
@@ -16,9 +16,9 @@
   },
   "provenance": {
     "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
-    "computed_on": "20261110",
+    "computed_on": "20261112",
     "source": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_goat_nif1_ewin6_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_pruning.csv."
+    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit). RE-EXTRACTED IN FULL on 2026-11-12 from the geometries, under the settled numbering (`python -m desc_utils.run extract --spec specs/nih2_goat_nif1_ewin6_gxtb_e6_r001.yaml --numbering 20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_atom_numbering_results.csv`, then aggregate): 9,641 pruned conformers of 113 molecules, 279 per-conformer columns, 1016 descriptors. Nothing here is a column exchange. Two things the re-extraction fixed, both measured against the superseded 20261110 table:\n(1) The 48 %Vbur octant and quadrant descriptors were ABSENT (977 columns against 1025 for the other seven g-xTB libraries). The spec's `quadrants` block is byte-identical to its siblings', so the family was simply never written into this library's table; it is present now, 0.9% missing.\n(2) The N1/N2 (and the C1/C2 that follow them) labelling in the DESCRIPTORS was pre-hemisphere. The 2026-11-10 pass wrote the hemisphere decision into the numbering table but the descriptor values were never recomputed under it, so 26 of the 113 molecules carried their donors the wrong way round. The 26 are exactly the molecules the run's own 20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_hemisphere.csv records as swapped - checked as an identical set, not a matching count.\nVerified: of the 972 numeric columns shared with the superseded table, 620 of the 664 that name an N or C site changed, while 0 of the 200 hydride columns and 0 of the 108 columns that depend on neither labelling did - the last is the control, and it says the change is the labelling and the new descriptor family and nothing else. The H1/H2 labels were already correct and are untouched. Re-running the hemisphere and trans passes on the supplied numbering swapped 0 of 113 molecules and 0 of 14,219 conformers, i.e. the labels fed to the extraction were already the settled ones and were not double-applied."
   },
   "descriptor_groups": {
     "all": [],
@@ -48,7 +48,7 @@
       "C2",
       "N2"
     ],
-    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261109_nih2_goat_nif1_ewin6_gxtb_e6_r001_atom_numbering_results.csv."
+    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261110_nih2_goat_nif1_ewin6_gxtb_e6_r001_atom_numbering_results.csv. N1/N2 (and C1/C2 with them) are BUNNY's convention: N2 is the bulkier donor by buried-volume hemispheres at 6.5 A, decided on each molecule's lowest conformer; pyox ligands keep N1 aromatic. H1/H2 are the donor each hydride is trans to: H1 is trans to N2 and H2 is trans to N1, decided per conformer from the H-Ni-N angles. Before 20261110b the hydride labels were the two atoms' positions in the xyz file and carried no chemical meaning."
   },
   "exclude_columns": [
     "inchi_folder",

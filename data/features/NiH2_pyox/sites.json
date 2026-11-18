@@ -35,15 +35,50 @@
       "smarts": "[NiH1]",
       "atom": 0,
       "note": "The second hydride of the L-Ni(H)2 complex. The stored structure is the free ligand, so there is no hydride to mark."
+    },
+    "OxC4": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 4,
+      "note": "Oxazoline C4 - the stereocentre-bearing carbon. In the core labels the oxazoline's C2 is `C2` and its N3 is `N2`. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "OxC5": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 5,
+      "note": "Oxazoline C5, bonded to the ring oxygen. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "OxO": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 6,
+      "note": "Oxazoline O1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "PyC3": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 7,
+      "note": "Pyridine C3. The ring labels use the RING's own numbering, which the core four do not: N1 is the pyridine N1 but C1 is its C2, so the ring carbons start at 3. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "PyC4": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 8,
+      "note": "Pyridine C4, para to N1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "PyC5": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 9,
+      "note": "Pyridine C5. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
+    },
+    "PyC6": {
+      "smarts": "[#7]1~[#6](~[#6]2~[#7]~[#6]~[#6]~[#8]~2)~[#6]~[#6]~[#6]~[#6]~1",
+      "atom": 10,
+      "note": "Pyridine C6, the other carbon bonded to N1. Resolved on all 49 of this library's structures from one pattern over the whole pyox ring system, so the two rings cannot be matched in different orientations."
     }
   },
   "conformers": {
     "_note": "Where the geometries behind each condensed value live. Nothing is copied: the xyz files are read from the calculation tree, so the descriptor file's own hash still carries the provenance.",
     "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "numbering_table": "20260923_LNiH2_library_002_atom_numbering_results.csv",
-    "per_conformer_table": "20261027_LNiH2_library_002_combined_descriptors.csv",
+    "numbering_table": "20261111_LNiH2_library_002_atom_numbering_results.csv",
+    "per_conformer_table": "20261111_LNiH2_library_002_combined_descriptors.csv",
     "key_column": "inchi",
-    "library_key_column": "inchikey",
+    "library_key_column": "inchi",
     "path_column": "path",
     "geometry_column": "xyz_name",
     "energy_column": "SCF_energy",
@@ -56,7 +91,14 @@
       "N1",
       "C1",
       "C2",
-      "N2"
+      "N2",
+      "PyC3",
+      "PyC4",
+      "PyC5",
+      "PyC6",
+      "OxC4",
+      "OxC5",
+      "OxO"
     ]
   }
 }

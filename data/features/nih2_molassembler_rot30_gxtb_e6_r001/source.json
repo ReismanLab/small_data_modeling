@@ -1,10 +1,11 @@
 {
   "path": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-  "file": "20261110_nih2_molassembler_rot30_gxtb_e6_r001_descriptors.csv",
-  "note": "orca_descriptors pipeline, spec nih2_molassembler_rot30_gxtb_e6_r001.yaml",
+  "file": "20261111_nih2_molassembler_rot30_gxtb_e6_r001_descriptors.csv",
+  "note": "orca_descriptors pipeline, spec nih2_molassembler_rot30_gxtb_e6_r001.yaml. Repointed 2026-11-11 at the re-extraction that applied BUNNY's N1/N2 hemisphere convention and the H1/H2 trans rule. The 20261110 file beside it is a stale aggregate: the refit script hard-coded that date on its aggregate step, so it re-condensed the previous day's per-conformer table over the top of a correct re-extraction, with no error.",
   "pipeline": {
     "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
     "spec": "nih2_molassembler_rot30_gxtb_e6_r001.yaml",
     "library": "nih2_molassembler_rot30_gxtb_e6_r001"
-  }
+  },
+  "connected_utc": "2026-11-12T04:34:04+00:00"
 }

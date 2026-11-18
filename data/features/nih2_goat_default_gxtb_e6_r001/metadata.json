@@ -1,7 +1,7 @@
 {
   "name": "nih2_goat_default_gxtb_e6_r001",
   "label": "nih2 goat default gxtb e6 r001",
-  "version": "20261109",
+  "version": "20261110b",
   "description": "Produced by the orca_descriptors pipeline from nih2_goat_default_gxtb_e6_r001.yaml; one row per molecule, condensed over its conformers.",
   "ligand_column": "smiles",
   "identity_kind": "smiles",
@@ -18,7 +18,7 @@
     "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
     "computed_on": "20261109",
     "source": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_goat_default_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261109_nih2_goat_default_gxtb_e6_r001_pruning.csv."
+    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_goat_default_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261109_nih2_goat_default_gxtb_e6_r001_pruning.csv. The H1/H2 labels were re-assigned on 2026-11-10 by the spec's `trans` block (desc_utils/trans.py): H1 trans to N2, H2 trans to N1, decided per conformer from the H-Ni-N angles and recorded in 20261110_nih2_goat_default_gxtb_e6_r001_trans.csv. The per-conformer descriptors were not recomputed from the geometries: every H1 column has an H2 twin and the two were exchanged on the swapped conformers, then re-aggregated. That is exact rather than an approximation - a true re-extraction under the new numbering was run on 15 swapped conformers of the pooled library and agreed with the exchange on all 255 numeric columns to better than 1e-6. The pre-change tables are in orca_descriptors_prod/pre_trans_backup/. This database previously pointed at the 20261109 extraction, whose numbering predates the hemisphere pass: its N1/N2 (and C1/C2) were the SMARTS match order rather than BUNNY's bulkier-donor convention, differing from the corrected labels on a quarter to a third of conformers. It now points at the 20261110 extraction, which carries both conventions."
   },
   "descriptor_groups": {
     "all": [],
@@ -48,7 +48,7 @@
       "C2",
       "N2"
     ],
-    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261109_nih2_goat_default_gxtb_e6_r001_atom_numbering_results.csv."
+    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261110_nih2_goat_default_gxtb_e6_r001_atom_numbering_results.csv. N1/N2 (and C1/C2 with them) are BUNNY's convention: N2 is the bulkier donor by buried-volume hemispheres at 6.5 A, decided on each molecule's lowest conformer; pyox ligands keep N1 aromatic. H1/H2 are the donor each hydride is trans to: H1 is trans to N2 and H2 is trans to N1, decided per conformer from the H-Ni-N angles. Before 20261110b the hydride labels were the two atoms' positions in the xyz file and carried no chemical meaning."
   },
   "exclude_columns": [
     "inchi_folder",

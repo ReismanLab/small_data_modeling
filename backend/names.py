@@ -69,7 +69,14 @@ _CONDENSATION_SUFFIXES = sorted(
 
 # H1/H2 are the hydride positions of the pyox NiH2 library; the rest is BUNNY's
 # donor-atom convention (SI §4.3.1).
-SITES = ("N1", "N2", "C1", "C2", "H1", "H2", "Ni")
+# The chelate core, then the rest of the pyox ligand's two rings. The core four are NOT the
+# rings' own numbering - `N1` is the pyridine N1 but `C1` is its C2, and `C2`/`N2` are the
+# oxazoline's C2/N3 - which is why the ring labels jump to 3 and 4; see the library's spec.
+# Order matters only for `axes`, which takes the FIRST match: the core stays in front so a
+# name mentioning a core atom groups the way it always did. `_SITE_RE` below sorts by length
+# instead, so the longer token wins where one is a prefix of another.
+SITES = ("N1", "N2", "C1", "C2", "H1", "H2", "Ni",
+         "PyC3", "PyC4", "PyC5", "PyC6", "OxC4", "OxC5", "OxO")
 RADIUS_RE = re.compile(r"(?<![0-9])([0-9]\.[05])(?:A|Å)?(?![0-9])")
 
 

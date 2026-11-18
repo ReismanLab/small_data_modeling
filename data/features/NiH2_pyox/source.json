@@ -1,6 +1,6 @@
 {
   "path": "/Users/julesschleinitz/Desktop/NN_modeling_test/pyox_v1",
-  "note": "",
-  "connected_utc": "2026-10-22T03:43:41+00:00",
-  "file": "20261021_LNiH2_library_002_descriptors.csv"
+  "note": "Re-extracted 2026-11-11 with the oxazoline and pyridine ring atoms numbered and described (geometry + HOMA), and with H1/H2 on the trans rule by a real extraction rather than the column exchange of 2026-11-10 - which could not reach 72 sparse NBO lone-pair columns (lp3/lp4/lp5_H1) that have no H2 counterpart to swap with, and so left them on the pre-trans assignment.",
+  "connected_utc": "2026-11-12T03:57:43+00:00",
+  "file": "20261111_LNiH2_library_002_descriptors.csv"
 }

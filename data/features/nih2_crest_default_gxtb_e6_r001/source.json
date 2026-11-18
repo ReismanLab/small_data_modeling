@@ -1,6 +1,6 @@
 {
   "path": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-  "file": "20261109_nih2_crest_default_gxtb_e6_r001_descriptors.csv",
+  "file": "20261110_nih2_crest_default_gxtb_e6_r001_descriptors.csv",
   "note": "orca_descriptors pipeline, spec nih2_crest_default_gxtb_e6_r001.yaml",
   "pipeline": {
     "root": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",

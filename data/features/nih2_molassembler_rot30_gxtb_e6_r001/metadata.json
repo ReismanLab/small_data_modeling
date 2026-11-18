@@ -1,7 +1,7 @@
 {
   "name": "nih2_molassembler_rot30_gxtb_e6_r001",
   "label": "nih2 molassembler rot30 gxtb e6 r001",
-  "version": "20261110",
+  "version": "20261111",
   "description": "Produced by the orca_descriptors pipeline from nih2_molassembler_rot30_gxtb_e6_r001.yaml; one row per molecule, condensed over its conformers.",
   "ligand_column": "smiles",
   "identity_kind": "smiles",
@@ -18,7 +18,7 @@
     "computed_by": "Jules Schleinitz (Reisman group, Caltech)",
     "computed_on": "20261110",
     "source": "/Users/julesschleinitz/Desktop/orca_descriptors_prod",
-    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_molassembler_rot30_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261110_nih2_molassembler_rot30_gxtb_e6_r001_pruning.csv."
+    "notes": "Conformer ensembles and g-xTB single points run on the Caltech HPC cluster with orca_descriptors (orcadesc submit); descriptors extracted locally with `python -m desc_utils.run all --spec specs/nih2_molassembler_rot30_gxtb_e6_r001.yaml`. The conformer pruning is recorded in conformer_pruning and, per conformer, in the run's 20261110_nih2_molassembler_rot30_gxtb_e6_r001_pruning.csv. The H1/H2 labels were re-assigned on 2026-11-10 by the spec's `trans` block (desc_utils/trans.py), recorded in 20261110_nih2_molassembler_rot30_gxtb_e6_r001_trans.csv. The per-conformer descriptors were not recomputed: every H1 column has an H2 twin and the two were exchanged on the swapped conformers, then re-aggregated - exact, checked against a true re-extraction of 15 swapped conformers on all 255 numeric columns to better than 1e-6. Pre-change tables are in orca_descriptors_prod/pre_trans_backup/. RESOLVED 2026-11-11: the hemisphere pass and the trans pass were both run and the library was RE-EXTRACTED in full (24,721 conformers, 20261111_nih2_molassembler_rot30_gxtb_e6_r001_combined_descriptors.csv, aggregated to 114 x 1025). The numbering was re-derived from the pre-change table and reproduces the run's own records exactly - hemisphere 19 swapped, trans 16,551 swapped - and re-running both passes on the result now swaps 0 and 0, which is the idempotency control that found the original defect. What the re-extraction moved, against the previous aggregate: 620 of 664 N/C-site columns and 160 of 200 hydride-site columns changed, while 0 of the 103 columns that depend on neither labelling did - the control that says the change is the labelling and nothing else. The 48 octant and quadrant columns are present for the first time; their frame is defined by N1->N2, so they could never have been carried across by exchanging columns. NOTE on the file beside this one: scripts/refit_trans_hemisphere.sh hard-coded the date on its aggregate step, so after writing a correct 20261111 per-conformer table it re-condensed the STALE 20261110 one over the top, with no error and the right-looking row count (114 x 977, missing the 48 octant columns). 20261110_nih2_molassembler_rot30_gxtb_e6_r001_descriptors.csv is that stale aggregate and is superseded. The script now takes the table the extraction actually wrote and refuses if none postdates it."
   },
   "descriptor_groups": {
     "all": [],
@@ -48,7 +48,7 @@
       "C2",
       "N2"
     ],
-    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261110_nih2_molassembler_rot30_gxtb_e6_r001_atom_numbering_results.csv."
+    "_note": "Labelled by the pipeline's own numbering (smarts, 1-based), recorded per conformer in 20261111_nih2_molassembler_rot30_gxtb_e6_r001_atom_numbering_results.csv. N1/N2 (and C1/C2 with them) are BUNNY's convention: N2 is the bulkier donor by buried-volume hemispheres at 6.5 A, decided on each molecule's lowest conformer; pyox ligands keep N1 aromatic. H1/H2 are the donor each hydride is trans to: H1 is trans to N2 and H2 is trans to N1, decided per conformer from the H-Ni-N angles. Before 20261111 the hydride labels were the two atoms' positions in the xyz file and carried no chemical meaning, and the nitrogens had never been through the hemisphere pass."
   },
   "exclude_columns": [
     "inchi_folder",
