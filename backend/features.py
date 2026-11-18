@@ -61,6 +61,18 @@ REQUIRED_PROVENANCE = ["computed_by", "computed_on"]
 ID_COLUMNS = ("ligand_smiles", "smiles", "SMILES", "canonical_smiles")
 NAME_COLUMNS = ("ligand_name", "name", "label", "id", "ligand_id")
 
+# Second ways a SMILES-keyed library can name its molecules, tried in this order
+# when the canonical SMILES misses. Both exist because of one real failure: an
+# orca_descriptors table whose `smiles` held the dihydro species (the free
+# ligand perceived off the complex with the metal's valences filled by H), so
+# 0 of 41 pyox ligands matched while its own InChIKey column matched 38. The
+# InChIKey is computed from the query's canonical SMILES and compared whole,
+# stereo layer included; the `smiles_noH` cells are canonicalised exactly as the
+# main column is, so no comparison here is ever on text.
+INCHIKEY_COLUMNS = ("inchikey", "InChIKey", "INCHIKEY", "inchi_key", "inchi")
+NOH_SMILES_COLUMNS = ("smiles_noH",)
+INCHIKEY_RE = re.compile(r"^[A-Z]{14}-[A-Z]{10}-[A-Z]$")
+
 
 # --------------------------------------------------------------------------- #
 # loading
@@ -104,6 +116,10 @@ class FeatureSet:
         self.key = self.dir.name
         self._df: pd.DataFrame | None = None
         self._index: dict[str, int] | None = None
+        # {"inchikey": {key: row}, "smiles_noH": {canonical: row}}, see
+        # `_alternate_indexes`. Empty unless the library carries such a column.
+        self._alt: dict[str, dict[str, int]] = {}
+        self.alternate_report: dict = {}
 
         # A database can live elsewhere - typically a synced folder shared with
         # the group. data/features/<key>/source.json is then just a pointer, and
@@ -287,7 +303,66 @@ class FeatureSet:
                 df = df[df["_key"].notna()].drop_duplicates("_key", keep="first")
             self._df = df.reset_index(drop=True)
             self._index = {k: i for i, k in enumerate(self._df["_key"])}
+            if self.identity_kind == "smiles":
+                self._alt, self.alternate_report = self._alternate_indexes(
+                    self._df, self.meta.get("ligand_column"))
         return self._df
+
+    @staticmethod
+    def _alternate_indexes(df: pd.DataFrame, id_col: str | None):
+        """InChIKey and `smiles_noH` indexes onto the rows of `df`.
+
+        Built on the deduplicated frame, so a row number here is the same row
+        the main index would have served. A column is used as InChIKeys only if
+        most of its cells look like one - BUNNY-style tables call an InChIKey
+        column `inchi`, and a real InChI string must not be read as a key.
+        """
+        alt: dict[str, dict[str, int]] = {}
+        report: dict = {}
+        for col in INCHIKEY_COLUMNS:
+            if col not in df.columns or col == id_col:
+                continue
+            vals = df[col].astype("string").str.strip()
+            ok = vals.fillna("").str.fullmatch(INCHIKEY_RE.pattern)
+            if ok.mean() < 0.5:
+                continue
+            idx: dict[str, int] = {}
+            for i, (v, good) in enumerate(zip(vals, ok)):
+                if good and v not in idx:
+                    idx[v] = i
+            alt["inchikey"] = idx
+            report["inchikey"] = {"column": col, "n": len(idx)}
+            break
+        for col in NOH_SMILES_COLUMNS:
+            if col not in df.columns or col == id_col:
+                continue
+            idx = {}
+            for i, v in enumerate(df[col]):
+                k = chem.canonical_smiles(v) if isinstance(v, str) else None
+                if k and k not in idx:
+                    idx[k] = i
+            alt["smiles_noH"] = idx
+            report["smiles_noH"] = {"column": col, "n": len(idx)}
+            break
+        return alt, report
+
+    def _find(self, canonical: str) -> tuple[int, str | None]:
+        """Row for one canonical SMILES: exact, then InChIKey, then smiles_noH.
+
+        Returns the row and how it was found (None when exact).
+        """
+        j = (self._index or {}).get(canonical, -1)
+        if j >= 0 or not self._alt:
+            return j, None
+        ik = self._alt.get("inchikey")
+        if ik:
+            key = chem.inchikey(canonical)
+            if key and key in ik:
+                return ik[key], "inchikey"
+        noh = self._alt.get("smiles_noH")
+        if noh and canonical in noh:
+            return noh[canonical], "smiles_noH"
+        return -1, None
 
     @property
     def data_quality(self) -> dict:
@@ -459,8 +534,15 @@ class FeatureSet:
 
     # -- lookup ------------------------------------------------------------- #
     def has(self, canonical: str) -> bool:
+        """Present under this key, an InChIKey or `smiles_noH` - not the mirror.
+
+        The same lookup `rows_for` serves rows with, so the refusal in
+        `matrix_from_encoders` and the coverage count cannot disagree with it.
+        """
         _ = self.df
-        return canonical in (self._index or {})
+        if self.identity_kind != "smiles":
+            return canonical in (self._index or {})
+        return self._find(canonical)[0] >= 0
 
     def coverage_for(self, keys: list[str]) -> dict:
         """Two different kinds of gap, which need two different remedies.
@@ -473,6 +555,7 @@ class FeatureSet:
         """
         rows = self.rows_for(keys)
         via_mirror = rows.attrs.get("resolved_via_mirror", {})
+        via_alt = rows.attrs.get("resolved_via_alternate", {})
         prefix = f"{self.key}::"
         absent, partial = [], {}
         blank_columns: dict[str, int] = {}
@@ -490,9 +573,9 @@ class FeatureSet:
             if lg is None:
                 unusable_rows[i] = True
                 continue
-            # `has` is exact matching; a mirror-resolved ligand is not absent,
+            # `has` does not fold; a mirror-resolved ligand is not absent,
             # and saying otherwise would contradict the row `rows_for` just built.
-            if not self.has(lg) and lg not in via_mirror:
+            if not self.has(lg) and lg not in via_mirror and lg not in via_alt:
                 if lg not in absent:
                     absent.append(lg)
                 unusable_rows[i] = True
@@ -546,6 +629,10 @@ class FeatureSet:
             "n_resolved_via_mirror": len(via_mirror),
             "handed_descriptors_blanked": (sorted(self.handed_columns())
                                            if via_mirror else []),
+            # Found by InChIKey or `smiles_noH` after the canonical SMILES
+            # missed - usually a structure column that is not the molecule.
+            "resolved_via_alternate": via_alt,
+            "n_resolved_via_alternate": len(via_alt),
         }
 
     def handed_columns(self) -> list[str]:
@@ -577,23 +664,43 @@ class FeatureSet:
         invariant under reflection this is exact rather than approximate. The
         handedness-resolved ones are not, and `rows_for` blanks them.
         """
+        idx, via_mirror, _ = self.resolve_recorded(keys)
+        return idx, via_mirror
+
+    def resolve_recorded(self, keys: Iterable[str], fold_enantiomers: bool = True):
+        """`resolve`, plus the ligands found through a second identifier.
+
+        A miss on the canonical SMILES tries the library's InChIKey column, then
+        its `smiles_noH` column (see `INCHIKEY_COLUMNS`), and only then the
+        mirror image, through the same three. The third return value maps each
+        ligand found that way to `{"by": ..., "library_smiles": ...}` - never
+        silent, because a match on InChIKey is looser than one on the canonical
+        SMILES: standard InChI merges mobile-H tautomers.
+        """
         _ = self.df
-        index = self._index or {}
-        idx, via_mirror = [], {}
+        idx, via_mirror, via_alt = [], {}, {}
         # Reflecting an identifier is meaningless, so under a name key this is
         # exact matching and the fallback is skipped rather than attempted on
         # text. `coverage` reports the mode so a miss is not mistaken for a
         # library gap.
-        can_fold = identity.supports(self.identity_kind, "fold_enantiomers")
+        if self.identity_kind != "smiles":
+            index = self._index or {}
+            return [index.get(k, -1) for k in keys], {}, {}
+        can_fold = fold_enantiomers and identity.supports(
+            self.identity_kind, "fold_enantiomers")
         for k in keys:
-            j = index.get(k, -1)
+            j, how = self._find(k) if k else (-1, None)
             if j < 0 and k and can_fold:
                 mirror = stereo.mirror_smiles(k)
-                if mirror and mirror != k and mirror in index:
-                    j = index[mirror]
-                    via_mirror[k] = mirror
+                if mirror and mirror != k:
+                    j, how = self._find(mirror)
+                    if j >= 0:
+                        via_mirror[k] = mirror
+            if how:
+                via_alt[k] = {"by": how,
+                              "library_smiles": str(self._df["_key"].iloc[j])}
             idx.append(j)
-        return idx, via_mirror
+        return idx, via_mirror, via_alt
 
     def rows_for(self, keys: Iterable[str],
                  fold_enantiomers: bool = True) -> pd.DataFrame:
@@ -605,10 +712,7 @@ class FeatureSet:
         """
         keys = list(keys)
         df, cols = self.df, self.descriptor_columns
-        if fold_enantiomers:
-            idx, via_mirror = self.resolve(keys)
-        else:
-            idx, via_mirror = [(self._index or {}).get(k, -1) for k in keys], {}
+        idx, via_mirror, via_alt = self.resolve_recorded(keys, fold_enantiomers)
         out = pd.DataFrame(np.nan, index=range(len(idx)),
                            columns=[f"{self.key}::{c}" for c in cols])
         present = [(i, j) for i, j in enumerate(idx) if j >= 0]
@@ -623,6 +727,7 @@ class FeatureSet:
             rows = [i for i, k in enumerate(keys) if k in via_mirror]
             out.loc[rows, handed] = np.nan
         out.attrs["resolved_via_mirror"] = via_mirror
+        out.attrs["resolved_via_alternate"] = via_alt
         return out
 
 
@@ -1198,6 +1303,8 @@ def coverage(ligands: list[str], set_keys: list[str],
             "n_covered": c["n_complete"],
             "n_resolved_via_mirror": c["n_resolved_via_mirror"],
             "resolved_via_mirror": c["resolved_via_mirror"],
+            "n_resolved_via_alternate": c["n_resolved_via_alternate"],
+            "resolved_via_alternate": c["resolved_via_alternate"],
             "n_handed_descriptors_blanked": len(c["handed_descriptors_blanked"]),
             "n_missing": len(missing),
             "n_absent": len(c["absent"]),
@@ -1611,6 +1718,8 @@ def matrix_from_encoders(table: pd.DataFrame, plan: dict,
                 "identity_kind": fs.identity_kind,
                 "n_resolved_via_mirror": len(
                     rows.attrs.get("resolved_via_mirror", {})),
+                "resolved_via_alternate": rows.attrs.get(
+                    "resolved_via_alternate", {}),
             }
         elif kind == "reaction_fingerprint":
             from . import rxn_fingerprints as rf
@@ -1820,6 +1929,8 @@ def build_matrix(ligands: list[str], set_keys: list[str],
     blocks = [fs.rows_for(ligands) for fs in sets]
     folded = {fs.key: b.attrs.get("resolved_via_mirror", {})
               for fs, b in zip(sets, blocks)}
+    alternate = {fs.key: b.attrs.get("resolved_via_alternate", {})
+                 for fs, b in zip(sets, blocks)}
     X = pd.concat(blocks, axis=1)
     X.insert(0, "ligand_smiles", ligands)
 
@@ -1849,6 +1960,7 @@ def build_matrix(ligands: list[str], set_keys: list[str],
         # ones are blank, so they drop out through the normal missing-value path.
         "resolved_via_mirror": {k: v for k, v in folded.items() if v},
         "n_resolved_via_mirror": sum(len(v) for v in folded.values()),
+        "resolved_via_alternate": {k: v for k, v in alternate.items() if v},
         "handed_descriptors_blanked": sorted(
             {f"{fs.key}::{c}" for fs in sets if folded.get(fs.key)
              for c in fs.handed_columns()}),

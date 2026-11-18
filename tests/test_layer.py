@@ -862,6 +862,81 @@ def test_a_ligand_is_served_by_its_mirror_image():
     assert via == {wanted: stored}
 
 
+def _library_with(d: Path, frame: pd.DataFrame):
+    import json
+    from backend import features
+    frame.to_csv(d / "table.csv", index=False, encoding="utf-8")
+    (d / "metadata.json").write_text(json.dumps(
+        {"ligand_column": "smiles", "identity_kind": "smiles"}), encoding="utf-8")
+    return features.FeatureSet(d)
+
+
+def test_a_wrong_structure_column_is_rescued_by_the_libraries_own_inchikey():
+    """A real orca_descriptors table held the dihydro species in BOTH `smiles`
+    and `smiles_noH` (the free ligand perceived off the complex, the metal's
+    valences filled with H), so 0 of 41 pyox ligands matched while its `inchi`
+    column - InChIKeys - matched 38. The miss read as "not in the database".
+    The fallback must find it, record how, and count it covered."""
+    if not stereo.RDKIT:
+        return
+    import tempfile
+    from backend import chem
+    pyox = "CC(C)(C)[C@H]1COC(c2ccc(C(F)(F)F)cn2)=N1"
+    dihydro = "CC(C)(C)[C@H]1COC(=C2C=CC(C(F)(F)F)=CN2)N1"
+    fs = _library_with(Path(tempfile.mkdtemp()), pd.DataFrame({
+        "smiles": [dihydro, "CCO"], "smiles_noH": [dihydro, "CCO"],
+        "inchi": [chem.inchikey(pyox), chem.inchikey("CCO")], "a": [1.0, 2.0]}))
+    q = chem.canonical_smiles(pyox)
+    assert fs.has(q)
+    idx, via_mirror, via_alt = fs.resolve_recorded([q])
+    assert idx[0] == 0 and not via_mirror
+    assert via_alt[q]["by"] == "inchikey"
+    assert via_alt[q]["library_smiles"] == chem.canonical_smiles(dihydro)
+    cov = fs.coverage_for([q])
+    assert cov["absent"] == [] and cov["n_complete"] == 1
+    assert cov["n_resolved_via_alternate"] == 1
+
+
+def test_smiles_noH_is_compared_canonicalised_and_after_the_inchikey():
+    """The `smiles_noH` fallback must compare canonical SMILES on both sides:
+    `C1=CC=CN=C1` and `c1ccncc1` are one pyridine and a text comparison says
+    otherwise. And the order asked for is InChIKey first, so when the two point
+    at different rows the InChIKey decides."""
+    if not stereo.RDKIT:
+        return
+    import tempfile
+    from backend import chem
+    fs = _library_with(Path(tempfile.mkdtemp()), pd.DataFrame({
+        "smiles": ["CCCl", "CCBr"], "smiles_noH": ["C1=CC=CN=C1", "CCO"],
+        "a": [1.0, 2.0]}))
+    q = chem.canonical_smiles("[H]c1nc([H])c([H])c([H])c1[H]")   # explicit Hs
+    idx, _, via_alt = fs.resolve_recorded([q])
+    assert idx == [0] and via_alt[q]["by"] == "smiles_noH"
+
+    fs = _library_with(Path(tempfile.mkdtemp()), pd.DataFrame({
+        "smiles": ["CCCl", "CCBr"], "smiles_noH": ["c1ccncc1", "CCO"],
+        "inchikey": [chem.inchikey("CCO"), chem.inchikey("c1ccncc1")],
+        "a": [1.0, 2.0]}))
+    idx, _, via_alt = fs.resolve_recorded(["c1ccncc1"])
+    assert idx == [1] and via_alt["c1ccncc1"]["by"] == "inchikey"
+
+
+def test_an_inchi_string_column_is_not_read_as_inchikeys():
+    """BUNNY-style tables call an InChIKey column `inchi`, so the column is
+    accepted by its contents, not its name. A real InChI string compared with a
+    computed InChIKey would never match - harmless - but a column of anything
+    else must not become an identifier silently either."""
+    if not stereo.RDKIT:
+        return
+    import tempfile
+    fs = _library_with(Path(tempfile.mkdtemp()), pd.DataFrame({
+        "smiles": ["CCO", "CCN"],
+        "inchi": ["InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3", "InChI=1S/C2H7N/c1-2-3/h2-3H2,1H3"],
+        "a": [1.0, 2.0]}))
+    _ = fs.df
+    assert "inchikey" not in fs.alternate_report
+
+
 def test_handed_descriptors_are_not_carried_across_a_reflection():
     """Reflection permutes the octant and quadrant labels, so those 48 values
     belong to the other enantiomer and must NOT be transferred. Carrying them
