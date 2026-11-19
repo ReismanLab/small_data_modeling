@@ -30,6 +30,7 @@ step should consider the union - which is what `swap_groups` returns.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass
 
 # Character substitutions, applied longest-first. Chosen to stay readable.
@@ -243,12 +244,27 @@ def describe_groups(names: list[str]) -> dict:
 # for drawing. `Bond_Ni_N1` is measured on two atoms, `Angle_N1_Ni_N2` on three,
 # `Dihed_N1_C1_C2_N2` on four, and a picture that marks only the first is a
 # picture of the wrong thing.
-_SITE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(" + "|".join(sorted(SITES, key=len, reverse=True))
-    + r")(?![A-Za-z0-9])")
+@lru_cache(maxsize=64)
+def _site_re(extra: tuple[str, ...] = ()) -> re.Pattern:
+    """The site-token pattern: BUNNY's and pyox's labels plus a library's own.
+
+    A library labels its atoms in its spec - BnCl's are Cl, C1, C2, C3, A1, A2 -
+    and a token missing here is invisible to `measurement`, so `B1_C1-C3` was
+    drawn as two marked atoms while `B1_C1-C2` got its Sterimol arrows, and
+    `Bond_C1_Cl` no line while `Bond_C1_C2` had one. Longest first, so a token
+    that is a prefix of another (C1 of C10) never wins.
+    """
+    tokens = set(SITES) | {str(t) for t in extra if str(t).strip()}
+    return re.compile(r"(?<![A-Za-z0-9])("
+                      + "|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True))
+                      + r")(?![A-Za-z0-9])")
+
+
+_SITE_RE = _site_re()
 
 # kind -> how many atoms it is measured on, and what to draw.
 ARITY = {"distance": 2, "angle": 3, "dihedral": 4, "axis": 2, "sphere": 1,
+         "vibration": 2,
          "pyramid": 1, "surface": 1,
          # A sector names ONE atom - the centre of the sphere. The two or three
          # further atoms its frame needs are not in the name: they are the
@@ -266,7 +282,7 @@ SECTOR_RE = re.compile(
     re.IGNORECASE)
 
 
-def sites_in(name: str) -> list[str]:
+def sites_in(name: str, sites: tuple[str, ...] = ()) -> list[str]:
     """Every site token in a descriptor name, in the order it is written.
 
     The order is the name's own and is not normalised: `Sterimol_Ni_N1_L` is
@@ -275,7 +291,7 @@ def sites_in(name: str) -> list[str]:
     """
     _, rest = _strip_set_prefix(name)
     out, seen = [], set()
-    for m in _SITE_RE.finditer(rest):
+    for m in _site_re(tuple(sorted(set(sites)))).finditer(rest):
         token = m.group(1)
         if token not in seen:           # a name never repeats a site; keeping
             seen.add(token)             # the first occurrence is defensive
@@ -301,7 +317,7 @@ def strip_condensation(name: str) -> str:
 _strip_condensation = strip_condensation          # the name it had when private
 
 
-def measurement(name: str) -> dict:
+def measurement(name: str, sites: tuple[str, ...] = ()) -> dict:
     """How this descriptor is measured, for drawing it on a 3D structure.
 
     kind is one of:
@@ -309,6 +325,8 @@ def measurement(name: str) -> dict:
         distance   a bond or non-bonded separation: a line through two atoms
         angle      three atoms, two lines meeting at the middle one
         dihedral   four atoms, three lines
+        vibration  a normal mode picked for an atom pair (`vib_freq_C1-C2`,
+                   `vib_amp_bend_Cl-C3`): the mode, animated, with the pair marked
         axis       a Sterimol-family quantity, measured along a vector between
                    two atoms (L, B1, B5, Bmin, Bmax and their angle)
         sphere     buried volume: a sphere of the stated radius on one atom
@@ -324,10 +342,12 @@ def measurement(name: str) -> dict:
 
     `sites` is truncated to the kind's arity, so a name mentioning more tokens
     than the quantity uses cannot produce a line to an atom it does not touch.
+
+    The `sites` argument is the library's own atom labels (see `_site_re`).
     """
     _, rest = _strip_set_prefix(name)
     stem = _strip_condensation(rest)
-    found = sites_in(stem)
+    found = sites_in(stem, sites)
     low = stem.lower()
     m = RADIUS_RE.search(stem)
     radius = float(m.group(1)) if m else None
@@ -346,6 +366,11 @@ def measurement(name: str) -> dict:
         kind = sector["kind"]
     elif radius is not None and "vbur" in low and found:
         kind = "sphere"
+    elif len(found) >= 2 and low.startswith(("vib_freq", "vib_amp")):
+        # DescriPyTor's stretch/bend descriptors: the frequency, or the
+        # amplitude, of the normal mode that moves this atom pair the most
+        # inside a frequency window. The picture is that mode, animated.
+        kind = "vibration"
     elif len(found) >= 4 and low.startswith("dihed"):
         kind = "dihedral"
     elif len(found) >= 3 and low.startswith("angle"):

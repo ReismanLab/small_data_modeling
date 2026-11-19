@@ -343,3 +343,24 @@ dl.kv dd { margin: 0; }
    instead of taking the grid's one-line-with-ellipsis rule. */
 table.grid.summary td { white-space: normal; max-width: none; }
 table.grid.summary td:first-child { white-space: nowrap; color: var(--muted); width: 1%; }
+
+/* Descriptors step: where the descriptors come from, one tab at a time. */
+.source-tabs { display: flex; flex-wrap: wrap; gap: 0; margin-top: 10px;
+               border-bottom: 1px solid var(--line); }
+.source-tabs button { border: 0; border-bottom: 2px solid transparent; background: none;
+                      color: var(--muted); padding: 8px 14px; font-size: 13px;
+                      cursor: pointer; margin-bottom: -1px; }
+.source-tabs button.on { color: var(--blue); border-bottom-color: var(--blue);
+                         font-weight: 600; }
+/* One database: the checklist row on the left, its shared fragment on the right. */
+.lib-row { display: flex; gap: 14px; align-items: flex-start;
+           border-bottom: 1px solid var(--line); }
+.lib-row:last-child { border-bottom: none; }
+.lib-row .pick { border-bottom: none; }
+.lib-core { width: 200px; flex-shrink: 0; padding: 6px 0; font-size: 11px;
+            text-align: center; }
+.lib-core svg { max-width: 100%; height: auto; }
+.lib-core .caption { color: var(--muted); }
+.lib-manage { margin-top: 6px; }
+.lib-manage summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+@media (max-width: 720px) { .lib-row { flex-wrap: wrap; } .lib-core { width: 100%; } }

@@ -95,7 +95,7 @@ def descriptor_map(run_dir, name: str, candidate_id: str | None = None) -> dict:
         "candidate_id": model.get("candidate_id"),
         "used_by_this_model": name in (model.get("features") or []),
         "schematic": schematics.for_name(name),
-        "site": {"token": names.axes(col).get("site"), "status": "unmapped",
+        "site": {"token": _site_token(name, col), "status": "unmapped",
                  "map_source": None, "note": None},
         "conformers": None,
         "core": None, "molecules": [], "n_train_molecules": 0,
@@ -209,6 +209,21 @@ def _fs(name: str):
     set_key = str(name).partition("::")[0]
     lib = set_key.split(".", 1)[1] if "." in set_key else set_key
     return features.get_set(lib)
+
+
+def _site_token(name: str, col: str) -> str | None:
+    """The first site the descriptor names, in its library's own vocabulary.
+
+    `names.axes` knows only BUNNY's and pyox's labels, so on a library that
+    labels its atoms Cl, C3, A1 the gallery said "this descriptor's name
+    carries no site token" for `vib_freq_bend_Cl-C3`.
+    """
+    try:
+        labels = conformers.site_labels(_fs(name))
+    except Exception:                                # noqa: BLE001
+        labels = ()
+    found = names.sites_in(col, labels)
+    return found[0] if found else names.axes(col).get("site")
 
 
 def _site_map_for(name: str, smiles_list):
