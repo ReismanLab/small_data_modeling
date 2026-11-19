@@ -77,6 +77,23 @@ INCHIKEY_RE = re.compile(r"^[A-Z]{14}-[A-Z]{10}-[A-Z]$")
 # --------------------------------------------------------------------------- #
 # loading
 # --------------------------------------------------------------------------- #
+# Numeric columns a calculation writes that are not properties of the molecule.
+# Compute time (`dft_cpu_hours`, `dft_oxidation_cpu_hours`, ...) measures the
+# cluster. A total SCF energy (`SCF_energy_min`, `SCF_energy_orca_boltz`, ...)
+# scales with the number of electrons, so between two ligands it mostly counts
+# atoms. Both are matched by name, condensation suffix included, and never
+# offered for modelling; the conformer views still read SCF_energy from the
+# per-conformer table, which this does not touch.
+NOT_DESCRIPTOR_SUBSTRINGS = ("cpu_hours",)
+NOT_DESCRIPTOR_PREFIXES = ("scf_energy",)
+
+
+def is_not_a_descriptor(column: str) -> bool:
+    c = str(column).strip().lower()
+    return (any(s in c for s in NOT_DESCRIPTOR_SUBSTRINGS)
+            or c.startswith(NOT_DESCRIPTOR_PREFIXES))
+
+
 def _read(path: Path) -> pd.DataFrame:
     if path.suffix == ".parquet":
         return pd.read_parquet(path)
@@ -438,7 +455,8 @@ class FeatureSet:
         if idc:
             skip.add(idc)
         return [c for c in self.df.columns
-                if c not in skip and pd.api.types.is_numeric_dtype(self.df[c])]
+                if c not in skip and not is_not_a_descriptor(c)
+                and pd.api.types.is_numeric_dtype(self.df[c])]
 
     def groups(self) -> dict[str, list[str]]:
         """descriptor -> group mapping from metadata, restricted to real columns.

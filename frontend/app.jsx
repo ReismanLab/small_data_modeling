@@ -1447,8 +1447,8 @@ function StepData({ session, setSession, setSessionStay, setError, catalog,
 /* --------------------------------------------------- step 2: descriptors --- */
 /* Connecting a database that lives elsewhere - typically a synced group folder.
    Only the path is stored; no descriptor value is copied into the project. */
-function ConnectStore({ onDone, setError }) {
-  const [open, setOpen] = useState(false);
+function ConnectStore({ onDone, setError, startOpen = false }) {
+  const [open, setOpen] = useState(startOpen);
   const [key, setKey] = useState("");
   const [path, setPath] = useState("");
   const [note, setNote] = useState("");
@@ -1764,8 +1764,8 @@ function StructureStore({ fs, setError }) {
    the SMILES list). A dry run comes first, so the size is confirmed before
    anything moves; nothing is written on the cluster and no password is ever
    asked for - a key loaded with ssh-add is the only way in. */
-function ClusterSync({ onDone, setError, preset }) {
-  const [open, setOpen] = useState(!!preset);
+function ClusterSync({ onDone, setError, preset, startOpen = false }) {
+  const [open, setOpen] = useState(!!preset || startOpen);
   const [env, setEnv] = useState(null);
   const [f, setF] = useState({ repo: "", spec: "", config: "", host: "",
                                library_dir: "", python: "", key: "", jobs: 4,
@@ -2118,13 +2118,19 @@ function GapsWindow({ setKey, session, cov, setError, onClose, onRequest, onRefr
   );
 }
 
-function ConnectPipeline({ onDone, setError }) {
-  const [open, setOpen] = useState(false);
+function ConnectPipeline({ onDone, setError, startOpen = false }) {
+  const [open, setOpen] = useState(startOpen);
   const [path, setPath] = useState("");
   const [roots, setRoots] = useState([]);
   const [found, setFound] = useState(null);
   const [busy, setBusy] = useState(false);
   const [names, setNames] = useState({});
+  // What each Connect click produced. Without it a successful connect changed
+  // nothing on screen - the panel stays open on the same row, and reconnecting
+  // an existing name leaves the database list looking identical - so it read
+  // as a button that did nothing.
+  const [connecting, setConnecting] = useState(null);
+  const [connected, setConnected] = useState({});
 
   useEffect(() => { let dead = false;
     api("/api/features/pipelines")
@@ -2143,13 +2149,15 @@ function ConnectPipeline({ onDone, setError }) {
   };
 
   const add = async (lib) => {
-    setBusy(true); setError(null);
+    setBusy(true); setError(null); setConnecting(lib.name);
     try {
-      await post("/api/features/pipelines/install",
-                 { path: found.root, name: lib.name,
-                   key: names[lib.name] || lib.name });
+      const r = await post("/api/features/pipelines/install",
+                           { path: found.root, name: lib.name,
+                             key: names[lib.name] || lib.name });
+      setConnected({ ...connected, [lib.name]: r });
       onDone();
-    } catch (e) { setError(e.message); } finally { setBusy(false); }
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); setConnecting(null); }
   };
 
   if (!open) return (
@@ -2211,7 +2219,15 @@ function ConnectPipeline({ onDone, setError }) {
             </td>
             <td>{lib.has_descriptors &&
               <button className="ghost" disabled={busy}
-                      onClick={() => add(lib)}>Connect</button>}</td>
+                      onClick={() => add(lib)}>
+                {connecting === lib.name ? "Connecting…"
+                  : connected[lib.name] ? "Reconnect" : "Connect"}</button>}
+              {connected[lib.name] && <div style={{ fontSize: 11, marginTop: 4 }}>
+                <span className="tag pass">connected</span> as{" "}
+                <b>{connected[lib.name].key}</b>: {connected[lib.name].n_ligands}{" "}
+                molecules, {connected[lib.name].n_descriptors} descriptors,{" "}
+                {connected[lib.name].geometries_connected
+                  ? "3D structures linked" : "no 3D structures"}.</div>}</td>
           </tr>)}
         </tbody>
       </table>}
@@ -2488,8 +2504,8 @@ function PrefilterPanel({ session, featureSets, drop, dropCols, spec, setSpec,
    An entry that cannot be downloaded is listed WITH the reason rather than
    omitted - a chemist looking for anilines or Auto-QChem should learn what
    happened to it, not conclude the app never heard of it. */
-function RemoteLibraries({ setError, onInstalled }) {
-  const [open, setOpen] = useState(false);
+function RemoteLibraries({ setError, onInstalled, startOpen = false }) {
+  const [open, setOpen] = useState(startOpen);
   const [cat, setCat] = useState(null);
   const [busy, setBusy] = useState(null);
   const [done, setDone] = useState(null);
@@ -2646,6 +2662,75 @@ does not.">key</th>
   );
 }
 
+/* The fragment every molecule of a database shares, drawn beside it, so a
+   chemist can see at a glance what kind of molecule the database is about. */
+function LibraryCore({ fsKey }) {
+  const [d, setD] = useState(null);
+  useEffect(() => { let dead = false; setD(null);
+    api(`/api/features/${fsKey}/core`)
+      .then(r => { if (!dead) setD(r); })
+      .catch(() => { if (!dead) setD({ svg: null, note: "Could not be drawn." }); });
+    return () => { dead = true; }; }, [fsKey]);
+  if (!d) return <div className="lib-core muted">drawing...</div>;
+  if (!d.svg) return <div className="lib-core muted">
+    {d.note || "No fragment is shared by every molecule."}</div>;
+  return (
+    <div className="lib-core">
+      <div dangerouslySetInnerHTML={{ __html: d.svg }} />
+      <div className="caption">Shared by all {d.n_molecules} molecules
+        {Object.entries(d.variable || {}).map(([k, els]) =>
+          <span key={k}> &middot; {k} = {els.join(" or ")}</span>)}
+        {d.note && <div className="muted">{d.note}</div>}</div>
+    </div>
+  );
+}
+
+/* Everything about one database that is not needed to pick it: what it is, how
+   it was computed, what its provenance is missing, how its descriptors vary
+   across conformers. Shown behind the database's "i". */
+function LibraryAbout({ fs, sessionId, setError, expert }) {
+  return (
+    <div onClick={e => e.stopPropagation()}>
+      {fs.description && <p style={{ margin: "0 0 6px" }}>{fs.description}</p>}
+      {!fs.metadata_ok && <p style={{ margin: "0 0 6px" }}>
+        <b>Provenance incomplete:</b> {(fs.metadata_problems || []).join("; ")}.
+        Models built on it are not fully reproducible until these are filled in.</p>}
+      <b>How these numbers were computed</b>
+      <dl className="kv" style={{ marginTop: 6 }}>
+        {Object.entries(fs.computation || {}).map(([k, v]) =>
+          <React.Fragment key={k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
+        {Object.entries(fs.provenance || {}).map(([k, v]) =>
+          <React.Fragment key={"p" + k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
+        {fs.citation && <><dt>citation</dt><dd>{fs.citation}</dd></>}
+        {fs.external && <><dt>read from</dt><dd>{fs.location}</dd></>}
+        <dt>groups</dt><dd>{Object.keys(fs.groups || {}).length}</dd>
+        <dt>layout</dt><dd>{fs.layout}</dd>
+      </dl>
+      {fs.store && <dl className="kv" style={{ marginTop: 8 }}>
+        <dt>version</dt><dd>{fs.store.version} ({fs.store.version_hash})</dd>
+        {(fs.store.batches || []).slice(-6).reverse().map(b =>
+          <React.Fragment key={b.n}>
+            <dt>batch {b.n}</dt>
+            <dd>{b.n_rows} rows, {(b.added_utc || "").slice(0, 10)}
+              {b.note ? ` - ${b.note}` : ""}</dd>
+          </React.Fragment>)}
+      </dl>}
+      {expert && <DescriptorSpreadStore fs={fs} sessionId={sessionId}
+                                        setError={setError} />}
+    </div>
+  );
+}
+
+/* Where descriptors come from. One tab is open at a time: the four ways in
+   used to be stacked down the page under the database list, which put the
+   coverage check and its choices at the bottom of a long scroll. */
+const DESCRIPTOR_SOURCES = [
+  ["available", "Use available databases"],
+  ["local", "Connect a local descriptor set"],
+  ["cluster", "Connect a descriptor set from the cluster"],
+  ["download", "Download a published library"],
+];
+
 function StepFeatures({ session, chosen, setChosen, setError, goNext,
                         spec, setSpec }) {
   const [sets, setSets] = useState([]);
@@ -2667,6 +2752,7 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
   const [batch, setBatch] = useState(null);
   const [gapsFor, setGapsFor] = useState(null);   // the library the gaps window is open on
   const expert = useUiMode() === "expert";
+  const [source, setSource] = useState("available");
 
   const loadSets = useCallback(() => {
     api("/api/features").then(d => setSets(d.feature_sets))
@@ -2727,74 +2813,17 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
   return (
     <>
       <div className="card">
-        <h2>Descriptor sets</h2>
-        <p className="hint">Each of these is a database of computed descriptors carrying
-          its own record of how it was produced. Pick one or several - descriptors from
-          several sets are simply used side by side.</p>
-        {sets.length === 0 && <p className="muted">
-          No descriptor database yet. Connect one below, or see the README in
-          data/features/ for the two files each database needs.</p>}
-        {sets.map(fs => (
-          <Pick key={fs.key} on={chosen.includes(fs.key)} disabled={!fs.usable}
-                onClick={() => toggle(fs.key)} label={fs.label}
-                desc={fs.description || fs.metadata_error}
-                meta={fs.usable
-                  ? `${fs.n_ligands} molecules - ${fs.n_descriptors} descriptors - ` +
-                    `${Object.keys(fs.groups || {}).length} groups - version ${fs.version || "?"}` +
-                    (fs.store ? ` - ${fs.store.n_batches} batches, last added ` +
-                      `${(fs.store.last_added || "").slice(0, 10)}` : "") +
-                    (fs.external ? ` - ${fs.location}` : "")
-                  : fs.metadata_error}>
-            {fs.usable && <>
-              {!fs.metadata_ok && <div className="issue warning" style={{ marginTop: 8 }}>
-                <b>Incomplete provenance metadata</b>
-                <div className="fix">{(fs.metadata_problems || []).join("; ")}. Models
-                  built on this database will not be fully reproducible until these are
-                  filled in.</div>
-              </div>}
-              {(fs.store && fs.store.problems || []).length > 0 &&
-                <div className="issue warning" style={{ marginTop: 8 }}>
-                  <b>Some batches are not readable right now</b>
-                  <div className="fix">{fs.store.problems.join(" ")}</div>
-                </div>}
-              <details onClick={e => e.stopPropagation()}>
-                <summary>How these numbers were computed</summary>
-                <dl className="kv" style={{ marginTop: 8 }}>
-                  {Object.entries(fs.computation || {}).map(([k, v]) =>
-                    <React.Fragment key={k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
-                  {Object.entries(fs.provenance || {}).map(([k, v]) =>
-                    <React.Fragment key={"p" + k}><dt>{k}</dt><dd>{String(v)}</dd></React.Fragment>)}
-                  {fs.citation && <><dt>citation</dt><dd>{fs.citation}</dd></>}
-                  {fs.external && <><dt>read from</dt><dd>{fs.location}</dd></>}
-                  <dt>layout</dt><dd>{fs.layout}</dd>
-                </dl>
-                {fs.store && <dl className="kv" style={{ marginTop: 8 }}>
-                  <dt>version</dt><dd>{fs.store.version} ({fs.store.version_hash})</dd>
-                  {(fs.store.batches || []).slice(-6).reverse().map(b =>
-                    <React.Fragment key={b.n}>
-                      <dt>batch {b.n}</dt>
-                      <dd>{b.n_rows} rows, {(b.added_utc || "").slice(0, 10)}
-                        {b.note ? ` - ${b.note}` : ""}</dd>
-                    </React.Fragment>)}
-                </dl>}
-              </details>
-            </>}
-            {/* also offered for an empty store: the first batch has to get in
-                somehow, and that is exactly when the set is not yet usable */}
-            {expert && <>
-            <StructureStore fs={fs} setError={setError} />
-            <DescriptorSpreadStore fs={fs} sessionId={session.session_id}
-                                   setError={setError} />
-            <AddBatch fs={fs} setError={setError}
-              onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
-            <RemoveSet fs={fs} setError={setError}
-              onDone={() => { setChosen(chosen.filter(k => k !== fs.key)); setCov(null); loadSets(); }} />
-            </>}
-            {!fs.usable && fs.layout === "append-only-batches" &&
-              <div className="muted" style={{ marginTop: 6 }}>
-                Connected, but empty so far — add a first batch of descriptors.</div>}
-          </Pick>
-        ))}
+        <Info title="Descriptor sets"><p className="hint">Each database holds
+          computed descriptors and its own record of how they were produced. Tick
+          one or several - their descriptors are used side by side.</p></Info>
+        <div className="source-tabs" role="tablist">
+          {DESCRIPTOR_SOURCES.map(([k, label]) =>
+            <button type="button" key={k} role="tab" aria-selected={source === k}
+                    className={source === k ? "on" : ""}
+                    onClick={() => setSource(k)}>
+              {label}{k === "available" && sets.length ? ` (${sets.length})` : ""}
+            </button>)}
+        </div>
         <div className="row" style={{ marginTop: 12 }}>
           {expert
             ? <button className="primary" onClick={check} disabled={!chosen.length || busy}>
@@ -2802,20 +2831,22 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
               </button>
             : <span className="muted">{busy ? "Checking your molecules..."
                 : chosen.length ? "" : "Tick a database - your molecules are checked against it straight away."}</span>}
-          <ConnectStore setError={setError}
-            onDone={() => { setCov(null); loadSets(); }} />
+          <span className="muted">{chosen.length
+            ? `Ticked: ${chosen.map(k => (sets.find(x => x.key === k) || {}).label || k).join(", ")}`
+            : "Nothing ticked yet."}</span>
+          {/* Beside the check, not at the bottom of the page: the coverage
+              choices it acts on appear directly below this row. */}
+          {cov && <span className="row" style={{ marginLeft: "auto", gap: 8 }}>
+            {keptMolecules < 10 && <span className="issue warning">
+              you lazy you have less than 10 datapoints!</span>}
+            <button type="button" className="primary"
+                    onClick={() => goNext(drop, dropCols)}
+                    disabled={keptMolecules < 1}>
+              Continue with {keptMolecules} molecule{keptMolecules === 1 ? "" : "s"}
+              {keptRows > keptMolecules ? ` (${keptRows} rows)` : ""}
+            </button>
+          </span>}
         </div>
-        <ClusterSync setError={setError}
-          onDone={() => { setCov(null); loadSets(); }} />
-        {expert && <>
-        <ConnectPipeline setError={setError}
-          onDone={() => { setCov(null); loadSets(); }} />
-        <RemoteLibraries setError={setError}
-          onInstalled={() => { setCov(null); loadSets(); }} />
-        </>}
-        {!expert && <p className="muted" style={{ marginTop: 8 }}>Downloading a published
-          library, connecting a whole descriptor pipeline, and the per-database tools are
-          in Expert mode.</p>}
         {/* This whole step is optional when the descriptors are columns of the
             uploaded file. Without saying so, a chemist who ticked their own
             columns on the Data step is stuck here being asked to pick a
@@ -2848,8 +2879,6 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             </div>
           </div>}
       </div>
-
-      {batch && <div className="card"><BatchReport r={batch} /></div>}
 
       {cov && <div className="card">
         <h2>Coverage{cov.on_row_key === false && <span className="muted"
@@ -2985,26 +3014,67 @@ function StepFeatures({ session, chosen, setChosen, setError, goNext,
             columns instead of ligands makes previously-incomplete ligands
             complete, so `n_complete` is the wrong number for that option. */}
       </div>}
+      <div className="card">
+        {source === "available" && <>
+          {sets.length === 0 && <p className="muted">
+            No descriptor database yet - connect or download one from the tabs above.</p>}
+          {sets.map(fs => (
+            <div key={fs.key} className="lib-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <Pick on={chosen.includes(fs.key)} disabled={!fs.usable}
+                      onClick={() => toggle(fs.key)} label={fs.label}
+                      desc={fs.usable
+                        ? <LibraryAbout fs={fs} sessionId={session.session_id}
+                                        setError={setError} expert={expert} />
+                        : fs.metadata_error}
+                      meta={fs.usable
+                        ? `${fs.n_ligands} molecules - ${fs.n_descriptors} descriptors`
+                          + (fs.version ? ` - v${fs.version}` : "")
+                        : fs.metadata_error}>
+                  {fs.usable && (fs.store && fs.store.problems || []).length > 0 &&
+                    <div className="issue warning" style={{ marginTop: 8 }}>
+                      <b>Some batches are not readable right now</b>
+                      <div className="fix">{fs.store.problems.join(" ")}</div>
+                    </div>}
+                  {!fs.usable && fs.layout === "append-only-batches" &&
+                    <div className="muted" style={{ marginTop: 6 }}>
+                      Connected, but empty so far - add a first batch under Manage.</div>}
+                  {/* also offered for an empty store: the first batch has to get
+                      in somehow, and that is exactly when the set is not yet usable */}
+                  {expert && <details className="lib-manage">
+                    <summary>Manage</summary>
+                    <StructureStore fs={fs} setError={setError} />
+                    <AddBatch fs={fs} setError={setError}
+                      onDone={(r) => { setBatch(r); setCov(null); loadSets(); }} />
+                    <RemoveSet fs={fs} setError={setError}
+                      onDone={() => { setChosen(chosen.filter(k => k !== fs.key)); setCov(null); loadSets(); }} />
+                  </details>}
+                </Pick>
+              </div>
+              {fs.usable && <LibraryCore fsKey={fs.key} />}
+            </div>
+          ))}
+        </>}
+        {source === "local" && <>
+          <ConnectStore startOpen setError={setError} onDone={() => { setCov(null); loadSets(); }} />
+          <div style={{ marginTop: 12 }}>
+            <ConnectPipeline startOpen setError={setError} onDone={() => { setCov(null); loadSets(); }} />
+          </div>
+        </>}
+        {source === "cluster" && <ClusterSync startOpen setError={setError}
+          onDone={() => { setCov(null); loadSets(); }} />}
+        {source === "download" && <RemoteLibraries startOpen setError={setError}
+          onInstalled={() => { setCov(null); loadSets(); }} />}
+      </div>
+
+      {batch && <div className="card"><BatchReport r={batch} /></div>}
+
       {expert
         ? <PrefilterPanel session={session} featureSets={chosen} drop={drop}
                           dropCols={dropCols}
             spec={spec} setSpec={setSpec} setError={setError} />
         : cov && <DefaultPrefilterLine session={session} featureSets={chosen}
                    drop={drop} dropCols={dropCols} spec={spec} />}
-      {cov && <div className="card">
-        <div className="row" style={{ marginTop: 12 }}>
-          <button type="button" className="primary"
-                  onClick={() => goNext(drop, dropCols)}
-                  disabled={keptMolecules < 8}>
-            Continue with {keptMolecules} molecule{keptMolecules === 1 ? "" : "s"}
-            {keptRows > keptMolecules ? ` (${keptRows} rows)` : ""}
-          </button>
-          {keptMolecules < 8 && <span className="muted">
-            At least 8 distinct molecules are needed to model anything. This option
-            leaves {keptMolecules}
-            {keptRows > keptMolecules ? ` (over ${keptRows} rows)` : ""}.</span>}
-        </div>
-      </div>}
 
       {message && <div className="card"><div className="issue info">
         <b>Calculation requested</b><div className="fix">{message}</div></div></div>}
@@ -5432,6 +5502,41 @@ const BURIED_KINDS = { sphere: 1, ...SECTOR_PARTITIONS };
    colour of a value does not depend on how extreme the other end happens to
    be on this particular molecule. */
 const FUKUI_KINDS = [["f_zero", "f\u2070"], ["f_plus", "f\u207a"], ["f_minus", "f\u207b"]];
+/* Atomic charges of the neutral molecule, drawn on the same diverging scale as
+   the Fukui indices. Keys are `q_` + the backend's charge-set name. */
+const CHARGE_KINDS = [["q_mulliken", "Mulliken"], ["q_loewdin", "L\u00f6wdin"],
+                      ["q_hirshfeld", "Hirshfeld"], ["q_chelpg", "CHELPG"],
+                      ["q_nbo", "NPA"]];
+/* Descriptors whose picture is a frontier orbital: the energies themselves and
+   everything conceptual DFT builds from them. */
+const ORBITAL_RE = /homo|lumo|gap|hardness|softness|electronegativ|electrophilic|chemical_potential|ionization|electron_affinity/i;
+const ORBITAL_POS = "#2a6fdb", ORBITAL_NEG = "#e0662d";
+const VIB_COLOUR = "#d97706";
+const DIPOLE_COLOUR = "#7c3aed";
+const DIPOLE_SCALE = 0.6;   // A of arrow per debye
+const VIB_SCALE = 1.2;      // A of animated displacement per unit of the mode vector
+const VIB_ARROW = 2.5;      // A of arrow per unit of the mode vector
+
+/* The atom colouring that IS this descriptor, so a charge or Fukui column opens
+   on its own map rather than on plain elements. */
+function colourKindFor(name) {
+  const n = String(name).split("::").pop().toLowerCase();
+  if (n.startsWith("fplus")) return "f_plus";
+  if (n.startsWith("fminus")) return "f_minus";
+  if (n.startsWith("fzero")) return "f_zero";
+  if (/^(cm5|hirshfeld)_/.test(n)) return "q_hirshfeld";
+  if (/^mulliken_/.test(n)) return "q_mulliken";
+  if (/^loewdin_/.test(n)) return "q_loewdin";
+  if (/^chelpg_/.test(n)) return "q_chelpg";
+  if (/^(npa_|charge_nbo)/.test(n)) return "q_nbo";
+  return null;
+}
+function atomValues(d, kind) {
+  const f = d && d.fukui;
+  if (!f || !kind) return null;
+  if (kind.startsWith("q_")) return (f.charges || {})[kind.slice(2)] || null;
+  return f.ok ? f[kind] : null;
+}
 
 function fukuiColour(v, vmax) {
   if (v === null || v === undefined || !vmax) return "0xcccccc";
@@ -5878,12 +5983,18 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
   // change restyles; putting it in the first would rebuild the viewer and
   // zoomTo on every step of the transparency slider, throwing away the view
   // the chemist is dragging the slider to look at.
-  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour,
-                                                 !!m.pickable, m.geometry || null,
-                                                 m.marks || null]), show]);
   const marks = JSON.stringify([models.map(m => [m.siteAtom, m.marks || [],
                                                  m.picks || [], m.fukui || null,
                                                  m.opacity]), show]);
+  // An animated mode is a set of frames copied from the styled atoms, so a
+  // restyle cannot reach them: while one plays, the marking rebuilds instead.
+  const animating = !!show.vibAnimate && models.some(m => m.vibration);
+  const shape = JSON.stringify([models.map(m => [m.xyz, m.colour,
+                                                 !!m.pickable, m.geometry || null,
+                                                 m.marks || null, m.cubeKey || null,
+                                                 m.vibration ? m.vibration.length : 0,
+                                                 m.dipole ? m.dipole.vector : null]),
+                                show, animating ? marks : null]);
 
   const styleFor = (m, i) => {
     const op = m.opacity === undefined ? 1 : m.opacity;
@@ -5953,8 +6064,40 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
                                         backgroundOpacity: 0.85 });
         });
       });
+      let anim = false;
+      models.forEach((m, i) => {
+        const gm = built.current[i];
+        if (m.dipole) {
+          const [ox, oy, oz] = m.dipole.origin, [vx, vy, vz] = m.dipole.vector;
+          v.addArrow({ start: { x: ox, y: oy, z: oz },
+                       end: { x: ox + vx * DIPOLE_SCALE, y: oy + vy * DIPOLE_SCALE,
+                              z: oz + vz * DIPOLE_SCALE },
+                       radius: 0.08, color: DIPOLE_COLOUR });
+          v.addLabel(`${m.dipole.total.toFixed(2)} D`, {
+            position: { x: ox + vx * DIPOLE_SCALE, y: oy + vy * DIPOLE_SCALE,
+                        z: oz + vz * DIPOLE_SCALE },
+            fontSize: 11, fontColor: "white", backgroundColor: DIPOLE_COLOUR,
+            backgroundOpacity: 0.85, inFront: true });
+        }
+        if (m.cube) [[m.iso, ORBITAL_POS], [-m.iso, ORBITAL_NEG]].forEach(([iv, col]) =>
+          v.addVolumetricData(m.cube, "cube", { isoval: iv, color: col, opacity: 0.75 }));
+        if (!m.vibration) return;
+        const atoms = gm.selectedAtoms({});
+        m.vibration.forEach((dv, ai) => {
+          const at = atoms[ai];
+          if (!at) return;
+          at.dx = dv[0] * VIB_SCALE; at.dy = dv[1] * VIB_SCALE; at.dz = dv[2] * VIB_SCALE;
+          if (show.vibArrows && Math.hypot(dv[0], dv[1], dv[2]) > 0.03)
+            v.addArrow({ start: { x: at.x, y: at.y, z: at.z },
+                         end: { x: at.x + dv[0] * VIB_ARROW, y: at.y + dv[1] * VIB_ARROW,
+                                z: at.z + dv[2] * VIB_ARROW },
+                         radius: 0.05, color: VIB_COLOUR });
+        });
+        if (show.vibAnimate) { gm.vibrate(10, 1, true); anim = true; }
+      });
       v.zoomTo();
       v.render();
+      if (anim) v.animate({ loop: "backAndForth", reps: 0, interval: 60 });
       // After zoomTo, so that a linked viewer's adopted camera wins over its
       // own framing rather than the other way round.
       if (link && linkId) link.register(linkId, v);
@@ -5962,7 +6105,10 @@ function MolCanvas({ models, height = 250, onPick, show = SHOW_ALL,
     return () => {
       dead = true;
       if (link && linkId) link.unregister(linkId);
-      if (viewer.current) { viewer.current.clear(); viewer.current = null; }
+      if (viewer.current) {
+        if (viewer.current.stopAnimate) viewer.current.stopAnimate();
+        viewer.current.clear(); viewer.current = null;
+      }
       built.current = [];
     };
   }, [shape]);
@@ -6046,6 +6192,8 @@ function ConformerNote({ d, verbose = false }) {
         </p>}
       {verbose && d.geometry_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.geometry_note}</p>}
+      {d.match_note && <p className="muted" style={{ fontSize: 11 }}>
+        {d.match_note}</p>}
       {d.population_note && <p className="muted" style={{ fontSize: 11 }}>
         {d.population_note}</p>}
       {d.is_placeholder && <p className="muted" style={{ fontSize: 11 }}>
@@ -6064,7 +6212,12 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const [picks, setPicks] = useState({});
   // Off by default: the map recolours every atom, so leaving it on would hide
   // the element colouring a chemist reads the structure by.
-  const [fukuiKind, setFukuiKind] = useState(null);
+  const [fukuiKind, setFukuiKind] = useState(colourKindFor(name));
+  // Which frontier orbital to draw, opened on the one the descriptor names.
+  const [orb, setOrb] = useState(/homo/i.test(String(name).split("::").pop()) ? "homo"
+    : /lumo/i.test(String(name).split("::").pop()) ? "lumo" : "");
+  const [orbData, setOrbData] = useState({});
+  const [iso, setIso] = useState(0.04);
   // What to draw on top of the molecule. All four are the chemist's call: a
   // marked atom and a label box are help on a first look and clutter on a
   // tenth, and the wedge is only meaningful when the descriptor IS an angle,
@@ -6090,6 +6243,8 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     // Overlay only: each structure's own construction rather than the first
     // one's alone. On, because it is the comparison the overlay is for.
     allConstructions: true,
+    // A vibrational descriptor's normal mode: moving, and as arrows.
+    vibAnimate: true, vibArrows: true,
   });
   const toggle = k => setShow(p => ({ ...p, [k]: !p[k] }));
   // Side by side the alignment is opt-in: it is applied to the drawing, so
@@ -6118,6 +6273,23 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     });
     return () => { dead = true; };
   }, [runId, name, key]);
+
+  // The orbitals are a few megabytes of cube per structure, so they are
+  // fetched only once asked for, and only where a wavefunction is there.
+  useEffect(() => {
+    if (!orb) return;
+    let dead = false;
+    chosen.forEach(smi => {
+      const d = data[smi];
+      if (!d || !(d.orbitals || {}).available || orbData[smi]) return;
+      setOrbData(p => ({ ...p, [smi]: { loading: true } }));
+      api(`/api/runs/${runId}/orbitals?name=${encodeURIComponent(name)}`
+          + `&smiles=${encodeURIComponent(smi)}`)
+        .then(r => { if (!dead) setOrbData(p => ({ ...p, [smi]: r })); })
+        .catch(e => { if (!dead) setOrbData(p => ({ ...p, [smi]: { ok: false, reason: e.message } })); });
+    });
+    return () => { dead = true; };
+  }, [orb, runId, name, key, Object.keys(data).length]);
 
   // Above the early return below, because a hook cannot be conditional. The
   // lead is the first structure chosen; if it failed to load, `relink` falls
@@ -6181,16 +6353,31 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   const fukuiMax = (() => {
     if (!fukuiKind) return 0;
     let m = 0;
-    shown.forEach(smi => ((data[smi].fukui || {})[fukuiKind] || [])
+    shown.forEach(smi => (atomValues(data[smi], fukuiKind) || [])
       .forEach(v => { if (Math.abs(v) > m) m = Math.abs(v); }));
     return m;
   })();
   const fukuiFor = smi => {
-    const f = data[smi] && data[smi].fukui;
-    if (!fukuiKind || !f || !f.ok || !fukuiMax) return null;
-    return { values: f[fukuiKind], max: fukuiMax, kind: fukuiKind };
+    const values = atomValues(data[smi], fukuiKind);
+    if (!values || !fukuiMax) return null;
+    return { values, max: fukuiMax, kind: fukuiKind };
   };
   const anyFukui = shown.some(smi => (data[smi].fukui || {}).ok);
+  const chargeKinds = CHARGE_KINDS.filter(([k]) =>
+    shown.some(smi => atomValues(data[smi], k)));
+  const anyVib = shown.some(smi => data[smi].vibration);
+  const vibOf = smi => {
+    const v = data[smi].vibration;
+    return (v && v.ok && !useFit(smi)) ? v.displacements : null;
+  };
+  const wantsOrbitals = ORBITAL_RE.test(String(name).split("::").pop())
+    || shown.some(smi => (data[smi].orbitals || {}).available);
+  const orbAvailable = shown.some(smi => (data[smi].orbitals || {}).available);
+  const cubeOf = smi => {
+    const o = orbData[smi];
+    if (!orb || useFit(smi) || !o || !o.ok) return null;
+    return ((o.orbitals || {})[orb] || {}).cube || null;
+  };
   // The buried-volume controls are offered only for a buried-volume
   // descriptor, and the sector buttons only where a frame actually resolved:
   // a disabled button with a reason beats one that draws invented axes.
@@ -6345,11 +6532,13 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               {frameNote}</p>}
         </div>}
 
-      {(anyFukui || fukuiReason) &&
+      {(anyFukui || fukuiReason || chargeKinds.length > 0) &&
         <div style={{ margin: "6px 0" }}>
-          <span style={{ fontSize: 12, marginRight: 6 }}>Colour by reactivity:</span>
-          {[["", "off"]].concat(FUKUI_KINDS).map(([k, label]) =>
-            <button type="button" key={k || "off"} disabled={!anyFukui && !!k}
+          <span style={{ fontSize: 12, marginRight: 6 }}>Colour atoms by:</span>
+          {[["", "off"]].concat(FUKUI_KINDS).concat(chargeKinds.map(([k, l]) => [k, `${l} q`]))
+            .map(([k, label]) =>
+            <button type="button" key={k || "off"}
+                    disabled={!!k && !k.startsWith("q_") && !anyFukui}
                     onClick={() => setFukuiKind(k || null)}
                     className={`tag ${(fukuiKind || "") === k ? "blue" : ""}`}
                     style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
@@ -6368,6 +6557,9 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
               means the same thing on each.
               {anyFukui && (data[shown[0]].fukui || {}).alternative
                 ? ` ${(data[shown[0]].fukui || {}).alternative.note}` : ""}
+              {" "}The charge buttons colour the neutral molecule's atomic
+              charges under each scheme the calculation wrote, on the same
+              scale. The map opens on whichever one the descriptor itself is.
             </p></Info>
           {fukuiKind && fukuiMax
             ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
@@ -6382,6 +6574,97 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
           {!anyFukui && fukuiReason
             ? <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{fukuiReason}</div>
             : null}
+        </div>}
+
+      {anyVib &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Normal mode:</span>
+          {[["vibAnimate", "animate"], ["vibArrows", "displacement arrows"]].map(([k, text]) =>
+            <button type="button" key={k} onClick={() => toggle(k)}
+                    className={`tag ${show[k] ? "blue" : ""}`}
+                    style={{ cursor: "pointer", border: 0, marginRight: 4 }}>
+              {text}</button>)}
+          <Info title="Which vibration this is">
+            <p className="hint">The descriptor is the frequency (or amplitude)
+              of one normal mode: among the modes in a frequency window, the one
+              that moves this pair of atoms the most. The column records only the
+              frequency, so the mode is found again by matching this conformer's
+              own value against its frequency calculation - to within 1 cm&#8315;&#185;,
+              or nothing is shown. Arrows are the mass-weighted mode vector, so a
+              hydrogen moves further than the carbon it is on. Not drawn on a
+              structure aligned onto another, whose frame has been turned.</p></Info>
+          {shown.map(smi => {
+            const v = data[smi].vibration;
+            if (!v) return null;
+            return <div key={smi} className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+              {data[smi].conformer}:{" "}
+              {v.ok
+                ? <>mode at <b>{num(v.frequency_cm, 1)} cm&#8315;&#185;</b>
+                    {v.ir_intensity_km_mol !== null && v.ir_intensity_km_mol !== undefined
+                      ? `, IR ${num(v.ir_intensity_km_mol, 1)} km/mol` : ""}
+                    {" "}(this conformer's own {v.frequency_column})</>
+                : v.reason}</div>;
+          })}
+        </div>}
+
+      {shown.some(smi => data[smi].dipole) &&
+        <div className="muted" style={{ fontSize: 11, margin: "6px 0" }}>
+          <span style={{ color: DIPOLE_COLOUR }}>&#9632;</span> Dipole moment of the
+          whole molecule, drawn from its centre of mass, pointing from the negative
+          end to the positive one (physics convention), {DIPOLE_SCALE} &#8491; per
+          debye.{" "}
+          {shown.map(smi => {
+            const dp = data[smi].dipole;
+            return dp ? <span key={smi}>{data[smi].conformer}:{" "}
+              {dp.ok ? `${num(dp.total, 2)} D` : dp.reason}{" "}</span> : null;
+          })}
+          A column such as dipole_x_C1-Cl-C2 is one component of it in a frame
+          built on the three marked atoms.</div>}
+
+      {wantsOrbitals && shown.length > 0 &&
+        <div style={{ margin: "6px 0" }}>
+          <span style={{ fontSize: 12, marginRight: 6 }}>Frontier orbital:</span>
+          {[["", "off"], ["homo", "HOMO"], ["lumo", "LUMO"]].map(([k, label]) =>
+            <button type="button" key={k || "off"} disabled={!!k && !orbAvailable}
+                    onClick={() => setOrb(k)}
+                    className={`tag ${orb === k && (orbAvailable || !k) ? "blue" : ""}`}
+                    style={{ cursor: (!k || orbAvailable) ? "pointer" : "default",
+                             border: 0, marginRight: 4,
+                             opacity: (!k || orbAvailable) ? 1 : 0.5 }}>
+              {label}</button>)}
+          {orb && orbAvailable &&
+            <span style={{ marginLeft: 8, fontSize: 12, whiteSpace: "nowrap" }}>
+              isovalue{" "}
+              <input type="range" min="0.01" max="0.10" step="0.005" value={iso}
+                     onChange={e => setIso(Number(e.target.value))}
+                     style={{ verticalAlign: "middle", width: 110 }} />{" "}
+              <span className="muted">{num(iso, 3)} a.u.</span>
+            </span>}
+          <Info title="How the orbital is drawn">
+            <p className="hint">The surface where the orbital equals plus (blue)
+              and minus (orange) the isovalue. It comes from the conformer's own
+              wavefunction: cube files the calculation wrote, or a Molden file
+              evaluated here. A Molden file is only drawn after a check that its
+              conventions were read right - with the basis as built, HOMO and
+              LUMO must each have norm 1 and be orthogonal - so a convention
+              mistake is refused with the numbers instead of drawn as a
+              plausible wrong surface.</p></Info>
+          {!orbAvailable &&
+            <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+              {(data[shown[0]].orbitals || {}).note}</div>}
+          {orb && shown.map(smi => {
+            const o = orbData[smi];
+            if (!o) return null;
+            return <div key={smi} className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+              {data[smi].conformer}:{" "}
+              {o.loading ? "computing the orbital..."
+                : o.ok ? <>{orb.toUpperCase()}
+                    {((o.orbitals || {})[orb] || {}).energy_hartree !== null
+                      && ((o.orbitals || {})[orb] || {}).energy_hartree !== undefined
+                      ? ` at ${num(27.211386 * o.orbitals[orb].energy_hartree, 2)} eV` : ""}
+                    , {o.source}</>
+                : o.reason}</div>;
+          })}
         </div>}
 
       {mode === "overlay" && shown.length >= 2
@@ -6457,6 +6740,10 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
                         <MolCanvas models={[{ xyz: xyzOf(smi), siteAtom: d.site_atom,
                                               marks: d.site_atoms, geometry: geomOf(smi),
                                               fukui: fukuiFor(smi),
+                                              vibration: vibOf(smi),
+                                              dipole: (d.dipole && d.dipole.ok && !useFit(smi)) ? d.dipole : null,
+                                              cube: cubeOf(smi), iso,
+                                              cubeKey: cubeOf(smi) ? `${smi}|${orb}|${iso}` : null,
                                               picks: hidePicks ? [] : pickOf(smi),
                                               pickable: true }]}
                                    show={show} link={link} linkId={smi}
@@ -7451,6 +7738,8 @@ function StepResults({ runId, setError, openRun }) {
               {({ rmse: "RMSE", mae: "MAE", r2: "R2" })[(res.spec || {}).metric || "rmse"]
                 || (res.spec || {}).metric}, with any
               model that fails — or was never given — a statistical check pushed down.</p>
+            {res.dataset.small_dataset_warning &&
+              <div className="issue warning">{res.dataset.small_dataset_warning}</div>}
             {res.feature_provenance.n_incomplete > 0 &&
               <div className="issue warning">
                 <b>{res.feature_provenance.n_incomplete} row(s) had missing

@@ -904,6 +904,18 @@ shown and the hold-out ones badged.
   so the site sits in the same place on every card; unmatched and unreadable
   structures are **listed**, and without a core each molecule is laid out on its
   own and the panel says so.
+- **The drawing beside each library on the Descriptors step is the fragment
+  every molecule shares, never the most common one** (`depict.library_core`).
+  A most-common scaffold (20 of 56) describes a subset and reads as the
+  library. Compared by element, BnCl's shared core was the chlorine alone,
+  because its rings are pyridines, pyrimidines and quinolines; so aromatic
+  positions match by aromaticity only (isotope labels + `CompareIsotopes`) and
+  every other atom by element. Measured: BnCl → Cl-C(C)-ring, 9 atoms, with the
+  ring positions that are C in one molecule and N in another drawn as `A` (the
+  spec's own word). Aliphatic rings may be cut (BnCl's C1-C3 is a ring bond only
+  in the fused members), aromatic ones may not. Hydrogens are the fewest any
+  molecule carries at that position. BUNNY and the demo share nothing of 4
+  atoms and are drawn as nothing, with that said.
 - **Two schematics are DescriPyTor's, MIT, vendored byte-for-byte**
   (`backend/assets/schematics/ATTRIBUTION.md`). Only two: its figures are 3D —
   the feature explorer takes `.xyz`/`.sdf`/Gaussian logs and draws with WebGL,
@@ -1029,6 +1041,42 @@ copied.
   map is a convention. **3Dmol numbers an xyz model's atoms from 0**: the usual
   `serial: i + 1` highlighted the atom *after* the site, found by reading the
   atom list back out of a model built from a known xyz. Select on `index`.
+
+**The 3D view reads a library's own atom labels, a normal mode, the charges,
+the dipole and the frontier orbitals** (`names.measurement(name, sites)`,
+`conformers.site_labels`, `vibrations.py`, `orbitals.py`,
+`GET /api/runs/{id}/orbitals`). Five things found on BnCl:
+
+- **Site tokens were BUNNY's alone.** `names.SITES` has no `C3`, `Cl`, `A1`, so
+  `B1_C1-C3`, `B1-B5_angle_C1-C3`, `Bond_C1_Cl` and every Cl angle drew as bare
+  marked atoms while their C1/C2 twins got arrows and lines. The library's labels
+  are now passed in, read from **the pipeline spec's own `atoms:` block**
+  (`orca_pipeline.spec_atoms`, via `source.json`'s `pipeline.spec`, re-read when
+  the spec's mtime changes) - the spec defines them, so an edited spec is
+  followed rather than the copy taken at connect time. A library with no spec
+  falls back to the numbering `site_columns` + `descriptor_sites.atoms`. The 2D
+  gallery's `_site_token` uses the same list.
+- **A `vib_*` column names a frequency, not a mode.** DescriPyTor picks the mode
+  in a window that moves the pair most; the mode is found again by matching THIS
+  conformer's per-conformer frequency in `orca_condensed.json` (exact on BnCl,
+  0.0 cm-1), refused beyond `MATCH_TOL_CM` = 1 rather than taking a neighbour.
+- **`cm5` is Hirshfeld** in the ORCA libraries (their own `charges.note`), and
+  `fminus_cm5_*` are Hirshfeld differences over the three states - C2 f- 0.0981
+  both ways. `fukui.partition_for` picks the charge set from the column name; the
+  map used to be Mulliken always.
+- **No BnCl conformer has a wavefunction** - `orca_condensed.json` keeps MO
+  energies, not coefficients. Orbitals are drawn from a Molden file or
+  HOMO/LUMO cubes in the conformer folder; the pipeline has to keep one
+  (`orca_2mkl singlepoint -molden`, or a `%plots` block).
+- **A Molden file is checked before it is drawn**: with the basis as built, the
+  ANALYTIC overlap (Obara-Saika) must give HOMO and LUMO norm 1 and overlap 0. A
+  grid integral cannot do this - at 0.4 bohr it gave norms of 0.7 for correct
+  orbitals. **xtb 6.7 writes contraction coefficients for raw primitives**,
+  against the Molden convention: read the documented way its MOs are off by up to
+  1.56, read raw all 59 are orthonormal to 1e-5. Conventions (raw/normalised,
+  ORCA's f/g sign fix) are tried in turn and the first that passes is used. The
+  ORCA path is untested on a real ORCA file - none exists on this machine - and
+  the check is what stands between that and a wrong surface.
 
 **Interface text lives behind an ⓘ** (`Info` in `app.jsx`). Card titles and
 controls stay; the paragraph of rationale each card had grown is one click away.

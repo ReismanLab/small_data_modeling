@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from .paths import DATA_DIR, FEATURES_DIR
@@ -117,6 +118,38 @@ def read_spec(path: Path) -> dict | None:
     except Exception:                                # noqa: BLE001
         return None
     return spec if isinstance(spec, dict) and spec.get("name") else None
+
+
+def spec_of(source: dict | None) -> Path | None:
+    """The spec file a connected library was installed from, if it still exists.
+
+    `source.json` records `pipeline.root` and `pipeline.spec` at install time.
+    """
+    pipe = (source or {}).get("pipeline") or {}
+    if not pipe.get("root") or not pipe.get("spec"):
+        return None
+    path = Path(pipe["root"]).expanduser() / SPEC_DIR / str(pipe["spec"])
+    return path if path.is_file() else None
+
+
+@lru_cache(maxsize=64)
+def _spec_atoms(path: str, mtime: float) -> tuple[str, ...]:
+    spec = read_spec(Path(path)) or {}
+    return tuple(str(a) for a in (spec.get("atoms") or {}))
+
+
+def spec_atoms(source: dict | None) -> tuple[str, ...] | None:
+    """The atom labels the library's spec declares under `atoms:`, read from
+    the spec itself rather than from the copy made when it was connected.
+
+    The spec is where the labels are defined - its numbering stage assigns
+    them and its descriptor blocks name them - so an edited spec is what the
+    descriptor names mean. None when there is no spec to read.
+    """
+    path = spec_of(source)
+    if path is None:
+        return None
+    return _spec_atoms(str(path), path.stat().st_mtime) or None
 
 
 # Columns of a numbering table that are bookkeeping rather than atom labels.

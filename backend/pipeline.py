@@ -139,6 +139,11 @@ DEFAULT_SPEC = {
 }
 
 
+
+# Below this many distinct molecules a run is allowed but warned about.
+SMALL_DATASET_BELOW = 10
+SMALL_DATASET_WARNING = "you lazy you have less than 10 datapoints!"
+
 def selection_pool(method: str, Xp: pd.DataFrame, Xp_aug: pd.DataFrame):
     """Which descriptors a selector may choose from.
 
@@ -479,9 +484,11 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
                                        "twin_r", "variance_of_dropped")}
         man.set("prefilter", prefilter_record)
 
-    if len(y) < 8:
+    # No minimum beyond "something to fit": a small set is the chemist's call,
+    # so it is warned about (SMALL_DATASET_WARNING) rather than refused.
+    if len(y) < 2:
         raise ValueError(f"Only {len(y)} ligands have both descriptors and a "
-                         f"{outcome} value - not enough to model.")
+                         f"{outcome} value - there is nothing to model.")
 
     sub.to_csv(run_dir / "artifacts" / "modelling_table.csv", index=False, encoding="utf-8")
     X_raw.to_csv(run_dir / "artifacts" / "descriptor_matrix.csv", index=False, encoding="utf-8")
@@ -494,6 +501,10 @@ def _run_inner(table, spec, man, run_dir, run_id, session_id, prog) -> dict:
         "n_rows": int(len(y)),
         "n_ligands": int(sub["ligand_smiles"].astype(str).nunique()),
         "n_descriptors": int(Xd.shape[1]),
+        "small_dataset_warning": (
+            SMALL_DATASET_WARNING
+            if sub["ligand_smiles"].astype(str).nunique() < SMALL_DATASET_BELOW
+            else None),
         "outcome_stats": {"mean": float(y.mean()), "std": float(y.std(ddof=1)),
                           "min": float(y.min()), "max": float(y.max())},
         "ligands": sub["ligand_smiles"].tolist(),

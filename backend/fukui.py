@@ -41,6 +41,44 @@ KINDS = {
 }
 
 
+# Which charge set a descriptor name is built on. The ORCA libraries' `cm5`
+# is a copy of Hirshfeld (their own `charges.note` says the CM5 correction is
+# not implemented), and their `fminus_cm5_*` columns are exactly Hirshfeld
+# differences over the three states - checked on BnCl, C2 f- 0.0981 both ways.
+# Drawing Mulliken beside a cm5 column would be a map of a different quantity.
+PARTITION_OF = (("cm5", "hirshfeld"), ("hirshfeld", "hirshfeld"),
+                ("loewdin", "loewdin"), ("chelpg", "chelpg"),
+                ("mulliken", "mulliken"))
+
+# Atomic charges a descriptor can be drawn against, under their own names.
+CHARGE_SETS = ("mulliken", "loewdin", "hirshfeld", "chelpg", "nbo")
+
+
+def partition_for(name: str) -> str:
+    """The charge set behind a Fukui or charge column; Mulliken by default."""
+    low = str(name).lower()
+    for token, partition in PARTITION_OF:
+        if token in low:
+            return partition
+    return "mulliken"
+
+
+def neutral_charges(doc: dict) -> dict:
+    """Every atomic charge set of the neutral molecule, per atom.
+
+    NPA (`nbo`) is only stored for the neutral state at the top level, so it
+    can be drawn as a charge but not differenced into a Fukui index here.
+    """
+    sp = ((doc.get("states") or {}).get(NEUTRAL) or {}).get("charges") or {}
+    top = doc.get("charges") or {}
+    out = {}
+    for k in CHARGE_SETS:
+        q = sp.get(k) if k in sp else top.get(k)
+        if q and all(x is not None for x in q):
+            out[k] = [float(x) for x in q]
+    return out
+
+
 def _charges(state: dict | None, partition: str) -> list[float] | None:
     if not state:
         return None
@@ -59,7 +97,7 @@ def read(folder: Path, partition: str = "mulliken") -> dict:
     """
     out = {"ok": False, "reason": None, "partition": partition,
            "elements": [], "f_plus": [], "f_minus": [], "f_zero": [],
-           "alternative": None, "definition": None}
+           "alternative": None, "definition": None, "charges": {}}
     path = Path(folder) / FILENAME
     if not path.exists():
         out["reason"] = (f"This conformer has no {FILENAME}, so its Fukui "
@@ -71,6 +109,8 @@ def read(folder: Path, partition: str = "mulliken") -> dict:
         out["reason"] = f"{FILENAME} could not be read: {exc}"
         return out
 
+    out["charges"] = neutral_charges(doc)
+    out["elements"] = [str(a.get("atom")) for a in (doc.get("molecule") or {}).get("atoms") or []]
     states = doc.get("states") or {}
     qn = _charges(states.get(NEUTRAL), partition)
     qc = _charges(states.get(CATION), partition)

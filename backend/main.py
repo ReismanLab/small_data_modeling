@@ -1,6 +1,8 @@
 """HTTP layer. Thin on purpose: every endpoint delegates to one module."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 import json
 import re
 import tempfile
@@ -701,6 +703,25 @@ def feature_structures(key: str):
     """Whether this database's conformer geometries are connected, and what
     they cover. Absent is a warning, not an error: only the 3D view is lost."""
     return ok(conformers.available(features.get_set(key)))
+
+
+@lru_cache(maxsize=256)
+def _library_core(key: str, fingerprint: str) -> dict:
+    fs = features.get_set(key)
+    smiles = list(fs.df["_key"].dropna().astype(str).unique())
+    return depict.library_core(smiles)
+
+
+@app.get("/api/features/{key}/core")
+def feature_core(key: str):
+    """The fragment every molecule of this database shares, as an SVG - drawn
+    beside the database on the Descriptors step. Cached on the database's
+    fingerprint, so an edited or reconnected database is recomputed."""
+    fs = features.get_set(key)
+    if fs.identity_kind != "smiles":
+        return ok({"svg": None, "note": "This database is keyed on names, so it "
+                   "has no structures to compare."})
+    return ok(_library_core(key, str(fs.fingerprint())))
 
 
 @app.get("/api/features/{key}/spread")
@@ -1607,7 +1628,7 @@ def run_conformer(run_id: str, name: str, smiles: str):
     set_key = str(name).partition("::")[0]
     lib = set_key.split(".", 1)[1] if "." in set_key else set_key
     fs = features.get_set(lib)
-    key = conformers.molecule_key(fs, smiles)
+    key, matched_by = conformers.molecule_match(fs, smiles)
     if not key:
         return ok({"status": "not_found", "reason": (
             f"'{lib}' has no row for this structure, so its conformers cannot "
@@ -1615,12 +1636,44 @@ def run_conformer(run_id: str, name: str, smiles: str):
     stem = _names.strip_condensation(col)
     # `axes` knows one site; the drawing needs every atom the quantity is
     # measured on, which is what `measurement` parses.
-    measure = _names.measurement(col)
+    measure = _names.measurement(col, conformers.site_labels(fs))
     out = conformers.for_descriptor(fs, key, stem, ax["condensation"],
                                     ax["site"], measure)
     out["measurement"] = measure
     out["descriptor"] = name
     out["molecule_key"] = key
+    out["matched_by"] = matched_by
+    # Said whenever the join was not exact, since the structure on screen is
+    # then the library's record of the molecule rather than the sheet's.
+    out["match_note"] = {
+        "inchikey": (f"Found in '{lib}' by InChIKey, not by SMILES: the "
+                     f"library writes this molecule differently (here, often "
+                     f"with a stereocentre your sheet does not specify)."),
+        "smiles_noH": f"Found in '{lib}' through its smiles_noH column.",
+        "mirror": (f"'{lib}' holds the other enantiomer, so this is the mirror "
+                   f"image of the molecule in your sheet. Handedness-independent "
+                   f"values are identical; the 3D arrangement is reflected."),
+    }.get(matched_by)
+    return ok(out)
+
+
+@app.get("/api/runs/{run_id}/orbitals")
+def run_orbitals(run_id: str, name: str, smiles: str):
+    """HOMO and LUMO of the conformer the 3D view shows for this descriptor,
+    as cube files. The same conformer as `run_conformer` picks, so the surface
+    sits on the structure under it. See `orbitals.frontier`, which refuses an
+    orbital that fails the overlap check rather than drawing it."""
+    from . import orbitals
+    d = json.loads(run_conformer(run_id, name, smiles).body)
+    if d.get("status") != "ok" or not d.get("folder"):
+        return ok({"ok": False, "reason": d.get("reason") or
+                   "The conformer behind this value could not be located."})
+    set_key = str(name).partition("::")[0]
+    lib = set_key.split(".", 1)[1] if "." in set_key else set_key
+    cfg, _ = conformers.source(features.get_set(lib))
+    folder = Path(cfg.get("root") or ".").expanduser() / d["folder"]
+    out = orbitals.frontier(folder)
+    out["conformer"] = d.get("conformer")
     return ok(out)
 
 

@@ -5829,6 +5829,8 @@ def test_a_library_encoded_column_belongs_to_the_librarys_own_groups():
 
     if not chem.rdkit_available():
         return
+    if not Path("data/features/freeligand_demo/descriptors.csv").exists():
+        return                       # demo data not generated (make_demo_data.py)
     lib = pd.read_csv("data/features/freeligand_demo/descriptors.csv",
                       encoding="utf-8")
     smiles = lib["ligand_smiles"].dropna().unique()[:6].tolist()
@@ -6220,6 +6222,8 @@ def test_coverage_under_an_id_key_looks_up_the_structure_column():
     if not chem.rdkit_available():
         return
     # None must never reach RDKit, whatever the caller passes
+    if not Path("data/features/freeligand_demo/descriptors.csv").exists():
+        return                       # demo data not generated (make_demo_data.py)
     cov = features.coverage(["not a smiles", "P(C)(C)C"], ["freeligand_demo"])
     assert cov["n_unreadable"] == 1 if "n_unreadable" in cov else True
 
@@ -8469,6 +8473,231 @@ def test_the_smiles_list_for_the_cluster_holds_only_genuinely_absent_molecules()
               {"cause": None, "query": "CCN"}]
     lines = cs.smiles_file_lines(absent, {"c1ccncc1": "L40 imidazoline"})
     assert lines == ["c1ccncc1 L40_imidazoline", "CCN"], lines
+
+
+def test_cpu_hours_and_scf_energy_are_never_offered_as_descriptors():
+    """Compute time and total SCF energy were in the g-xTB libraries' descriptor
+    list. Neither is a property a model should read: one measures the cluster,
+    the other mostly counts electrons. Guards against them reappearing."""
+    from backend import features
+    for name in ("dft_cpu_hours", "dft_oxidation_cpu_hours", "SCF_energy_min",
+                 "SCF_energy_orca_boltz", "scf_energy_lowE"):
+        assert features.is_not_a_descriptor(name), name
+    for name in ("HOMO_boltz", "%Vbur_Ni_3.5\u00c5_min", "nbo_energy_min",
+                 "dipole_z_min"):
+        assert not features.is_not_a_descriptor(name), name
+
+
+def test_the_conformer_join_finds_a_molecule_the_descriptors_found_by_inchikey():
+    """The BnCl library writes each molecule with a stereocentre read off one 3D
+    conformer while its InChIKey carries none, and the experimental sheet writes
+    no stereocentre. The descriptors arrived through the InChIKey fallback, but
+    the 3D view joined on the exact SMILES alone and said "no row for this
+    structure" for every molecule of the run. The join must use the same lookup
+    as the descriptors, and say how it matched."""
+    if not stereo.RDKIT:
+        return
+    import json
+    import tempfile
+    from backend import chem, conformers, features
+    sheet = "COc1ccc(C(C)Cl)cn1"                 # as the chemist wrote it
+    stored = "COc1ccc([C@@H](C)Cl)cn1"           # as the pipeline recorded it
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    pd.DataFrame({"path": ["DATA/M/conf_1/"], "xyz_name": ["g"],
+                  "inchikey": [chem.inchikey(sheet)], "SCF_energy": [-1.0]}).to_csv(
+        lib / "num.csv", index=False, encoding="utf-8")
+    (lib / "metadata.json").write_text(json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "smiles",
+        "conformers": {"root": str(lib), "numbering_table": "num.csv",
+                       "key_column": "inchikey",
+                       "library_key_column": "inchikey"}}), encoding="utf-8")
+    pd.DataFrame({"smiles": [stored], "inchikey": [chem.inchikey(sheet)],
+                  "x_lowE": [1.0]}).to_csv(lib / "table.csv", index=False,
+                                           encoding="utf-8")
+    fs = features.FeatureSet(lib)
+    assert chem.inchikey(stored) != chem.inchikey(sheet)     # the premise
+    key, how = conformers.molecule_match(fs, sheet)
+    assert key == chem.inchikey(sheet) and how == "inchikey"
+    assert conformers.molecule_key(fs, stored) == key        # exact still works
+    assert conformers.molecule_match(fs, stored)[1] is None
+
+
+def test_the_mirror_fallback_serves_only_the_enantiomer_never_a_diastereomer():
+    """Folding onto the mirror image is exact only for an enantiomer: every
+    stereocentre inverted together, undefined ones left undefined. If it ever
+    inverted a subset, an (R,S) ligand would be served the (R,R) row - a
+    different compound with different descriptors, and no symptom. Library
+    holds (R,R) only; only (R,R) and its enantiomer (S,S) may resolve."""
+    if not stereo.RDKIT:
+        return
+    import tempfile
+    from backend import chem, features
+    rr = "C[C@@H](O)[C@@H](C)N"
+    lib = Path(tempfile.mkdtemp()) / "lib"
+    lib.mkdir()
+    (lib / "metadata.json").write_text(_json.dumps({
+        "name": "lib", "version": "1", "computation": {}, "provenance": {},
+        "ligand_column": "smiles"}), encoding="utf-8")
+    pd.DataFrame({"smiles": [rr], "inchikey": [chem.inchikey(rr)],
+                  "x": [1.0]}).to_csv(lib / "t.csv", index=False, encoding="utf-8")
+    fs = features.FeatureSet(lib)
+    sheet = {"RR": (rr, True), "SS": ("C[C@H](O)[C@H](C)N", True),
+             "RS": ("C[C@@H](O)[C@H](C)N", False),
+             "SR": ("C[C@H](O)[C@@H](C)N", False),
+             "R?": ("C[C@@H](O)C(C)N", False), "S?": ("C[C@H](O)C(C)N", False),
+             "??": ("CC(O)C(C)N", False)}
+    for name, (smi, expected) in sheet.items():
+        q = chem.canonical_smiles(smi)
+        idx, via_mirror, _ = fs.resolve_recorded([q])
+        assert (idx[0] >= 0) == expected, name
+        assert bool(via_mirror) == (name == "SS"), name
+
+
+def test_a_library_drawing_is_the_fragment_every_molecule_shares():
+    """The Descriptors step draws what a library's molecules have in common -
+    never the most common scaffold, which describes a subset and reads as the
+    whole library. Compared atom by atom, benzyl chlorides on a pyridine and a
+    pyrimidine shared only the chlorine; aromatic positions now match by
+    aromaticity and a position that is C in one and N in another is drawn as
+    `A`. A library sharing nothing of four atoms is drawn as nothing."""
+    if not stereo.RDKIT:
+        return
+    from backend import depict
+    bncl = ["C[C@@H](Cl)c1ccccn1", "C[C@H](Cl)c1ncc(F)cn1", "Cl[C@H]1CCc2cccnc21",
+            "COc1ccc([C@H](C)Cl)cn1"]
+    r = depict.library_core(bncl)
+    assert r["n_atoms"] == 9 and r["svg"], r            # Cl-C(C)-ring, whole
+    assert r["variable"] == {"A": ["C", "N"]}
+    mixed = ["c1ccc(-c2ccccn2)nc1", "Cc1ccc(-c2ccccn2)nc1", "CN=CC=NC",
+             "c1ccc(C2=NCCO2)nc1"]
+    r = depict.library_core(mixed)
+    assert r["svg"] is None and "share no fragment" in r["note"]
+    assert "scaffold" not in r
+
+
+def test_a_librarys_own_atom_labels_reach_the_3d_construction():
+    """BnCl labels its atoms Cl, C1, C2, C3, A1, A2. The parser knew only BUNNY's
+    and pyox's, so `B1_C1-C3` was drawn as two marked atoms while `B1_C1-C2`
+    got its Sterimol arrows, and `Bond_C1_Cl` had no line. With the library's
+    labels every one resolves to its geometric kind."""
+    from backend import names
+    lab = ("A1", "A2", "C1", "C2", "C3", "Cl")
+    expect = {"B1_C1-C3": ("axis", ["C1", "C3"]),
+              "B1-B5_angle_C1-C3": ("axis", ["C1", "C3"]),
+              "Bond_C1_Cl": ("distance", ["C1", "Cl"]),
+              "Angle_Cl_C1_C2": ("angle", ["Cl", "C1", "C2"]),
+              "Dihed_Cl_C1_C2_A1": ("dihedral", ["Cl", "C1", "C2", "A1"]),
+              "%Vbur_atom_C3_radius_3.5": ("sphere", ["C3"]),
+              "vib_freq_bend_Cl-C3": ("vibration", ["Cl", "C3"])}
+    for name, (kind, sites) in expect.items():
+        m = names.measurement(name, lab)
+        assert (m["kind"], m["sites"]) == (kind, sites), (name, m)
+    assert names.measurement("B1_C1-C3")["kind"] == "atoms"      # the old failure
+
+
+def test_the_atom_labels_are_read_from_the_pipeline_spec_itself():
+    """The spec's `atoms:` block is where a library's labels are defined. They
+    used to reach the parser only through the copy taken at connect time, so a
+    label added to the spec afterwards (or a library connected before the copy
+    existed) left its descriptors drawn as bare atoms. The spec is read
+    directly now, and an edit to it is followed."""
+    import os, tempfile, types
+    from backend import conformers
+    root = Path(tempfile.mkdtemp())
+    (root / "specs").mkdir()
+    spec = root / "specs" / "lib.yaml"
+    spec.write_text("name: lib\natoms:\n  Cl: Cl\n  C1: C\n  C3: C\n",
+                    encoding="utf-8")
+    fs = types.SimpleNamespace(
+        key="lib", meta={"descriptor_sites": {"atoms": ["Zz9"]}}, dir=root,
+        source={"pipeline": {"root": str(root), "spec": "lib.yaml"}})
+    assert conformers.site_labels(fs) == ("C1", "C3", "Cl")       # not the copy
+    spec.write_text("name: lib\natoms:\n  Cl: Cl\n  C1: C\n  C3: C\n  A1: null\n",
+                    encoding="utf-8")
+    st = spec.stat()
+    os.utime(spec, (st.st_atime, st.st_mtime + 5))
+    assert "A1" in conformers.site_labels(fs)                     # the edit is followed
+    fs.source = None                                              # no spec: the copies
+    assert conformers.site_labels(fs) == ("Zz9",)
+
+
+def test_a_vibration_is_the_mode_at_the_conformers_own_frequency_or_none():
+    """The column records only a frequency, so the mode is matched by it. Two
+    modes a few cm-1 apart are common; taking the nearest beyond the tolerance
+    would animate the neighbour with nothing to say so."""
+    import json, tempfile
+    from backend import vibrations
+    d = Path(tempfile.mkdtemp())
+    modes = [{"mode_index": i, "frequency_cm-1": f, "ir_intensity_km_per_mol": 1.0,
+              "displacements": [{"dx": 0.1 * i, "dy": 0.0, "dz": 0.0}]}
+             for i, f in enumerate([1000.0, 1003.5, 1319.6019])]
+    (d / "orca_condensed.json").write_text(json.dumps(
+        {"vibrations": {"modes": modes, "n_imaginary": 0}}), encoding="utf-8")
+    hit = vibrations.mode_for(d, 1319.6019)
+    assert hit["ok"] and hit["mode_index"] == 2 and hit["displacements"] == [[0.2, 0.0, 0.0]]
+    miss = vibrations.mode_for(d, 1001.8)            # between two modes
+    assert not miss["ok"] and "cannot be told" in miss["reason"]
+    assert not vibrations.mode_for(d, float("nan"))["ok"]
+    assert vibrations.frequency_column("vib_amp_bend_Cl-C3") == "vib_freq_bend_Cl-C3"
+
+
+def test_a_fukui_map_uses_the_charge_set_its_column_was_built_on():
+    """BnCl's fminus_cm5_* columns are Hirshfeld differences (the pipeline's cm5
+    is a copy of Hirshfeld); a Mulliken map beside them is another quantity."""
+    from backend import fukui
+    assert fukui.partition_for("fminus_cm5_C2") == "hirshfeld"
+    assert fukui.partition_for("fplus_mulliken_Ni") == "mulliken"
+    assert fukui.partition_for("chelpG_C1") == "chelpg"
+    assert fukui.partition_for("fzero_something") == "mulliken"
+
+
+def test_spherical_harmonic_shells_are_orthonormal_on_one_centre():
+    """The d, f and g sets a Molden file from ORCA uses. A wrong coefficient in
+    a solid harmonic would still draw a surface; this catches it."""
+    import numpy as np
+    from backend import orbitals
+    for l in (2, 3, 4):
+        parsed = {"atoms": [{"el": "X", "z": 6, "xyz": np.zeros(3)}],
+                  "shells": [{"atom": 0, "l": l, "exp": np.array([1.3, 0.4]),
+                              "coef": np.array([0.6, 0.5])}],
+                  "spherical": {l: True}, "mos": []}
+        S = orbitals.overlap_matrix(parsed, orbitals._basis(parsed, False))
+        assert np.allclose(S, np.eye(2 * l + 1), atol=1e-9), (l, S)
+
+
+def _h2_molden(scale: float = 1.0) -> str:
+    """H2 with one s function per atom and its two exact MOs."""
+    import math
+    a, r = 0.8, 1.4
+    S = math.exp(-a / 2 * r * r)                   # overlap of two normalised s
+    g, u = scale / math.sqrt(2 + 2 * S), 1 / math.sqrt(2 - 2 * S)
+    return ("[Molden Format]\n[Atoms] AU\nH 1 1 0.0 0.0 0.0\nH 2 1 0.0 0.0 1.4\n"
+            "[GTO]\n1 0\ns 1 1.0\n%g 1.0\n\n2 0\ns 1 1.0\n%g 1.0\n\n[MO]\n"
+            "Sym= a\nEne= -0.5\nSpin= Alpha\nOccup= 2.0\n1 %.12f\n2 %.12f\n"
+            "Sym= a\nEne= 0.3\nSpin= Alpha\nOccup= 0.0\n1 %.12f\n2 %.12f\n"
+            % (a, a, g, g, u, -u))
+
+
+def test_an_orbital_is_drawn_only_after_the_overlap_check_passes():
+    """Orthonormal frontier orbitals are evaluated to a cube; the same file with
+    the HOMO mis-scaled by 10% - what a wrong normalisation convention does - is
+    refused with its numbers, never drawn."""
+    import tempfile
+    from backend import orbitals
+    good = Path(tempfile.mkdtemp())
+    (good / "molden.input").write_text(_h2_molden(), encoding="utf-8")
+    r = orbitals.frontier(good)
+    assert r["ok"], r
+    assert abs(r["check"]["norms"]["homo"] - 1) < 1e-9
+    assert r["orbitals"]["homo"]["cube"].count("\n") > 10
+    bad = Path(tempfile.mkdtemp())
+    (bad / "molden.input").write_text(_h2_molden(1.1), encoding="utf-8")
+    r = orbitals.frontier(bad)
+    assert not r["ok"] and "fail the check" in r["reason"]
+    empty = Path(tempfile.mkdtemp())
+    assert "orca_2mkl" in orbitals.frontier(empty)["reason"]
 
 
 if __name__ == "__main__":

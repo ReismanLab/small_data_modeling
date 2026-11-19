@@ -261,3 +261,135 @@ def svg_smarts(smarts: str, width: int = 320, height: int = 240) -> str:
         return d.GetDrawingText()
     except Exception:                                # pragma: no cover
         return _placeholder("core not drawable", (width, height))
+
+
+# Below this many atoms a shared fragment says nothing about a library (BUNNY's
+# 1062 ligands share none at all), so nothing is drawn and the note says so.
+LIBRARY_CORE_MIN_ATOMS = 4
+
+# Label for a core position whose element differs between molecules - the
+# pipeline specs' own word for it (BnCl's `A1`/`A2`: "C or N").
+VARIABLE_ATOM_LABEL = "A"
+
+
+def _labelled(m):
+    """A copy whose isotopes encode how atoms are compared: aromatic atoms by
+    aromaticity alone (a pyridine N and a benzene CH are the same ring
+    position), every other atom by its element."""
+    m = Chem.Mol(m)
+    for a in m.GetAtoms():
+        a.SetIsotope(1 if a.GetIsAromatic() else 10 + a.GetAtomicNum())
+    return m
+
+
+def _whole_aromatic_rings(m, match) -> bool:
+    """Every aromatic atom of the match lies in an aromatic ring wholly inside
+    it - a strip of a pyridine drawn on its own reads as a diene."""
+    inside = set(match)
+    rings = [set(r) for r in m.GetRingInfo().AtomRings()
+             if all(m.GetAtomWithIdx(i).GetIsAromatic() for i in r)]
+    return all(any(i in r and r <= inside for r in rings)
+               for i in inside if m.GetAtomWithIdx(i).GetIsAromatic())
+
+
+def library_core(smiles_list, width: int = 200, height: int = 130,
+                 timeout_s: int = 5) -> dict:
+    """The fragment EVERY molecule of a descriptor library shares, as one drawing.
+
+    Never the most common fragment: a scaffold carried by 20 of 56 molecules
+    describes a subset, and drawn beside the library it reads as the library.
+
+    Two comparison rules make the answer the chemist's one rather than RDKit's
+    default. Aromatic positions match by aromaticity alone, because a library
+    of benzyl chlorides on pyridines, pyrimidines and quinolines shares the
+    ring even though no ring position is the same element everywhere -
+    compared by element, BnCl's core was the chlorine alone. Every other atom
+    matches by element, and bonds by order. Rings may be cut, since BnCl's
+    C1-C3 bond is a chain in most molecules and a ring bond in the fused ones;
+    an aromatic ring may not, and a cut one falls back to whole rings only. A
+    position whose element varies is drawn as `A`, and `variable` names the
+    elements it stands for.
+    """
+    out = {"n_atoms": 0, "n_molecules": 0, "svg": None, "note": None,
+           "variable": {}}
+    if not RDKIT:
+        out["note"] = "RDKit is not installed, so no shared fragment could be drawn."
+        return out
+    mols = [m for m in (Chem.MolFromSmiles(x) if isinstance(x, str) else None
+                        for x in smiles_list) if m is not None]
+    out["n_molecules"] = len(mols)
+    if len(mols) < 2:
+        out["note"] = "A shared fragment needs at least two readable structures."
+        return out
+    lab = [_labelled(m) for m in mols]
+
+    def search(complete):
+        res = rdFMCS.FindMCS(lab, timeout=timeout_s, ringMatchesRingOnly=False,
+                             completeRingsOnly=complete,
+                             atomCompare=rdFMCS.AtomCompare.CompareIsotopes,
+                             bondCompare=rdFMCS.BondCompare.CompareOrder)
+        patt = Chem.MolFromSmarts(res.smartsString) if res.smartsString else None
+        matches = [m.GetSubstructMatch(patt) for m in lab] if patt is not None else []
+        return res, matches
+
+    res, matches = search(False)
+    if matches and not all(_whole_aromatic_rings(m, t)
+                           for m, t in zip(mols, matches) if t):
+        res, matches = search(True)
+    n = int(res.numAtoms) if matches else 0
+    if n < LIBRARY_CORE_MIN_ATOMS or not all(matches):
+        out["note"] = (f"These {len(mols)} molecules share no fragment of "
+                       f"{LIBRARY_CORE_MIN_ATOMS} or more atoms.")
+        return out
+    if res.canceled:
+        out["note"] = (f"The search hit its {timeout_s} s limit, so this is the "
+                       f"largest shared fragment found in that time.")
+    # Which core positions change element from one molecule to another.
+    varies = {}
+    for j in range(n):
+        els = {mols[k].GetAtomWithIdx(t[j]).GetSymbol() for k, t in enumerate(matches)}
+        if len(els) > 1:
+            varies[matches[0][j]] = els
+    # Hydrogens: the fewest any molecule carries at that position, so an NH
+    # that is N-substituted elsewhere in the library is drawn as a bare N, and
+    # a neighbour cut away is never filled in with hydrogen.
+    frag = Chem.RWMol(mols[0])
+    for j, i in enumerate(matches[0]):
+        a = frag.GetAtomWithIdx(i)
+        a.SetNumExplicitHs(min(mols[k].GetAtomWithIdx(t[j]).GetTotalNumHs()
+                               for k, t in enumerate(matches)))
+        a.SetNoImplicit(True)
+    for i in varies:
+        a = frag.GetAtomWithIdx(i)
+        a.SetAtomicNum(0)
+        a.SetNoImplicit(True)
+        a.SetNumExplicitHs(0)
+        a.SetFormalCharge(0)
+        a.SetProp("atomLabel", VARIABLE_ATOM_LABEL)
+    for i in sorted(set(range(frag.GetNumAtoms())) - set(matches[0]), reverse=True):
+        frag.RemoveAtom(i)
+    frag = frag.GetMol()
+    out["n_atoms"] = n
+    out["variable"] = ({VARIABLE_ATOM_LABEL: sorted(set().union(*varies.values()))}
+                       if varies else {})
+    out["svg"] = _draw_fragment(frag, width, height)
+    return out
+
+
+def _draw_fragment(frag, width: int, height: int) -> str:
+    """A shared fragment drawn as a molecule, its variable positions as `A`."""
+    try:
+        frag.UpdatePropertyCache(strict=False)
+        rdDepictor.Compute2DCoords(frag)
+        try:
+            Chem.Kekulize(frag)
+        except Exception:                            # noqa: BLE001
+            pass
+        d = rdMolDraw2D.MolDraw2DSVG(width, height)
+        d.drawOptions().clearBackground = False
+        d.drawOptions().prepareMolsBeforeDrawing = False
+        d.DrawMolecule(frag)
+        d.FinishDrawing()
+        return d.GetDrawingText()
+    except Exception:                                # pragma: no cover
+        return _placeholder("fragment not drawable", (width, height))

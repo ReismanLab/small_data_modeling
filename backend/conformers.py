@@ -341,7 +341,14 @@ def for_descriptor(fs, key_value: str, column: str,
     # and a second round trip would let the two drift apart - a Fukui map drawn
     # on a different conformer from the structure under it would be invisible.
     out["folder"] = str(row[cfg["path_column"]]).strip("/")
-    out["fukui"] = _fukui.read(geo.parent)
+    out["fukui"] = _fukui.read(geo.parent, _fukui.partition_for(column))
+    # Only whether a wavefunction is there - the orbitals themselves are a few
+    # megabytes of cube each and come from their own route when asked for.
+    from . import orbitals as _orbitals
+    src = _orbitals.source_in(geo.parent)
+    out["orbitals"] = {"available": bool(src["kind"]),
+                       "kind": src["kind"],
+                       "note": None if src["kind"] else _orbitals.missing_note(geo.parent)}
 
     # The numbering table gives the site atom per conformer, which is exact -
     # it is what the descriptor was computed against, not a SMARTS guess.
@@ -366,6 +373,34 @@ def for_descriptor(fs, key_value: str, column: str,
     frame, frame_note = _frame_for(fs, measure, row, cfg)
     out["vbur_frame_note"] = frame_note
     out["geometry"] = _construction(out["xyz"], measure, marks, frame)
+    if column.lower().startswith("dipole"):
+        from . import vibrations
+        out["dipole"] = vibrations.dipole(geo.parent, out["xyz"])
+    if (measure or {}).get("kind") == "vibration":
+        out["vibration"] = _vibration_of(cfg, key_value, row, column, geo.parent)
+    return out
+
+
+def _vibration_of(cfg: dict, key_value: str, row, column: str, folder: Path) -> dict:
+    """The normal mode behind a `vib_*` value on THIS conformer.
+
+    The frequency that names the mode is this conformer's own, read from the
+    per-conformer table, not the condensed value on the card: a `_boltz`
+    frequency is an average over conformers that no single mode has.
+    """
+    from . import vibrations
+    fcol = vibrations.frequency_column(column)
+    per = _table(cfg, "per_conformer_table")
+    if per is None or fcol not in per.columns:
+        return {"ok": False, "reason": (
+            f"The per-conformer table is not connected or has no '{fcol}', so "
+            f"which mode this conformer's value came from cannot be found.")}
+    hit = per[(per[cfg["key_column"]].astype(str) == str(key_value))
+              & (per[cfg["path_column"]].astype(str).str.rstrip("/")
+                 == str(row[cfg["path_column"]]).rstrip("/"))]
+    freq = pd.to_numeric(hit[fcol], errors="coerce").iloc[0] if len(hit) else None
+    out = vibrations.mode_for(folder, None if freq is None else float(freq))
+    out["frequency_column"] = fcol
     return out
 
 
@@ -571,40 +606,69 @@ def _construction(xyz, measure, marks, frame=None) -> dict | None:
     return None
 
 
-@lru_cache(maxsize=16)
-def _key_index(lib_key: str, fingerprint: str) -> dict[str, str]:
-    """canonical SMILES -> the library's own molecule key (an InChIKey here).
+def site_labels(fs) -> tuple[str, ...]:
+    """The atom labels this library uses in its descriptor names.
 
-    Cached on the library's fingerprint, which already covers the file and the
-    RDKit version, so a reconnected or edited database is re-indexed.
+    From the pipeline spec's `atoms:` block when the library was connected
+    from one - that is where the labels are defined, and reading the spec
+    itself means an edited spec is followed rather than the copy taken at
+    connect time. Otherwise from its numbering table's site columns and its
+    `descriptor_sites.atoms`. Either way `names.measurement` recognises `C3`
+    or `Cl` in a library that labels those atoms, rather than only the BUNNY
+    and pyox vocabulary.
     """
-    from . import chem, features
-    fs = features.get_set(lib_key)
+    from . import orca_pipeline
+    declared = orca_pipeline.spec_atoms(getattr(fs, "source", None))
+    if declared:
+        return tuple(sorted(set(declared)))
     cfg, _ = source(fs)
-    col = (cfg or {}).get("library_key_column")
-    lig = fs.meta.get("ligand_column")
-    df = fs.df
-    if not col or col not in df.columns or lig not in df.columns:
-        return {}
-    out: dict[str, str] = {}
-    for raw, key in zip(df[lig], df[col]):
-        c = chem.canonical_smiles(str(raw))
-        if c and c not in out:
-            out[c] = str(key)
-    return out
+    labels = list((cfg or {}).get("site_columns") or [])
+    labels += list(((fs.meta or {}).get("descriptor_sites") or {}).get("atoms") or [])
+    return tuple(sorted({str(x) for x in labels if str(x).strip()}))
 
 
-def molecule_key(fs, smiles: str) -> str | None:
-    """The key the conformer tables use for this molecule, or None.
+def molecule_match(fs, smiles: str) -> tuple[str | None, str | None]:
+    """(the key the conformer tables use for this molecule, how it was found).
 
     The run's tables are keyed on canonical SMILES and the calculation tree on
     InChIKey; the descriptor library carries both, so it is the only thing that
     can join them. Never guessed - a wrong join would show someone else's
     geometry.
+
+    The row is found by `FeatureSet.resolve_recorded`, the lookup the
+    descriptors themselves were served by, so the geometry shown is always the
+    one behind the numbers. This used to be an exact canonical-SMILES index
+    alone, and the two disagreed: the BnCl library records each molecule with
+    a stereocentre perceived from one 3D conformer while the experimental sheet
+    writes it without one, so the descriptors arrived through the InChIKey
+    fallback and the 3D view reported "no row for this structure" for every
+    molecule of a run built on them.
+
+    `how` is None for an exact match, else "inchikey", "smiles_noH" or
+    "mirror" - the last meaning the library holds the other enantiomer, whose
+    geometry is the mirror image of the molecule in the sheet.
     """
     from . import chem
     c = chem.canonical_smiles(str(smiles))
-    return _key_index(fs.key, str(fs.fingerprint())).get(c) if c else None
+    if not c:
+        return None, None
+    cfg, _ = source(fs)
+    col = (cfg or {}).get("library_key_column")
+    if not col or col not in fs.df.columns:
+        return None, None
+    idx, via_mirror, via_alt = fs.resolve_recorded([c])
+    if idx[0] < 0:
+        return None, None
+    how = "mirror" if c in via_mirror else (via_alt.get(c) or {}).get("by")
+    return str(fs.df[col].iloc[idx[0]]), how
+
+
+def molecule_key(fs, smiles: str) -> str | None:
+    """The key the conformer tables use for this molecule, or None.
+
+    See `molecule_match`, which also says how the molecule was found.
+    """
+    return molecule_match(fs, smiles)[0]
 
 
 # --------------------------------------------------------------------------- #
