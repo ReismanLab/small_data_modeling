@@ -8471,5 +8471,18 @@ def test_the_smiles_list_for_the_cluster_holds_only_genuinely_absent_molecules()
     assert lines == ["c1ccncc1 L40_imidazoline", "CCN"], lines
 
 
+def test_cpu_hours_and_scf_energy_are_never_offered_as_descriptors():
+    """Compute time and total SCF energy were in the g-xTB libraries' descriptor
+    list. Neither is a property a model should read: one measures the cluster,
+    the other mostly counts electrons. Guards against them reappearing."""
+    from backend import features
+    for name in ("dft_cpu_hours", "dft_oxidation_cpu_hours", "SCF_energy_min",
+                 "SCF_energy_orca_boltz", "scf_energy_lowE"):
+        assert features.is_not_a_descriptor(name), name
+    for name in ("HOMO_boltz", "%Vbur_Ni_3.5\u00c5_min", "nbo_energy_min",
+                 "dipole_z_min"):
+        assert not features.is_not_a_descriptor(name), name
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
