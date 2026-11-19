@@ -5829,6 +5829,8 @@ def test_a_library_encoded_column_belongs_to_the_librarys_own_groups():
 
     if not chem.rdkit_available():
         return
+    if not Path("data/features/freeligand_demo/descriptors.csv").exists():
+        return                       # demo data not generated (make_demo_data.py)
     lib = pd.read_csv("data/features/freeligand_demo/descriptors.csv",
                       encoding="utf-8")
     smiles = lib["ligand_smiles"].dropna().unique()[:6].tolist()
@@ -6220,6 +6222,8 @@ def test_coverage_under_an_id_key_looks_up_the_structure_column():
     if not chem.rdkit_available():
         return
     # None must never reach RDKit, whatever the caller passes
+    if not Path("data/features/freeligand_demo/descriptors.csv").exists():
+        return                       # demo data not generated (make_demo_data.py)
     cov = features.coverage(["not a smiles", "P(C)(C)C"], ["freeligand_demo"])
     assert cov["n_unreadable"] == 1 if "n_unreadable" in cov else True
 
