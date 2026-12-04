@@ -33,8 +33,8 @@ in full in [REFERENCES.md](REFERENCES.md).
 **Install:** Python 3.11+, then
 
 ```bash
-git clone https://github.com/ReismanLab/modeling_app.git
-cd modeling_app
+git clone https://github.com/ReismanLab/small_data_modeling.git
+cd small_data_modeling
 python3 run.py
 ```
 
