@@ -1658,12 +1658,17 @@ def run_conformer(run_id: str, name: str, smiles: str):
 
 
 @app.get("/api/runs/{run_id}/orbitals")
-def run_orbitals(run_id: str, name: str, smiles: str):
-    """HOMO and LUMO of the conformer the 3D view shows for this descriptor,
-    as cube files. The same conformer as `run_conformer` picks, so the surface
-    sits on the structure under it. See `orbitals.frontier`, which refuses an
-    orbital that fails the overlap check rather than drawing it."""
+def run_orbitals(run_id: str, name: str, smiles: str, which: str = "frontier"):
+    """HOMO and LUMO (`which=frontier`), or the NBO an `nbo_*` descriptor is
+    about (`which=nbo`), of the conformer the 3D view shows for this
+    descriptor, as cube files. The same conformer as `run_conformer` picks, so
+    the surface sits on the structure under it. See `orbitals.frontier` and
+    `orbitals.nbo`, which refuse an orbital that fails the overlap check rather
+    than drawing it."""
     from . import orbitals
+    from . import names as _names
+    if which not in ("frontier", "nbo"):
+        raise HTTPException(400, "which must be frontier or nbo")
     d = json.loads(run_conformer(run_id, name, smiles).body)
     if d.get("status") != "ok" or not d.get("folder"):
         return ok({"ok": False, "reason": d.get("reason") or
@@ -1672,7 +1677,11 @@ def run_orbitals(run_id: str, name: str, smiles: str):
     lib = set_key.split(".", 1)[1] if "." in set_key else set_key
     cfg, _ = conformers.source(features.get_set(lib))
     folder = Path(cfg.get("root") or ".").expanduser() / d["folder"]
-    out = orbitals.frontier(folder)
+    if which == "nbo":
+        stem = _names.strip_condensation(str(name).split("::")[-1])
+        out = orbitals.nbo(folder, stem, d.get("site_atoms") or [])
+    else:
+        out = orbitals.frontier(folder)
     out["conformer"] = d.get("conformer")
     return ok(out)
 

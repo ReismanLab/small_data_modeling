@@ -1,15 +1,24 @@
-"""HOMO and LUMO of one conformer, as cube files 3Dmol can draw.
+"""HOMO, LUMO and natural bond orbitals of one conformer, as cubes 3Dmol can draw.
 
 The descriptor tables carry orbital ENERGIES (`HOMO_energy`, `LUMO_energy`,
-hardness, electrophilicity...); a picture of the orbital needs its coefficients
-and basis set, which the condensed `orca_condensed.json` does not keep. Two
-sources are read, from the conformer's own folder:
+hardness, electrophilicity, `nbo_*_energy`...); a picture of the orbital needs
+its coefficients and basis set, which the condensed `orca_condensed.json` does
+not keep. Three sources are read, from the conformer's own folder:
 
 1. **Cube files written by the calculation** (`*homo*.cube`, `*lumo*.cube`),
    e.g. from ORCA's `%plots` block. Exact by construction: shown as they are.
-2. **A Molden file** (`singlepoint.molden.input`, `molden.input`, `*.molden`)
-   - ORCA's `orca_2mkl <base> -molden`, xtb's `--molden`. The orbital is
-   evaluated here on a grid.
+2. **ORCA's JSON wavefunction** (`singlepoint.json`), which the pipeline's
+   single point already writes (`jsongbwfile true`): basis set per atom, MO
+   coefficients, energies, occupations. Evaluated here on a grid.
+3. **A Molden file** (`singlepoint.molden.input`, `molden.input`, `*.molden`)
+   - ORCA's `orca_2mkl <base> -molden`, xtb's `--molden`. Evaluated here too.
+
+**NBOs** come from `singlepoint_nbo.json`: ORCA stores the NBOs of a run in
+`<base>.nbo`, a file in `.gbw` format with the NBOs where the MOs are, and
+`cp singlepoint.nbo singlepoint_nbo.gbw && orca_2json singlepoint_nbo.gbw`
+turns it into the same JSON. Orbital i of that file is NBO number i of the
+condensed `natural_bond_orbitals` table - all 330 energies agree to 1e-5 on a
+BnCl conformer (alpha set first for an open shell).
 
 Evaluating a Molden file is where conventions bite: Cartesian or spherical d/f/g
 (the `[5D]`, `[7F]`, `[9G]` flags), how each function is normalised, and ORCA's
@@ -41,44 +50,73 @@ NORM_TOLERANCE = 1e-3            # |<psi|psi> - 1|, analytic
 OVERLAP_TOLERANCE = 1e-3         # |<HOMO|LUMO>|, analytic
 
 MOLDEN_NAMES = ("singlepoint.molden.input", "singlepoint.molden", "molden.input")
+ORCA_JSON_NAMES = ("singlepoint.json",)
+NBO_JSON_NAMES = ("singlepoint_nbo.json",)
+CONDENSED_NAME = "orca_condensed.json"
 CUBE_RE = re.compile(r"(homo|lumo)", re.IGNORECASE)
+# `nbo_<rank>[_<dup>]_<atom labels>_<field>`, as orca_descriptors names them:
+# rank `homo`, `hmN` (N below the highest occupied NBO), `lpN` (N above), or
+# `hm` / `lp` with no N once a library's ranks were merged into one column.
+NBO_COLUMN_RE = re.compile(
+    r"^nbo_(?P<rank>homo|hm\d*|lp\d*)(?:_(?P<dup>\d+))?_(?P<atoms>.+?)"
+    r"_(?P<field>energy|occupancy|bond_index|type)$")
+HOMO_NBO_OCCUPANCY = 0.1    # orca_descriptors' own cut for "occupied"
 
 
 # --------------------------------------------------------------------------- #
 # where the orbitals are
 # --------------------------------------------------------------------------- #
+def _first(folder: Path, names) -> Path | None:
+    return next((folder / n for n in names if (folder / n).exists()), None)
+
+
 def source_in(folder: Path) -> dict:
-    """What this conformer folder offers: ready cubes, a Molden file, or neither."""
+    """What this conformer folder offers: ready cubes, ORCA's JSON wavefunction,
+    a Molden file, or none; and, apart from those, whether its NBOs are there."""
     folder = Path(folder)
+    nbo = _first(folder, NBO_JSON_NAMES)
+    out = {"kind": None, "nbo": nbo}
     cubes = {}
     for p in sorted(folder.glob("*.cube")):
         m = CUBE_RE.search(p.name)
         if m:
             cubes.setdefault(m.group(1).lower(), p)
     if {"homo", "lumo"} & set(cubes):
-        return {"kind": "cube", "cubes": cubes}
-    for name in MOLDEN_NAMES:
-        if (folder / name).exists():
-            return {"kind": "molden", "path": folder / name}
+        return {**out, "kind": "cube", "cubes": cubes}
+    p = _first(folder, ORCA_JSON_NAMES)
+    if p:
+        return {**out, "kind": "orca_json", "path": p}
+    p = _first(folder, MOLDEN_NAMES)
+    if p:
+        return {**out, "kind": "molden", "path": p}
     for p in sorted(folder.glob("*.molden*")):
         if "[MO]" in p.read_text(encoding="utf-8", errors="replace"):
-            return {"kind": "molden", "path": p}
-    return {"kind": None}
+            return {**out, "kind": "molden", "path": p}
+    return out
 
 
 def missing_note(folder: Path) -> str:
     return (f"This conformer's folder ({Path(folder).name}) holds no wavefunction "
-            "- no Molden file and no HOMO/LUMO cube - so the orbitals cannot be "
-            "drawn; the descriptor table keeps only their energies. Have the "
-            "pipeline keep one per conformer: run `orca_2mkl singlepoint -molden` "
-            "after the single point (writes singlepoint.molden.input), or add a "
-            "%plots block that writes homo.cube and lumo.cube.")
+            "- no singlepoint.json, no Molden file and no HOMO/LUMO cube - so the "
+            "orbitals cannot be drawn; the descriptor table keeps only their "
+            "energies. The pipeline's single point writes singlepoint.json next "
+            "to singlepoint.gbw on the cluster: copy it into this folder.")
+
+
+def nbo_missing_note(folder: Path) -> str:
+    return (f"This conformer's folder ({Path(folder).name}) has no "
+            "singlepoint_nbo.json, so the NBO cannot be drawn. On the cluster, in "
+            "the conformer folder: `cp singlepoint.nbo singlepoint_nbo.gbw && "
+            "orca_2json singlepoint_nbo.gbw` (module orca/6.1.0), then copy "
+            "singlepoint_nbo.json here.")
 
 
 # --------------------------------------------------------------------------- #
 # Molden
 # --------------------------------------------------------------------------- #
-def _num(tok: str) -> float:
+def _num(tok) -> float:
+    if not isinstance(tok, str):
+        return float(tok)
     return float(tok.replace("D", "E").replace("d", "e"))
 
 
@@ -148,6 +186,71 @@ def parse_molden(text: str) -> dict:
             i, c = t.split()[:2]
             cur["coef"][int(i) - 1] = _num(c)
     return {"atoms": atoms, "shells": shells, "spherical": spherical, "mos": mos}
+
+
+# --------------------------------------------------------------------------- #
+# ORCA JSON (orca_2json, or `jsongbwfile true` in a %output block)
+# --------------------------------------------------------------------------- #
+# ORCA orders a p shell z, x, y; this module builds x, y, z. Position k of the
+# reordered shell takes ORCA component ORCA_P_ORDER[k].
+ORCA_P_ORDER = (1, 2, 0)
+# The component names ORCA writes in `OrbitalLabels`, in its own order. The d
+# order (m = 0, +1, -1, +2, -2) is the one `_angular` builds, so only p moves.
+ORCA_COMPONENTS = {0: ("s",), 1: ("pz", "px", "py"),
+                   2: ("dz2", "dxz", "dyz", "dx2y2", "dxy"),
+                   3: ("f0", "f+1", "f-1", "f+2", "f-2", "f+3", "f-3")}
+
+
+def parse_orca_json(data: dict) -> dict:
+    """Atoms (bohr), shells and MOs of ORCA's JSON wavefunction, with the MO
+    coefficients reordered into the AO order `_basis` builds. ORCA's basis is
+    always spherical from d up. An unrestricted file lists the alpha orbitals,
+    then the beta ones. Raises ValueError."""
+    try:
+        mol = data["Molecule"]
+        mo_block = mol["MolecularOrbitals"]
+        raw_mos = mo_block["MOs"]
+        labels = mo_block.get("OrbitalLabels") or []
+        unit = str(mol.get("CoordinateUnits", "Bohrs")).lower()
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"not an ORCA JSON wavefunction (no {exc})") from None
+    scale = 1.0 / ANGSTROM_PER_BOHR if unit.startswith("ang") else 1.0
+    atoms, shells, perm = [], [], []
+    for i, a in enumerate(mol["Atoms"]):
+        atoms.append({"el": a["ElementLabel"], "z": int(a["ElementNumber"]),
+                      "xyz": np.array(a["Coords"], dtype=float) * scale})
+        for sh in a.get("Basis") or []:
+            kind = str(sh["Shell"]).lower()
+            if kind not in SHELL_L:
+                raise ValueError(f"shell type '{sh['Shell']}' is not supported")
+            l, start = SHELL_L[kind], len(perm)
+            n = 2 * l + 1
+            if l in ORCA_COMPONENTS and len(labels) >= start + n:
+                got = tuple(labels[start + k].split()[-1].lstrip("0123456789")
+                            for k in range(n))
+                if got != ORCA_COMPONENTS[l]:
+                    raise ValueError(
+                        f"atom {i} {kind} shell: components {got}, expected "
+                        f"ORCA's {ORCA_COMPONENTS[l]}")
+            perm += [start + k for k in (ORCA_P_ORDER if l == 1 else range(n))]
+            shells.append({"atom": i, "l": l,
+                           "exp": np.array(sh["Exponents"], dtype=float),
+                           "coef": np.array(sh["Coefficients"], dtype=float)})
+    nbf = len(perm)
+    if not raw_mos or len(raw_mos) % nbf:
+        raise ValueError(f"{len(raw_mos)} orbitals for {nbf} basis functions")
+    perm = np.array(perm)
+    mos = []
+    for k, m in enumerate(raw_mos):
+        c = np.asarray(m["MOCoefficients"], dtype=float)
+        if len(c) != nbf:
+            raise ValueError(f"orbital {k} has {len(c)} coefficients for "
+                             f"{nbf} basis functions")
+        mos.append({"coef": c[perm], "ene": float(m.get("OrbitalEnergy", math.nan)),
+                    "occup": float(m.get("Occupancy", 0.0)),
+                    "spin": "Alpha" if k < nbf else "Beta"})
+    return {"atoms": atoms, "shells": shells,
+            "spherical": {2: True, 3: True, 4: True}, "mos": mos, "nbf": nbf}
 
 
 # --------------------------------------------------------------------------- #
@@ -361,58 +464,127 @@ def _cube_text(parsed, origin, n, step, values, title) -> str:
     return "\n".join(head + body) + "\n"
 
 
+def _grid(parsed: dict):
+    """A box around the molecule: its origin, point counts and every point."""
+    xyz = np.array([a["xyz"] for a in parsed["atoms"]])
+    lo, hi = xyz.min(0) - GRID_PADDING_BOHR, xyz.max(0) + GRID_PADDING_BOHR
+    n = np.ceil((hi - lo) / GRID_SPACING_BOHR).astype(int) + 1
+    axes = [lo[k] + GRID_SPACING_BOHR * np.arange(n[k]) for k in range(3)]
+    gx, gy, gz = np.meshgrid(*axes, indexing="ij")
+    return lo, n, np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+
+
+def _sign_vector(parsed: dict) -> np.ndarray:
+    """+1/-1 per basis function: -1 where ORCA's f/g sign fix flips it."""
+    out = []
+    for sh in parsed["shells"]:
+        l = sh["l"]
+        sph = parsed["spherical"].get(l, False)
+        n = 2 * l + 1 if (sph or l < 2) else len(_cart_order(l))
+        flip = ORCA_SIGN_FIX.get(l, ()) if sph else ()
+        out += [-1.0 if k in flip else 1.0 for k in range(n)]
+    return np.array(out)
+
+
+def _checked_cubes(parsed: dict, picks: list[dict], others: list[np.ndarray],
+                   conventions, what: str) -> dict:
+    """Cubes of `picks` ({key, coef, energy, title}), drawn only once the basis
+    as built makes them - together with `others`, more orbitals of the same
+    orthonormal set - orthonormal under the analytic overlap matrix.
+
+    EVERY convention is scored and the best one is used, not the first that
+    clears the tolerance: on a Ni conformer with f functions on every heavy
+    atom, ORCA's JSON read without the f sign fix is off by 1.7e-3 - inside the
+    tolerance for HOMO and LUMO alone - and with it by 4e-9. The sign fix only
+    flips basis functions, so S is built once per primitive convention."""
+    keys = [p["key"] for p in picks]
+    C = np.array([p["coef"] for p in picks] + list(others))
+    attempts, signs, cache = [], _sign_vector(parsed), {}
+    for fix, raw in conventions:
+        if raw not in cache:
+            cache[raw] = overlap_matrix(parsed, _basis(parsed, False, raw))
+        S = cache[raw] * np.outer(signs, signs) if fix else cache[raw]
+        if S.shape[0] != C.shape[1]:
+            raise ValueError(f"the basis has {S.shape[0]} functions but the "
+                             f"orbitals have {C.shape[1]} coefficients")
+        M = C @ S @ C.T
+        norms = np.diag(M)
+        off = float(np.max(np.abs(M - np.diag(norms)))) if len(C) > 1 else 0.0
+        err = max(float(np.max(np.abs(norms - 1))), off)
+        attempts.append({"orca_sign_fix": fix, "raw_primitives": raw,
+                         "norms": {k: float(x) for k, x in zip(keys, norms)},
+                         "n_checked": int(len(C)), "max_overlap": off,
+                         "error": err,
+                         "passed": (err < NORM_TOLERANCE
+                                    and off < OVERLAP_TOLERANCE)})
+    best = min(attempts, key=lambda a: a["error"])
+    if best["passed"]:
+        basis = _basis(parsed, best["orca_sign_fix"], best["raw_primitives"])
+        lo, n, pts = _grid(parsed)
+        vals = _evaluate(parsed, basis, [p["coef"] for p in picks], pts)
+        return {"ok": True, "check": best, "attempts": attempts,
+                "orbitals": {p["key"]: {
+                    "energy_hartree": p["energy"], "label": p.get("label"),
+                    "cube": _cube_text(parsed, lo, n, GRID_SPACING_BOHR, v,
+                                       p["title"])}
+                    for p, v in zip(picks, vals)}}
+    return {"ok": False, "attempts": attempts, "reason": (
+        f"The orbitals in {what} fail the check that keeps a wrong convention "
+        "from being drawn (with the analytic overlap matrix, each must have "
+        "norm 1 and be orthogonal to the others checked): "
+        + "; ".join(f"{'with' if a['orca_sign_fix'] else 'without'} ORCA's sign "
+                    f"fix, {'raw' if a['raw_primitives'] else 'normalised'} "
+                    f"primitives, norms {', '.join(f'{k} {v:.3f}' for k, v in a['norms'].items())}"
+                    f", largest overlap {a['max_overlap']:.3f}" for a in attempts)
+        + ". Nothing is drawn rather than a surface that may be wrong.")}
+
+
+def _conventions(parsed: dict, orca: bool):
+    """(ORCA sign fix, raw primitives) pairs to try. The sign fix only means
+    something where spherical f or g shells exist."""
+    has_fg = any(parsed["spherical"].get(l) and any(s["l"] == l for s in parsed["shells"])
+                 for l in ORCA_SIGN_FIX)
+    return [(fix, raw) for fix in ((False, True) if (orca and has_fg) else (False,))
+            for raw in (False, True)]
+
+
 @lru_cache(maxsize=32)
 def _from_molden(path: str, mtime: float) -> dict:
     parsed = parse_molden(Path(path).read_text(encoding="utf-8", errors="replace"))
     fr = _frontier(parsed)
     if not fr:
         raise ValueError("the Molden file has no occupied or virtual orbitals")
-    xyz = np.array([a["xyz"] for a in parsed["atoms"]])
-    lo, hi = xyz.min(0) - GRID_PADDING_BOHR, xyz.max(0) + GRID_PADDING_BOHR
-    n = np.ceil((hi - lo) / GRID_SPACING_BOHR).astype(int) + 1
-    axes = [lo[k] + GRID_SPACING_BOHR * np.arange(n[k]) for k in range(3)]
-    gx, gy, gz = np.meshgrid(*axes, indexing="ij")
-    pts = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
     nbf = 1 + max(max(m["coef"]) for m in parsed["mos"] if m["coef"])
-    keys = [k for k in ("homo", "lumo") if k in fr]
-    coefs = [np.array([fr[k]["coef"].get(i, 0.0) for i in range(nbf)]) for k in keys]
-    attempts = []
-    orca = any(parsed["spherical"].get(l) and any(s["l"] == l for s in parsed["shells"])
-               for l in ORCA_SIGN_FIX)
-    conventions = [(fix, raw) for fix in ((False, True) if orca else (False,))
-                   for raw in (False, True)]
-    for fix, raw in conventions:
-        basis = _basis(parsed, fix, raw)
-        S = overlap_matrix(parsed, basis)
-        if S.shape[0] != nbf:
-            raise ValueError(f"the basis has {S.shape[0]} functions but the MOs "
-                             f"have {nbf} coefficients")
-        norms = [float(c @ S @ c) for c in coefs]
-        overlap = float(coefs[0] @ S @ coefs[1]) if len(coefs) == 2 else 0.0
-        ok = (all(abs(x - 1) < NORM_TOLERANCE for x in norms)
-              and abs(overlap) < OVERLAP_TOLERANCE)
-        attempts.append({"orca_sign_fix": fix, "raw_primitives": raw,
-                         "norms": dict(zip(keys, norms)),
-                         "homo_lumo_overlap": overlap, "passed": ok})
-        if ok:
-            vals = _evaluate(parsed, basis, coefs, pts)
-            out = {"ok": True, "check": attempts[-1], "attempts": attempts,
-                   "orbitals": {}}
-            for k, v in zip(keys, vals):
-                out["orbitals"][k] = {
-                    "energy_hartree": _num(fr[k].get("ene", "nan")),
-                    "cube": _cube_text(parsed, lo, n, GRID_SPACING_BOHR, v,
-                                       f"{k.upper()} of {Path(path).name}")}
-            return out
-    return {"ok": False, "attempts": attempts, "reason": (
-        "The orbitals in this Molden file fail the check that keeps a wrong "
-        "convention from being drawn (with the analytic overlap matrix, each must "
-        "have norm 1 and HOMO and LUMO must be orthogonal): "
-        + "; ".join(f"{'with' if a['orca_sign_fix'] else 'without'} ORCA's sign "
-                    f"fix, {'raw' if a['raw_primitives'] else 'normalised'} "
-                    f"primitives, norms {', '.join(f'{k} {v:.3f}' for k, v in a['norms'].items())}"
-                    f", overlap {a['homo_lumo_overlap']:.3f}" for a in attempts)
-        + ". Nothing is drawn rather than a surface that may be wrong.")}
+    picks = [{"key": k, "energy": _num(fr[k].get("ene", "nan")),
+              "title": f"{k.upper()} of {Path(path).name}",
+              "coef": np.array([fr[k]["coef"].get(i, 0.0) for i in range(nbf)])}
+             for k in ("homo", "lumo") if k in fr]
+    return _checked_cubes(parsed, picks, [], _conventions(parsed, True),
+                          "this Molden file")
+
+
+@lru_cache(maxsize=8)
+def _orca_json(path: str, mtime: float) -> dict:
+    import json
+    return parse_orca_json(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+@lru_cache(maxsize=32)
+def _frontier_from_orca_json(path: str, mtime: float) -> dict:
+    parsed = _orca_json(path, mtime)
+    fr = _frontier(parsed)
+    if not fr:
+        raise ValueError("the file has no occupied or virtual orbitals")
+    picks = [{"key": k, "energy": float(fr[k]["ene"]), "coef": fr[k]["coef"],
+              "title": f"{k.upper()} of {Path(path).name}"}
+             for k in ("homo", "lumo") if k in fr]
+    # Four more occupied orbitals join the check: the frontier pair alone can
+    # carry too little f character to tell the conventions apart.
+    occ = sorted((m for m in parsed["mos"] if m["spin"] == "Alpha"
+                  and m["occup"] > 0.5), key=lambda m: m["ene"])
+    others = [m["coef"] for m in occ[-5:-1]]
+    return _checked_cubes(parsed, picks, others, _conventions(parsed, True),
+                          Path(path).name)
 
 
 def frontier(folder: Path) -> dict:
@@ -423,12 +595,175 @@ def frontier(folder: Path) -> dict:
                 "orbitals": {k: {"cube": p.read_text(encoding="utf-8"),
                                  "energy_hartree": None, "file": p.name}
                              for k, p in src["cubes"].items()}}
-    if src["kind"] == "molden":
+    if src["kind"] in ("orca_json", "molden"):
         p = src["path"]
+        fn = _frontier_from_orca_json if src["kind"] == "orca_json" else _from_molden
         try:
-            out = dict(_from_molden(str(p), p.stat().st_mtime))
-        except ValueError as exc:
+            out = dict(fn(str(p), p.stat().st_mtime))
+        except (ValueError, KeyError, TypeError) as exc:
             return {"ok": False, "reason": f"{p.name} could not be read: {exc}."}
         out["source"] = f"evaluated from {p.name}"
         return out
     return {"ok": False, "reason": missing_note(folder)}
+
+
+# --------------------------------------------------------------------------- #
+# natural bond orbitals
+# --------------------------------------------------------------------------- #
+def nbo_table(folder: Path) -> list[dict]:
+    """The first NBO block's `natural_bond_orbitals` of the conformer's
+    `orca_condensed.json` (the single point's, alpha set for an open shell -
+    the one orca_descriptors names its columns from), as dicts."""
+    import json
+    p = Path(folder) / CONDENSED_NAME
+    if not p.exists():
+        raise ValueError(f"the folder has no {CONDENSED_NAME}")
+    blocks = (json.loads(p.read_text(encoding="utf-8")).get("nbo") or {}).get("blocks") or []
+    if not blocks:
+        raise ValueError(f"{CONDENSED_NAME} holds no NBO block")
+    t = (blocks[0].get("results") or {}).get("natural_bond_orbitals") or {}
+    rows = ([dict(zip(t["columns"], r)) for r in t["rows"]]
+            if isinstance(t, dict) and "columns" in t else list(t))
+    # An open shell stores both spin sets, numbered 1..N each; the columns are
+    # named from the alpha set (orca_descriptors' `spin: alpha` default), and
+    # the alpha NBOs are the first half of singlepoint_nbo.json.
+    if any(r.get("spin") for r in rows):
+        rows = [r for r in rows if str(r.get("spin")).lower() == "alpha"]
+    return rows
+
+
+def pick_nbo(rows: list[dict], column: str, site_atoms: list[dict]) -> dict:
+    """The NBO a `nbo_<rank>_<atoms>_<field>` column of THIS conformer is about.
+
+    The rank counts from the highest NBO number whose occupancy is at least
+    0.1, as orca_descriptors counts it; the atoms are the column's labels,
+    resolved to this conformer's atoms by the numbering table (`site_atoms`,
+    0-based). A merged `hm` / `lp` column names no rank, so it is the one NBO on
+    those atoms below (above) that line. Returns {"row": ...} or {"reason": ...}.
+    """
+    m = NBO_COLUMN_RE.match(column)
+    if not m:
+        return {"reason": f"'{column}' does not name a natural bond orbital."}
+    index = {s["label"]: s["index"] for s in site_atoms or []}
+    labels = m["atoms"].split("_")
+    missing = [x for x in labels if x not in index]
+    if missing:
+        return {"reason": ("Which atom " + ", ".join(missing) + " is in this "
+                           "conformer is not known, so its NBO cannot be found.")}
+    atoms = [index[x] + 1 for x in labels]          # condensed atoms are 1-based
+    occupied = [r["nbo_num"] for r in rows if r.get("nbo_num") is not None
+                and (r.get("occupancy") or 0.0) >= HOMO_NBO_OCCUPANCY]
+    if not occupied:
+        return {"reason": "No NBO of this conformer is occupied."}
+    top = max(occupied)
+    rank = m["rank"]
+    by_num = {r["nbo_num"]: r for r in rows if r.get("nbo_num") is not None}
+    on_atoms = lambda r: list(r.get("atoms") or []) == atoms
+
+    def token(n):
+        return "homo" if n == top else (f"hm{top - n}" if n < top else f"lp{n - top}")
+
+    def where_they_are() -> str:
+        """Where this conformer's NBOs on these atoms actually sit, in either
+        atom order - orca_descriptors names a pair in the order NBO lists it."""
+        same = sorted((r for r in by_num.values()
+                       if sorted(r.get("atoms") or []) == sorted(atoms)),
+                      key=lambda r: r["nbo_num"])
+        if not same:
+            return ""
+        return (" Its NBOs on these atoms are " + ", ".join(
+            f"{r['nbo_num']} {r.get('nbo_type')} ({token(r['nbo_num'])}"
+            + ("" if on_atoms(r) else ", atoms listed the other way") + ")"
+            for r in same) + ".")
+    if rank == "homo" or rank[2:]:
+        num = top if rank == "homo" else top + (-1 if rank.startswith("hm") else 1) * int(rank[2:])
+        row = by_num.get(num)
+        if row is None or not on_atoms(row):
+            return {"reason": (
+                f"NBO {num} of this conformer ({rank} counted from the highest "
+                f"occupied, {top}) is not on {'-'.join(labels)}, so this "
+                f"conformer has no value for '{column}'." + where_they_are())}
+        return {"row": row, "rank_from": top}
+    below = rank == "hm"
+    hits = sorted((r for r in by_num.values() if on_atoms(r)
+                   and (r["nbo_num"] < top if below else r["nbo_num"] > top)),
+                  key=lambda r: r["nbo_num"])
+    dup = int(m["dup"]) if m["dup"] else 1
+    if len(hits) == 1 or (m["dup"] and len(hits) >= dup):
+        return {"row": hits[dup - 1 if m["dup"] else 0], "rank_from": top}
+    where = "below" if below else "above"
+    if not hits:
+        return {"reason": (f"This conformer has no NBO on {'-'.join(labels)} "
+                           f"{where} the highest occupied one ({top})."
+                           + where_they_are())}
+    return {"reason": (
+        f"This conformer has {len(hits)} NBOs on {'-'.join(labels)} {where} the "
+        f"highest occupied one (numbers {', '.join(str(r['nbo_num']) for r in hits)}), "
+        f"and '{column}' does not say which.")}
+
+
+@lru_cache(maxsize=32)
+def _nbo_cube(path: str, mtime: float, num: int, energy: float, title: str,
+              label: str) -> dict:
+    parsed = _orca_json(path, mtime)
+    alpha = [mo for mo in parsed["mos"] if mo["spin"] == "Alpha"]
+    if not 1 <= num <= len(alpha):
+        raise ValueError(f"it has {len(alpha)} orbitals, not NBO {num}")
+    target = alpha[num - 1]
+    if abs(target["ene"] - energy) > 1e-3:
+        return {"ok": False, "reason": (
+            f"Orbital {num} of {Path(path).name} has energy {target['ene']:.5f} "
+            f"Eh but NBO {num} of orca_condensed.json has {energy:.5f}: the two "
+            f"files are not from the same NBO run, so nothing is drawn.")}
+    others = [alpha[k]["coef"] for k in (num - 2, num) if 0 <= k < len(alpha)]
+    return _checked_cubes(parsed, [{"key": "nbo", "coef": target["coef"],
+                                    "energy": energy, "title": title,
+                                    "label": label}],
+                          others, _conventions(parsed, True), Path(path).name)
+
+
+# NBO's own type codes, in words.
+NBO_TYPES = {"CR": "core orbital", "LP": "lone pair", "LV": "lone vacancy",
+             "BD": "bond", "BD*": "antibond", "3C": "three-centre bond",
+             "3C*": "three-centre antibond", "3Cn": "three-centre nonbond",
+             "RY": "Rydberg orbital", "RY*": "Rydberg orbital"}
+
+
+def nbo_identity(folder: Path, column: str, site_atoms: list[dict]) -> dict:
+    """Which NBO one `nbo_*` column is about on this conformer, from
+    `orca_condensed.json` alone (no wavefunction needed): {"row", "label",
+    "rank_from", "kind"} or {"reason"}."""
+    try:
+        rows = nbo_table(folder)
+    except ValueError as exc:
+        return {"reason": f"The NBO table could not be read: {exc}."}
+    pick = pick_nbo(rows, column, site_atoms)
+    if "reason" in pick:
+        return pick
+    row = pick["row"]
+    atoms = "-".join(NBO_COLUMN_RE.match(column)["atoms"].split("_"))
+    kind = NBO_TYPES.get(str(row.get("nbo_type")), "orbital")
+    return {**pick, "kind": kind, "label": (
+        f"NBO {row['nbo_num']}: {row.get('nbo_type')} ({kind}) {atoms}, "
+        f"occupancy {float(row.get('occupancy') or 0):.3f}")}
+
+
+def nbo(folder: Path, column: str, site_atoms: list[dict]) -> dict:
+    """The cube of the NBO one `nbo_*` descriptor column is about, on this
+    conformer, or the reason there is none."""
+    folder = Path(folder)
+    ident = nbo_identity(folder, column, site_atoms)
+    if "reason" in ident:
+        return {"ok": False, "reason": ident["reason"]}
+    row, label = ident["row"], ident["label"]
+    src = source_in(folder)["nbo"]
+    if src is None:
+        return {"ok": False, "reason": nbo_missing_note(folder), "nbo": row}
+    try:
+        out = dict(_nbo_cube(str(src), src.stat().st_mtime, int(row["nbo_num"]),
+                             float(row["energy"]), f"{label} of {src.name}", label))
+    except (ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "reason": f"{src.name} could not be read: {exc}."}
+    out["source"] = f"evaluated from {src.name}"
+    out["nbo"] = {**row, "rank_from": ident["rank_from"], "label": label}
+    return out

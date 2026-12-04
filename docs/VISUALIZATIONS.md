@@ -218,6 +218,14 @@ What can be drawn on it:
 | buried volume | the sphere (wireframe), the atoms inside it clipped at the sphere, and the hemisphere / quadrant / octant sectors, recomputed to within 0.1 percentage points of the column | sectors need the library's quadrant frame (`vbur_frames`). PyOx has none, so those buttons are disabled |
 | reactivity | atoms coloured by condensed Fukui f⁰, f⁺ or f⁻, on a scale symmetric about zero | `orca_condensed.json` in each conformer folder |
 | SASA | the solvent-accessible surface | the geometries |
+| orbital: HOMO / LUMO | the frontier orbital of that conformer as a ± isosurface | `singlepoint.json` (ORCA's JSON wavefunction, written by the pipeline's single point), a Molden file or HOMO/LUMO cubes in the conformer folder |
+| orbital: this NBO | for an `nbo_<rank>_<atoms>_*` column, the NBO it names on that conformer: rank counted from the highest NBO with occupancy ≥ 0.1, on the column's atoms. A core (CR) NBO is tighter than the grid and draws as a small or no blob | `singlepoint_nbo.json` and `orca_condensed.json` in the conformer folder. On the cluster: `cp singlepoint.nbo singlepoint_nbo.gbw && orca_2json singlepoint_nbo.gbw` (module `orca/6.1.0`) |
+
+An evaluated orbital is drawn only after a check: with the basis as built, it and
+its neighbours in the same set must have norm 1 and be orthogonal under the
+analytic overlap matrix. An NBO is also refused when its energy in
+`singlepoint_nbo.json` differs from the condensed table's by more than 1 mEh,
+which means the two files are not from the same run.
 
 **Needs** the conformer geometries connected to the library
 ([ORCA_DESCRIPTORS.md](ORCA_DESCRIPTORS.md#3d-views-connect-the-geometries)).

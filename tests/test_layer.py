@@ -8697,8 +8697,181 @@ def test_an_orbital_is_drawn_only_after_the_overlap_check_passes():
     r = orbitals.frontier(bad)
     assert not r["ok"] and "fail the check" in r["reason"]
     empty = Path(tempfile.mkdtemp())
-    assert "orca_2mkl" in orbitals.frontier(empty)["reason"]
+    assert "singlepoint.json" in orbitals.frontier(empty)["reason"]
 
+
+def _h2_orca_json(scale: float = 1.0, energies=(-0.5, 0.3)) -> dict:
+    """The H2 of `_h2_molden` as ORCA's JSON wavefunction (orca_2json)."""
+    import math
+    a, r = 0.8, 1.4
+    S = math.exp(-a / 2 * r * r)
+    g, u = scale / math.sqrt(2 + 2 * S), 1 / math.sqrt(2 - 2 * S)
+    atom = lambda z: {"ElementLabel": "H", "ElementNumber": 1, "Coords": [0.0, 0.0, z],
+                      "Basis": [{"Shell": "s", "Exponents": [a], "Coefficients": [1.0]}]}
+    return {"Molecule": {
+        "CoordinateUnits": "Bohrs", "HFTyp": "RHF", "Atoms": [atom(0.0), atom(r)],
+        "MolecularOrbitals": {"EnergyUnit": "Eh", "OrbitalLabels": ["0H   1s", "1H   1s"],
+            "MOs": [{"MOCoefficients": [g, g], "OrbitalEnergy": energies[0], "Occupancy": 2.0},
+                    {"MOCoefficients": [u, -u], "OrbitalEnergy": energies[1], "Occupancy": 0.0}]}}}
+
+
+def test_orca_json_p_shells_are_reordered_from_z_x_y():
+    """ORCA writes a p shell pz, px, py (its OrbitalLabels say so); the basis
+    here is built x, y, z. A coefficient on ORCA's px must land on x - left in
+    place it would be drawn as a py, a plausible wrong surface."""
+    from backend import orbitals
+    data = {"Molecule": {"CoordinateUnits": "Bohrs", "Atoms": [
+        {"ElementLabel": "C", "ElementNumber": 6, "Coords": [0, 0, 0],
+         "Basis": [{"Shell": "p", "Exponents": [1.0], "Coefficients": [1.0]}]}],
+        "MolecularOrbitals": {"OrbitalLabels": ["0C   2pz", "0C   2px", "0C   2py"],
+            "MOs": [{"MOCoefficients": [0.0, 1.0, 0.0], "OrbitalEnergy": -0.4,
+                     "Occupancy": 2.0}] * 3}}}
+    parsed = orbitals.parse_orca_json(data)
+    assert list(parsed["mos"][0]["coef"]) == [1.0, 0.0, 0.0]
+    data["Molecule"]["MolecularOrbitals"]["OrbitalLabels"] = ["0C   2px", "0C   2py", "0C   2pz"]
+    try:
+        orbitals.parse_orca_json(data)
+        raise AssertionError("a p shell in another order was accepted")
+    except ValueError as exc:
+        assert "expected ORCA's" in str(exc)
+
+
+def test_singlepoint_json_is_drawn_after_the_check_and_preferred_to_molden():
+    import json
+    import tempfile
+    from backend import orbitals
+    d = Path(tempfile.mkdtemp())
+    (d / "singlepoint.json").write_text(json.dumps(_h2_orca_json()), encoding="utf-8")
+    (d / "molden.input").write_text(_h2_molden(1.1), encoding="utf-8")   # a bad one
+    assert orbitals.source_in(d)["kind"] == "orca_json"
+    r = orbitals.frontier(d)
+    assert r["ok"], r
+    assert r["source"] == "evaluated from singlepoint.json"
+    assert abs(r["orbitals"]["homo"]["energy_hartree"] + 0.5) < 1e-12
+    bad = Path(tempfile.mkdtemp())
+    (bad / "singlepoint.json").write_text(json.dumps(_h2_orca_json(1.1)), encoding="utf-8")
+    r = orbitals.frontier(bad)
+    assert not r["ok"] and "fail the check" in r["reason"]
+
+
+def _nbo_rows(*rows):
+    return {"nbo": {"blocks": [{"index": 0, "results": {"natural_bond_orbitals": {
+        "columns": ["nbo_num", "nbo_type", "bond_index", "atoms", "occupancy", "energy"],
+        "rows": [list(r) for r in rows]}}}]}}
+
+
+def test_an_nbo_column_names_one_nbo_of_the_conformer():
+    """Ranks count from the highest NBO numbered with occupancy >= 0.1, as
+    orca_descriptors counts them; a merged `hm` column is the one NBO on its
+    atoms below that line, and two such NBOs are refused, not guessed."""
+    from backend import orbitals
+    rows = [dict(zip(["nbo_num", "nbo_type", "atoms", "occupancy", "energy"], r)) for r in [
+        (1, "CR", [1], 2.0, -10.2), (2, "BD", [1, 2], 1.98, -0.7),
+        (3, "LP", [2], 1.9, -0.3), (4, "BD*", [1, 2], 0.02, 0.1),
+        (5, "RY", [2], 0.001, 0.6)]]
+    sites = [{"label": "C1", "index": 0}, {"label": "Cl", "index": 1}]
+    pick = lambda c: orbitals.pick_nbo(rows, c, sites)
+    assert pick("nbo_homo_Cl_energy")["row"]["nbo_num"] == 3
+    assert pick("nbo_hm1_C1_Cl_energy")["row"]["nbo_num"] == 2
+    assert pick("nbo_lp1_C1_Cl_occupancy")["row"]["nbo_num"] == 4
+    assert pick("nbo_hm_C1_energy")["row"]["nbo_num"] == 1
+    assert pick("nbo_lp_Cl_energy")["row"]["nbo_num"] == 5
+    assert "no value" in pick("nbo_hm2_Cl_energy")["reason"]
+    assert "not known" in pick("nbo_hm_C9_energy")["reason"]
+    assert "does not name" in pick("HOMO_energy")["reason"]
+    two = rows + [{"nbo_num": 0, "nbo_type": "CR", "atoms": [1], "occupancy": 2.0, "energy": -11}]
+    assert "does not say which" in orbitals.pick_nbo(two, "nbo_hm_C1_energy", sites)["reason"]
+
+
+def test_an_nbo_is_drawn_from_singlepoint_nbo_json_only_when_its_energy_agrees():
+    """Orbital i of singlepoint_nbo.json is NBO i of orca_condensed.json; a file
+    from another run (energies that disagree) is refused, not drawn."""
+    import json
+    import tempfile
+    from backend import orbitals
+    d = Path(tempfile.mkdtemp())
+    sites = [{"label": "H1", "index": 0}, {"label": "H2", "index": 1}]
+    (d / "orca_condensed.json").write_text(json.dumps(_nbo_rows(
+        (1, "BD", 1, [1, 2], 2.0, -0.5), (2, "BD*", 1, [1, 2], 0.0, 0.3))), encoding="utf-8")
+    r = orbitals.nbo(d, "nbo_homo_H1_H2_energy", sites)
+    assert not r["ok"] and "singlepoint_nbo.json" in r["reason"]
+    (d / "singlepoint_nbo.json").write_text(json.dumps(_h2_orca_json()), encoding="utf-8")
+    r = orbitals.nbo(d, "nbo_homo_H1_H2_energy", sites)
+    assert r["ok"], r
+    assert r["nbo"]["nbo_num"] == 1 and r["check"]["n_checked"] == 2
+    assert r["orbitals"]["nbo"]["label"].startswith("NBO 1: BD (bond) H1-H2")
+    other = Path(tempfile.mkdtemp())
+    (other / "orca_condensed.json").write_text(
+        (d / "orca_condensed.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (other / "singlepoint_nbo.json").write_text(
+        json.dumps(_h2_orca_json(energies=(-0.9, 0.3))), encoding="utf-8")
+    r = orbitals.nbo(other, "nbo_homo_H1_H2_energy", sites)
+    assert not r["ok"] and "not from the same NBO run" in r["reason"]
+
+
+
+def test_an_open_shell_nbo_table_keeps_the_alpha_set():
+    """An open shell stores both spin sets numbered 1..N; the columns are named
+    from alpha, and alpha is the first half of singlepoint_nbo.json (276 + 276
+    energies equal on a benzylic radical)."""
+    import json
+    import tempfile
+    from backend import orbitals
+    d = Path(tempfile.mkdtemp())
+    data = {"nbo": {"blocks": [{"results": {"natural_bond_orbitals": {
+        "columns": ["nbo_num", "nbo_type", "atoms", "occupancy", "energy", "spin"],
+        "rows": [[1, "LP", [1], 1.0, -0.4, "alpha"], [1, "LV", [1], 0.0, 0.2, "beta"]]}}}]}}
+    (d / "orca_condensed.json").write_text(json.dumps(data), encoding="utf-8")
+    rows = orbitals.nbo_table(d)
+    assert [r["nbo_type"] for r in rows] == ["LP"]
+
+
+def test_the_best_basis_convention_wins_not_the_first_that_passes():
+    """Two f shells whose orbital is built in ORCA's sign convention: read
+    without the f sign fix it is off, read with it exact. The fixed reading must
+    be the one used even when the other clears the tolerance."""
+    import numpy as np
+    from backend import orbitals
+    atom = lambda xyz: {"ElementLabel": "C", "ElementNumber": 6, "Coords": xyz,
+                        "Basis": [{"Shell": "f", "Exponents": [0.8], "Coefficients": [1.0]}]}
+    data = {"Molecule": {"CoordinateUnits": "Bohrs",
+                         "Atoms": [atom([0.0, 0.0, 0.0]), atom([1.0, 0.5, 0.8])],
+            "MolecularOrbitals": {"OrbitalLabels": [], "MOs": [
+                {"MOCoefficients": [0.0] * 14, "OrbitalEnergy": e, "Occupancy": o}
+                for e, o in [(-0.5, 2.0)] * 7 + [(0.3, 0.0)] * 7]}}}
+    parsed = orbitals.parse_orca_json(data)
+    S = orbitals.overlap_matrix(parsed, orbitals._basis(parsed, True))
+    c1, c2 = np.zeros(14), np.zeros(14)
+    c1[[0, 7]] = 1.0          # f0 on both: same sign either way
+    c1[5] = 0.4               # f+3 on one atom only: its overlap with the
+                              # other atom's f0 changes sign with the fix
+    c2[[0, 7]] = [1.0, -1.0]
+    c1 /= np.sqrt(c1 @ S @ c1)
+    c2 -= (c1 @ S @ c2) * c1
+    c2 /= np.sqrt(c2 @ S @ c2)
+    picks = [{"key": "a", "coef": c1, "energy": -0.5, "title": "a"},
+             {"key": "b", "coef": c2, "energy": 0.3, "title": "b"}]
+    r = orbitals._checked_cubes(parsed, picks, [], orbitals._conventions(parsed, True), "t")
+    assert r["ok"] and r["check"]["orca_sign_fix"] is True, r["attempts"]
+    unfixed = [a for a in r["attempts"] if not a["orca_sign_fix"] and not a["raw_primitives"]][0]
+    assert unfixed["error"] > 1e-4 and r["check"]["error"] < 1e-9
+
+
+def test_an_nbo_column_says_what_kinds_of_orbital_it_holds_across_the_library():
+    import tempfile
+    from backend import conformers
+    d = Path(tempfile.mkdtemp())
+    pd.DataFrame({"inchikey": ["A", "A", "B", "C"],
+                  "nbo_lp_C1_Cl_type": ["BD*", "BD*", "RY", None],
+                  "nbo_hm_C3_type": ["CR"] * 4}).to_csv(d / "per.csv", index=False, encoding="utf-8")
+    cfg = {"root": str(d), "per_conformer_table": "per.csv", "key_column": "inchikey"}
+    lib = conformers.nbo_types_in_library(None, cfg, "nbo_lp_C1_Cl_energy")
+    assert lib["types"] == {"BD*": 2, "RY": 1} and lib["n_without"] == 1
+    assert lib["n_molecules_with"] == 2 and lib["n_molecules_mixed"] == 0
+    assert "different kinds of orbital" in lib["sentence"]
+    lib = conformers.nbo_types_in_library(None, cfg, "nbo_hm_C3_energy")
+    assert lib["sentence"] == ("Across the library, this column is CR (core orbital) "
+                               "in 4 of 4 conformers.")
 
 if __name__ == "__main__":
     raise SystemExit(main())

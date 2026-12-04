@@ -27,6 +27,7 @@ hash still carries the provenance.
 from __future__ import annotations
 
 import math
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -346,9 +347,16 @@ def for_descriptor(fs, key_value: str, column: str,
     # megabytes of cube each and come from their own route when asked for.
     from . import orbitals as _orbitals
     src = _orbitals.source_in(geo.parent)
+    is_nbo = bool(_orbitals.NBO_COLUMN_RE.match(column))
+    if is_nbo:
+        out["nbo"] = _nbo_of(fs, cfg, column, geo.parent, wanted_marks(measure, site, row, cfg))
     out["orbitals"] = {"available": bool(src["kind"]),
                        "kind": src["kind"],
-                       "note": None if src["kind"] else _orbitals.missing_note(geo.parent)}
+                       "note": None if src["kind"] else _orbitals.missing_note(geo.parent),
+                       "nbo_column": is_nbo,
+                       "nbo_available": bool(src["nbo"]),
+                       "nbo_note": (_orbitals.nbo_missing_note(geo.parent)
+                                    if is_nbo and not src["nbo"] else None)}
 
     # The numbering table gives the site atom per conformer, which is exact -
     # it is what the descriptor was computed against, not a SMARTS guess.
@@ -378,6 +386,69 @@ def for_descriptor(fs, key_value: str, column: str,
         out["dipole"] = vibrations.dipole(geo.parent, out["xyz"])
     if (measure or {}).get("kind") == "vibration":
         out["vibration"] = _vibration_of(cfg, key_value, row, column, geo.parent)
+    return out
+
+
+def wanted_marks(measure, site, row, cfg) -> list[dict]:
+    """The measured atoms of this conformer, 0-based, from the numbering row."""
+    out = []
+    for label in list((measure or {}).get("sites") or ([site] if site else [])):
+        try:
+            out.append({"label": label,
+                        "index": int(row[label]) - int(cfg["atom_index_base"])})
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def nbo_types_in_library(fs, cfg: dict, column: str) -> dict | None:
+    """What kind of NBO an `nbo_*` column holds across the whole library, from
+    the per-conformer table's `<column>_type` twin: how many conformers carry
+    each NBO type, how many have no value, and in how many molecules the type
+    changes from one conformer to another. A rank-named column is a position
+    in the NBO list, not a chemical orbital, so this is what says whether it
+    is the same orbital everywhere."""
+    per = _table(cfg, "per_conformer_table")
+    tcol = re.sub(r"_(energy|occupancy|bond_index|type)$", "_type", column)
+    if per is None or tcol not in per.columns:
+        return None
+    t = per[tcol].astype("string").str.strip().replace("", pd.NA)
+    have = t.notna()
+    by_mol = t[have].groupby(per.loc[have, cfg["key_column"]].astype(str)).nunique()
+    from .orbitals import NBO_TYPES
+    types = {str(k): int(v) for k, v in t[have].value_counts().items()}
+    n, n_mol = int(len(t)), int(per[cfg["key_column"]].nunique())
+    mixed = int((by_mol > 1).sum())
+    parts = [f"{k} ({NBO_TYPES.get(k, 'orbital')}) in {v}" for k, v in types.items()]
+    sentence = (f"Across the library, this column is " + "; ".join(parts)
+                + f" of {n} conformers")
+    if int((~have).sum()):
+        sentence += (f", and has no value in {int((~have).sum())} (in "
+                     f"{n_mol - len(by_mol)} of {n_mol} molecules no conformer "
+                     f"has it)")
+    sentence += "."
+    if len(types) > 1:
+        sentence += (" The column holds different kinds of orbital"
+                     + (f", changing between conformers of the same molecule "
+                        f"in {mixed} molecules." if mixed else
+                        " in different molecules."))
+    return {"column": tcol, "types": types,
+            "n_conformers": n, "n_without": int((~have).sum()),
+            "n_molecules": n_mol, "n_molecules_with": int(len(by_mol)),
+            "n_molecules_mixed": mixed, "sentence": sentence}
+
+
+def _nbo_of(fs, cfg: dict, column: str, folder: Path, marks: list[dict]) -> dict:
+    from . import orbitals as _orbitals
+    ident = _orbitals.nbo_identity(folder, column, marks)
+    out = {"label": ident.get("label"), "reason": ident.get("reason"),
+           "kind": ident.get("kind")}
+    if "row" in ident:
+        r = ident["row"]
+        out.update(nbo_num=r.get("nbo_num"), type=r.get("nbo_type"),
+                   occupancy=r.get("occupancy"), energy_hartree=r.get("energy"),
+                   rank_from=ident.get("rank_from"))
+    out["library"] = nbo_types_in_library(fs, cfg, column)
     return out
 
 
