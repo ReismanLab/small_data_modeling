@@ -1064,10 +1064,42 @@ the dipole and the frontier orbitals** (`names.measurement(name, sites)`,
   `fminus_cm5_*` are Hirshfeld differences over the three states - C2 f- 0.0981
   both ways. `fukui.partition_for` picks the charge set from the column name; the
   map used to be Mulliken always.
-- **No BnCl conformer has a wavefunction** - `orca_condensed.json` keeps MO
-  energies, not coefficients. Orbitals are drawn from a Molden file or
-  HOMO/LUMO cubes in the conformer folder; the pipeline has to keep one
-  (`orca_2mkl singlepoint -molden`, or a `%plots` block).
+- **The wavefunction is ORCA's own JSON** - `orca_condensed.json` keeps MO
+  energies, not coefficients, but the pipeline's single point already writes
+  `singlepoint.json` (`jsongbwfile true`): basis per atom, MO coefficients,
+  energies, occupations (`orbitals.parse_orca_json`). ORCA lists a p shell
+  **pz, px, py** (its `OrbitalLabels` say so and are checked); d is m = 0, +1,
+  -1, +2, -2, already this module's order. Unrestricted: alpha then beta. On a
+  BnCl conformer (330 functions) HOMO/LUMO pass the check at 1e-9, 2-4 s each.
+  `sync` pulls only optimization.xyz + orca_condensed.json, so the JSON (~4 MB
+  per conformer) has to be copied by hand for now.
+- **NBOs: `singlepoint.nbo` is a .gbw with the NBOs in place of the MOs**
+  ("Storing NBOs: singlepoint.nbo" in the output). `orca_2json` only takes a
+  `.gbw` name: `cp singlepoint.nbo singlepoint_nbo.gbw && orca_2json
+  singlepoint_nbo.gbw`. Orbital i of that file is NBO number i of the condensed
+  `natural_bond_orbitals` (all 330 energies equal on BnCl). `FILE.47` is NOT a
+  source: it has no NBO coefficients and every NBO step of the compound job
+  overwrites it (the reduction's, open-shell, survives). `orbitals.pick_nbo`
+  finds a column's NBO per conformer from its rank and atoms; BnCl's
+  `nbo_hm_C*` columns are the carbon 1s cores (CR, ~-10.2 Eh). **Open shell**
+  (Bnrad_molassembler_rot30, UHF doublet): the condensed table stores both
+  spins (`spin` column, numbered 1..N each) and the JSON holds alpha then beta
+  - all 276 + 276 energies match their own half. `nbo_table` keeps alpha.
+- **The rank is a position in the NBO list, not an orbital.** NBO numbers are
+  not in energy order (Lewis BD/CR/LP first, then BD*/RY), and the "highest
+  occupied" reference (occupancy >= 0.1) can be an antibond: on BnCl conf_7 it
+  is NBO 67, a pi* at 0.37, so the C1-Cl sigma* is `hm22`. Bond NBOs are also
+  named in the order NBO lists the atoms (`Cl_C1` vs `C1_Cl`). With
+  `homo_lumo_rank_range: [1..5]` only the CR columns have a value in every
+  conformer (BnCl 3 of 16, LNiH2_library_002 2 of 8); none of them changes
+  type between conformers there. `conformers.nbo_types_in_library` says this
+  per column from the per-conformer `_type` twin.
+- **f functions need ORCA's sign fix, and the FIRST passing convention is not
+  enough**: LNiH2_library_002 (def2-TZVP, 736 functions, f on Ni and every
+  heavy atom) read without the fix is off by 1.7e-3 over six orbitals - HOMO
+  and LUMO alone pass the 1e-3 tolerance - and with it by 4e-9. Every
+  convention is now scored and the best used; S is built once per primitive
+  convention and the fix applied as a sign flip. ~10 s per orbital set there.
 - **A Molden file is checked before it is drawn**: with the basis as built, the
   ANALYTIC overlap (Obara-Saika) must give HOMO and LUMO norm 1 and overlap 0. A
   grid integral cannot do this - at 0.4 bohr it gave norms of 0.7 for correct
@@ -1075,8 +1107,8 @@ the dipole and the frontier orbitals** (`names.measurement(name, sites)`,
   against the Molden convention: read the documented way its MOs are off by up to
   1.56, read raw all 59 are orthonormal to 1e-5. Conventions (raw/normalised,
   ORCA's f/g sign fix) are tried in turn and the first that passes is used. The
-  ORCA path is untested on a real ORCA file - none exists on this machine - and
-  the check is what stands between that and a wrong surface.
+  ORCA Molden path is untested on a real ORCA file; the ORCA JSON path is
+  tested on BnCl (d only) and LNiH2_library_002 (f; no g in def2-TZVP).
 
 **Interface text lives behind an ⓘ** (`Info` in `app.jsx`). Card titles and
 controls stay; the paragraph of rationale each card had grown is one click away.

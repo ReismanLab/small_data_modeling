@@ -5511,6 +5511,9 @@ const CHARGE_KINDS = [["q_mulliken", "Mulliken"], ["q_loewdin", "L\u00f6wdin"],
    everything conceptual DFT builds from them. */
 const ORBITAL_RE = /homo|lumo|gap|hardness|softness|electronegativ|electrophilic|chemical_potential|ionization|electron_affinity/i;
 const ORBITAL_POS = "#2a6fdb", ORBITAL_NEG = "#e0662d";
+/* A natural-bond-orbital column (orca_descriptors' `nbo_<rank>_<atoms>_<field>`):
+   its picture is that one NBO, from the conformer's singlepoint_nbo.json. */
+const NBO_RE = /^nbo_(homo|hm\d*|lp\d*)_/i;
 const VIB_COLOUR = "#d97706";
 const DIPOLE_COLOUR = "#7c3aed";
 const DIPOLE_SCALE = 0.6;   // A of arrow per debye
@@ -6213,8 +6216,10 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
   // Off by default: the map recolours every atom, so leaving it on would hide
   // the element colouring a chemist reads the structure by.
   const [fukuiKind, setFukuiKind] = useState(colourKindFor(name));
-  // Which frontier orbital to draw, opened on the one the descriptor names.
-  const [orb, setOrb] = useState(/homo/i.test(String(name).split("::").pop()) ? "homo"
+  // Which orbital to draw, opened on the one the descriptor names: the NBO
+  // an `nbo_*` column is about, else the frontier orbital it names.
+  const [orb, setOrb] = useState(NBO_RE.test(String(name).split("::").pop()) ? "nbo"
+    : /homo/i.test(String(name).split("::").pop()) ? "homo"
     : /lumo/i.test(String(name).split("::").pop()) ? "lumo" : "");
   const [orbData, setOrbData] = useState({});
   const [iso, setIso] = useState(0.04);
@@ -6281,12 +6286,15 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     let dead = false;
     chosen.forEach(smi => {
       const d = data[smi];
-      if (!d || !(d.orbitals || {}).available || orbData[smi]) return;
-      setOrbData(p => ({ ...p, [smi]: { loading: true } }));
+      const which = orb === "nbo" ? "nbo" : "frontier", ck = `${which}|${smi}`;
+      const have = which === "nbo" ? (d || {}).orbitals && d.orbitals.nbo_available
+        : (d || {}).orbitals && d.orbitals.available;
+      if (!have || orbData[ck]) return;
+      setOrbData(p => ({ ...p, [ck]: { loading: true } }));
       api(`/api/runs/${runId}/orbitals?name=${encodeURIComponent(name)}`
-          + `&smiles=${encodeURIComponent(smi)}`)
-        .then(r => { if (!dead) setOrbData(p => ({ ...p, [smi]: r })); })
-        .catch(e => { if (!dead) setOrbData(p => ({ ...p, [smi]: { ok: false, reason: e.message } })); });
+          + `&smiles=${encodeURIComponent(smi)}&which=${which}`)
+        .then(r => { if (!dead) setOrbData(p => ({ ...p, [ck]: r })); })
+        .catch(e => { if (!dead) setOrbData(p => ({ ...p, [ck]: { ok: false, reason: e.message } })); });
     });
     return () => { dead = true; };
   }, [orb, runId, name, key, Object.keys(data).length]);
@@ -6370,11 +6378,16 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
     const v = data[smi].vibration;
     return (v && v.ok && !useFit(smi)) ? v.displacements : null;
   };
-  const wantsOrbitals = ORBITAL_RE.test(String(name).split("::").pop())
+  const isNbo = NBO_RE.test(String(name).split("::").pop());
+  const wantsOrbitals = isNbo || ORBITAL_RE.test(String(name).split("::").pop())
     || shown.some(smi => (data[smi].orbitals || {}).available);
-  const orbAvailable = shown.some(smi => (data[smi].orbitals || {}).available);
+  const frontierAvailable = shown.some(smi => (data[smi].orbitals || {}).available);
+  const nboAvailable = shown.some(smi => (data[smi].orbitals || {}).nbo_available);
+  const canDraw = k => !k || (k === "nbo" ? nboAvailable : frontierAvailable);
+  const orbAvailable = !!orb && canDraw(orb);
+  const orbKey = smi => `${orb === "nbo" ? "nbo" : "frontier"}|${smi}`;
   const cubeOf = smi => {
-    const o = orbData[smi];
+    const o = orbData[orbKey(smi)];
     if (!orb || useFit(smi) || !o || !o.ok) return null;
     return ((o.orbitals || {})[orb] || {}).cube || null;
   };
@@ -6623,14 +6636,15 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
 
       {wantsOrbitals && shown.length > 0 &&
         <div style={{ margin: "6px 0" }}>
-          <span style={{ fontSize: 12, marginRight: 6 }}>Frontier orbital:</span>
-          {[["", "off"], ["homo", "HOMO"], ["lumo", "LUMO"]].map(([k, label]) =>
-            <button type="button" key={k || "off"} disabled={!!k && !orbAvailable}
+          <span style={{ fontSize: 12, marginRight: 6 }}>Orbital:</span>
+          {[["", "off"], ...(isNbo ? [["nbo", "this NBO"]] : []),
+            ["homo", "HOMO"], ["lumo", "LUMO"]].map(([k, label]) =>
+            <button type="button" key={k || "off"} disabled={!canDraw(k)}
                     onClick={() => setOrb(k)}
-                    className={`tag ${orb === k && (orbAvailable || !k) ? "blue" : ""}`}
-                    style={{ cursor: (!k || orbAvailable) ? "pointer" : "default",
+                    className={`tag ${orb === k && canDraw(k) ? "blue" : ""}`}
+                    style={{ cursor: canDraw(k) ? "pointer" : "default",
                              border: 0, marginRight: 4,
-                             opacity: (!k || orbAvailable) ? 1 : 0.5 }}>
+                             opacity: canDraw(k) ? 1 : 0.5 }}>
               {label}</button>)}
           {orb && orbAvailable &&
             <span style={{ marginLeft: 8, fontSize: 12, whiteSpace: "nowrap" }}>
@@ -6643,25 +6657,52 @@ function ConformerCompare({ runId, name, chosen, onRemove, onClear }) {
           <Info title="How the orbital is drawn">
             <p className="hint">The surface where the orbital equals plus (blue)
               and minus (orange) the isovalue. It comes from the conformer's own
-              wavefunction: cube files the calculation wrote, or a Molden file
-              evaluated here. A Molden file is only drawn after a check that its
-              conventions were read right - with the basis as built, HOMO and
-              LUMO must each have norm 1 and be orthogonal - so a convention
-              mistake is refused with the numbers instead of drawn as a
-              plausible wrong surface.</p></Info>
-          {!orbAvailable &&
+              wavefunction: cube files the calculation wrote, or ORCA's JSON
+              wavefunction (singlepoint.json) or a Molden file evaluated here.
+              The NBO comes from singlepoint_nbo.json, ORCA's stored NBOs, and
+              is the one the column names on this conformer: its rank counted
+              from the highest occupied NBO, on the column's atoms. An
+              evaluated orbital is only drawn after a check that the
+              conventions were read right - with the basis as built, it and
+              its neighbours in the same set must each have norm 1 and be
+              orthogonal - so a convention mistake is refused with the numbers
+              instead of drawn as a plausible wrong surface. A core (CR) NBO is
+              tighter than the 0.21 Å grid, so its surface is coarse or
+              absent.</p>
+            <p className="hint">An NBO column is named by a position in the NBO
+              list (hm = below, lp = above the highest-numbered NBO with
+              occupancy of at least 0.1), not by a chemical orbital. NBO numbers
+              are not in energy order, and that reference NBO can itself be an
+              antibond, so one column can name different kinds of orbital in
+              different molecules. The line under the structures counts the
+              kinds it holds across the library.</p></Info>
+          {!canDraw(orb || (isNbo ? "nbo" : "homo")) &&
             <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-              {(data[shown[0]].orbitals || {}).note}</div>}
+              {(orb || (isNbo ? "nbo" : "homo")) === "nbo"
+                ? (data[shown[0]].orbitals || {}).nbo_note
+                : (data[shown[0]].orbitals || {}).note}</div>}
+          {isNbo && shown.map(smi => {
+            const nb = data[smi].nbo;
+            if (!nb) return null;
+            return <div key={`nbo-${smi}`} style={{ fontSize: 12, marginTop: 4 }}>
+              <b>{data[smi].conformer}:</b>{" "}
+              {nb.label ? <>{nb.label}, {num(nb.energy_hartree, 5)} Eh</> : nb.reason}</div>;
+          })}
+          {isNbo && shown.length > 0 && ((data[shown[0]].nbo || {}).library || {}).sentence &&
+            <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+              {data[shown[0]].nbo.library.sentence}</div>}
           {orb && shown.map(smi => {
-            const o = orbData[smi];
+            const o = orbData[orbKey(smi)];
             if (!o) return null;
+            // Already said on the NBO line above.
+            if (orb === "nbo" && !o.ok && data[smi].nbo && !data[smi].nbo.label) return null;
+            const one = (o.orbitals || {})[orb] || {};
             return <div key={smi} className="muted" style={{ fontSize: 11, marginTop: 2 }}>
               {data[smi].conformer}:{" "}
               {o.loading ? "computing the orbital..."
-                : o.ok ? <>{orb.toUpperCase()}
-                    {((o.orbitals || {})[orb] || {}).energy_hartree !== null
-                      && ((o.orbitals || {})[orb] || {}).energy_hartree !== undefined
-                      ? ` at ${num(27.211386 * o.orbitals[orb].energy_hartree, 2)} eV` : ""}
+                : o.ok ? <>{orb === "nbo" ? one.label : orb.toUpperCase()}
+                    {one.energy_hartree !== null && one.energy_hartree !== undefined
+                      ? ` at ${num(27.211386 * one.energy_hartree, 2)} eV` : ""}
                     , {o.source}</>
                 : o.reason}</div>;
           })}

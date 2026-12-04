@@ -264,9 +264,21 @@ What each 3D feature needs, and whether PyOx has it:
 | the conformer behind a `_min` / `_max` value | + the combined (per-conformer) table | yes |
 | site atoms marked in 3D | label columns in the numbering table | yes, all 14 |
 | Fukui colouring | `orca_condensed.json` in each conformer folder | yes |
+| HOMO / LUMO | `singlepoint.json` (ORCA's JSON wavefunction, or a subset of it, see below) | no |
+| the NBO behind an `nbo_*` column | `singlepoint_nbo.json` (`cp singlepoint.nbo singlepoint_nbo.gbw && orca_2json singlepoint_nbo.gbw`); for chemically named columns (`nbo_LP_p_Cl_…`, orca_descriptors `naming: chemical`) also `nbo_keys.json`, which the extraction writes beside each conformer | no |
 | Sterimol arrows | a `Sterimol_<A>_<B>_…` descriptor with both atoms labelled | yes |
 | conformer spread / ICC | the combined table | yes |
 | buried-volume **sectors** (quadrants, octants) | a quadrant frame in the spec (`descriptors.orca.xyz.quadrants`) | **no**: the spec has `quadrants: []`. The sphere itself is still drawn |
+
+---
+
+### Orbital files: full or cut
+
+A full `singlepoint.json` holds every orbital: ~19 MB for a 736-function Ni complex, and the NBO file as much again.
+orca_descriptors' `python -m desc_utils.orbital_subset <conformer folder> ...` rewrites both in place, keeping
+the HOMO/LUMO window (10 either side) and every NBO `nbo_keys.json` names, plus its neighbours. Each kept orbital
+keeps its position in the full list (`Index`, with `Subset: true`), so NBO *i* is still orbital *i*.
+On the N,N library this is 87 MB for 114 conformers instead of 2.2 GB, and the cubes drawn are identical.
 
 ---
 
