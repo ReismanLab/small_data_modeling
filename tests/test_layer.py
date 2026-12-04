@@ -8503,19 +8503,23 @@ def test_the_conformer_join_finds_a_molecule_the_descriptors_found_by_inchikey()
     sheet = "COc1ccc(C(C)Cl)cn1"                 # as the chemist wrote it
     stored = "COc1ccc([C@@H](C)Cl)cn1"           # as the pipeline recorded it
     lib = Path(tempfile.mkdtemp()) / "lib"
-    lib.mkdir()
+    # The numbering table goes in a subfolder: a single-file library takes the
+    # first table its folder lists, and that order is the file system's (num.csv
+    # came first on Linux CI, and the library then had no `smiles` column).
+    (lib / "conformers").mkdir(parents=True)
     pd.DataFrame({"path": ["DATA/M/conf_1/"], "xyz_name": ["g"],
                   "inchikey": [chem.inchikey(sheet)], "SCF_energy": [-1.0]}).to_csv(
-        lib / "num.csv", index=False, encoding="utf-8")
+        lib / "conformers" / "num.csv", index=False, encoding="utf-8")
     (lib / "metadata.json").write_text(json.dumps({
         "name": "lib", "version": "1", "computation": {}, "provenance": {},
         "ligand_column": "smiles",
-        "conformers": {"root": str(lib), "numbering_table": "num.csv",
+        "conformers": {"root": str(lib), "numbering_table": "conformers/num.csv",
                        "key_column": "inchikey",
                        "library_key_column": "inchikey"}}), encoding="utf-8")
     pd.DataFrame({"smiles": [stored], "inchikey": [chem.inchikey(sheet)],
                   "x_lowE": [1.0]}).to_csv(lib / "table.csv", index=False,
                                            encoding="utf-8")
+    assert [p.name for p in lib.glob("*.csv")] == ["table.csv"]
     fs = features.FeatureSet(lib)
     assert chem.inchikey(stored) != chem.inchikey(sheet)     # the premise
     key, how = conformers.molecule_match(fs, sheet)
