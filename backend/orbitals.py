@@ -61,6 +61,12 @@ NBO_COLUMN_RE = re.compile(
     r"^nbo_(?P<rank>homo|hm\d*|lp\d*)(?:_(?P<dup>\d+))?_(?P<atoms>.+?)"
     r"_(?P<field>energy|occupancy|bond_index|type)$")
 HOMO_NBO_OCCUPANCY = 0.1    # orca_descriptors' own cut for "occupied"
+# orca_descriptors' chemical naming (`naming: chemical`, desc_utils/nbo_keys.py): the NBO is named by
+# its type, symmetry class and atoms, `nbo_LP_dz2_Ni_occupancy_mean`, `nbo_BD_sigma_Ni_H1_alpha_pol_Ni`,
+# and an E2 column `nbo_e2_<donor key>_to_<acceptor key>[_spin]`. Which NBO numbers a key stands for
+# in a conformer is recorded by the pipeline beside it, in `nbo_keys.json`; nothing is re-derived here.
+NBO_KEYS_NAME = "nbo_keys.json"
+CHEMICAL_NBO_RE = re.compile(r"^nbo_(?:e2_)?(?:CR|LP|LV|LPstar|BD|BDstar|3C|3Cstar|3Cn)_")
 
 
 # --------------------------------------------------------------------------- #
@@ -237,8 +243,15 @@ def parse_orca_json(data: dict) -> dict:
                            "exp": np.array(sh["Exponents"], dtype=float),
                            "coef": np.array(sh["Coefficients"], dtype=float)})
     nbf = len(perm)
-    if not raw_mos or len(raw_mos) % nbf:
+    # A subset file (orca_descriptors' orbital_subset: the frontier window and the
+    # NBOs its columns name) keeps each orbital's position in the full list as
+    # `Index` - alpha 0..nbf-1, then beta - so NBO i is still found as orbital i.
+    subset = bool(mo_block.get("Subset"))
+    if not raw_mos or (not subset and len(raw_mos) % nbf):
         raise ValueError(f"{len(raw_mos)} orbitals for {nbf} basis functions")
+    if subset and int(mo_block.get("NBasisFunctions", nbf)) != nbf:
+        raise ValueError(f"subset file written for {mo_block.get('NBasisFunctions')} "
+                         f"basis functions, the basis here has {nbf}")
     perm = np.array(perm)
     mos = []
     for k, m in enumerate(raw_mos):
@@ -246,9 +259,10 @@ def parse_orca_json(data: dict) -> dict:
         if len(c) != nbf:
             raise ValueError(f"orbital {k} has {len(c)} coefficients for "
                              f"{nbf} basis functions")
+        pos = int(m["Index"]) if subset else k
         mos.append({"coef": c[perm], "ene": float(m.get("OrbitalEnergy", math.nan)),
                     "occup": float(m.get("Occupancy", 0.0)),
-                    "spin": "Alpha" if k < nbf else "Beta"})
+                    "spin": "Alpha" if pos < nbf else "Beta", "index": pos % nbf})
     return {"atoms": atoms, "shells": shells,
             "spherical": {2: True, 3: True, 4: True}, "mos": mos, "nbf": nbf}
 
@@ -704,18 +718,21 @@ def pick_nbo(rows: list[dict], column: str, site_atoms: list[dict]) -> dict:
 
 @lru_cache(maxsize=32)
 def _nbo_cube(path: str, mtime: float, num: int, energy: float, title: str,
-              label: str) -> dict:
+              label: str, spin: str | None = None) -> dict:
     parsed = _orca_json(path, mtime)
-    alpha = [mo for mo in parsed["mos"] if mo["spin"] == "Alpha"]
-    if not 1 <= num <= len(alpha):
-        raise ValueError(f"it has {len(alpha)} orbitals, not NBO {num}")
-    target = alpha[num - 1]
+    # alpha NBOs first, then beta, each numbered 1..N (unrestricted runs)
+    want = "Beta" if str(spin).lower() == "beta" else "Alpha"
+    by_index = {mo["index"]: mo for mo in parsed["mos"] if mo["spin"] == want}
+    if num - 1 not in by_index:
+        raise ValueError(f"it holds {len(by_index)} {want.lower()} orbitals and "
+                         f"NBO {num} is not one of them")
+    target = by_index[num - 1]
     if abs(target["ene"] - energy) > 1e-3:
         return {"ok": False, "reason": (
             f"Orbital {num} of {Path(path).name} has energy {target['ene']:.5f} "
             f"Eh but NBO {num} of orca_condensed.json has {energy:.5f}: the two "
             f"files are not from the same NBO run, so nothing is drawn.")}
-    others = [alpha[k]["coef"] for k in (num - 2, num) if 0 <= k < len(alpha)]
+    others = [by_index[k]["coef"] for k in (num - 2, num) if k in by_index]
     return _checked_cubes(parsed, [{"key": "nbo", "coef": target["coef"],
                                     "energy": energy, "title": title,
                                     "label": label}],
@@ -729,10 +746,83 @@ NBO_TYPES = {"CR": "core orbital", "LP": "lone pair", "LV": "lone vacancy",
              "RY": "Rydberg orbital", "RY*": "Rydberg orbital"}
 
 
+def is_nbo_column(column: str) -> bool:
+    """A rank-named (`nbo_hm2_C1_Cl_energy`) or chemically named
+    (`nbo_LP_p_Cl_energy_mean`, `nbo_e2_LP_p_Cl_to_BDstar_sigma_C1_C2`) NBO column."""
+    return bool(NBO_COLUMN_RE.match(column) or CHEMICAL_NBO_RE.match(column))
+
+
+def _key_index(folder: Path) -> dict | None:
+    import json
+    p = Path(folder) / NBO_KEYS_NAME
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _stem_of(keys: dict, text: str) -> str | None:
+    """The longest recorded key that `text` is, or starts with followed by `_`."""
+    hits = [k for k in keys if text == k or text.startswith(k + "_")]
+    return max(hits, key=len) if hits else None
+
+
+def chemical_nbo_identity(folder: Path, column: str) -> dict:
+    """Which NBO a chemically named column is about on this conformer, from the
+    pipeline's `nbo_keys.json`: {"row", "label", "kind", "spin", "of"} or {"reason"}.
+
+    A key can stand for several NBOs (Cl's two p lone pairs, `n` > 1); the one
+    drawn follows the column's statistic - the lowest-energy member for an
+    `_energy_min`, the highest for `_energy_max`, likewise for occupancy, else
+    the first - and the label says which of how many. An E2 column draws its
+    donor."""
+    idx = _key_index(folder)
+    if idx is None:
+        return {"reason": (f"This conformer's folder ({Path(folder).name}) has no "
+                           f"{NBO_KEYS_NAME}, which orca_descriptors writes beside "
+                           "each conformer when it extracts chemically named NBO "
+                           "columns; without it the column cannot be matched to an "
+                           "orbital. Re-run the extraction with a current "
+                           "orca_descriptors.")}
+    keys = idx.get("keys") or {}
+    body = column[len("nbo_"):]
+    role = None
+    if body.startswith("e2_") and "_to_" in body:
+        donor, _, acceptor = body[len("e2_"):].partition("_to_")
+        spin = next((s for s in ("_alpha", "_beta") if acceptor.endswith(s)), "")
+        acceptor = acceptor[: len(acceptor) - len(spin)]
+        stem, field = _stem_of(keys, donor + spin), ""
+        role = f"donor of the E(2) to {acceptor}"
+    else:
+        stem = _stem_of(keys, body)
+        field = body[len(stem) + 1:] if stem else ""
+    if not stem:
+        return {"reason": (f"This conformer has no NBO under '{column}' "
+                           "(the key is absent here, e.g. a lone pair NBO's Lewis "
+                           "structure did not form in this conformer).")}
+    members = keys[stem]
+    pick = members[0]
+    for stat, choose in (("_min", min), ("_max", max)):
+        for f in ("energy", "occupancy"):
+            if field == f + stat:
+                pick = choose(members, key=lambda m: float(m.get(f) or 0.0))
+    kind = NBO_TYPES.get(str(pick.get("type")), "orbital")
+    spin = pick.get("spin")
+    of = f", {members.index(pick) + 1} of {len(members)}" if len(members) > 1 else ""
+    label = (f"NBO {pick['nbo_num']}{' ' + spin if spin else ''}: {pick.get('type')} "
+             f"({kind}) {stem}{of}, occupancy {float(pick.get('occupancy') or 0):.3f}"
+             + (f" - {role}" if role else ""))
+    row = {"nbo_num": pick["nbo_num"], "nbo_type": pick.get("type"),
+           "energy": pick.get("energy"), "occupancy": pick.get("occupancy")}
+    return {"row": row, "label": label, "kind": kind, "spin": spin,
+            "rank_from": None, "of": len(members)}
+
+
 def nbo_identity(folder: Path, column: str, site_atoms: list[dict]) -> dict:
     """Which NBO one `nbo_*` column is about on this conformer, from
     `orca_condensed.json` alone (no wavefunction needed): {"row", "label",
     "rank_from", "kind"} or {"reason"}."""
+    if CHEMICAL_NBO_RE.match(column) and not NBO_COLUMN_RE.match(column):
+        return chemical_nbo_identity(folder, column)
     try:
         rows = nbo_table(folder)
     except ValueError as exc:
@@ -761,7 +851,8 @@ def nbo(folder: Path, column: str, site_atoms: list[dict]) -> dict:
         return {"ok": False, "reason": nbo_missing_note(folder), "nbo": row}
     try:
         out = dict(_nbo_cube(str(src), src.stat().st_mtime, int(row["nbo_num"]),
-                             float(row["energy"]), f"{label} of {src.name}", label))
+                             float(row["energy"]), f"{label} of {src.name}", label,
+                             ident.get("spin")))
     except (ValueError, KeyError, TypeError) as exc:
         return {"ok": False, "reason": f"{src.name} could not be read: {exc}."}
     out["source"] = f"evaluated from {src.name}"

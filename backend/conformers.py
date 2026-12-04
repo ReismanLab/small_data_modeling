@@ -347,7 +347,7 @@ def for_descriptor(fs, key_value: str, column: str,
     # megabytes of cube each and come from their own route when asked for.
     from . import orbitals as _orbitals
     src = _orbitals.source_in(geo.parent)
-    is_nbo = bool(_orbitals.NBO_COLUMN_RE.match(column))
+    is_nbo = _orbitals.is_nbo_column(column)
     if is_nbo:
         out["nbo"] = _nbo_of(fs, cfg, column, geo.parent, wanted_marks(measure, site, row, cfg))
     out["orbitals"] = {"available": bool(src["kind"]),
