@@ -2,8 +2,8 @@
   "name": "NiH2_pyox",
   "label": "NiH2 pyox",
   "version": "20261111",
-  "description": "The LNiH2_library_002 pyox library, 49 ligands. Re-extracted 2026-11-11 with every atom of the oxazoline and pyridine rings numbered and described: all 55 pairwise distances among the 11 ring atoms, their ring angles and torsions, per-atom buried volume/SASA/pyramidalisation, and ring-level shape, puckering and HOMA. This install had no metadata.json at all, so the app inferred one and offered every numeric column as a descriptor - including n_conformers and the DFT CPU-hour columns. They are excluded here.",
-  "ligand_column": "smiles",
+  "description": "The LNiH2_library_002 pyox library, 49 ligands. Re-extracted 2026-11-11 with every atom of the oxazoline and pyridine rings numbered and described: all 55 pairwise distances among the 11 ring atoms, their ring angles and torsions, per-atom buried volume/SASA/pyramidalisation, and ring-level shape, puckering and HOMA. This install had no metadata.json at all, so the app inferred one and offered every numeric column as a descriptor - including n_conformers and the DFT CPU-hour columns. They are excluded here. The pipeline's `smiles` and `smiles_noH` columns hold the dihydro species perceived from the Ni complex (0 of 49 agree with the row's own InChIKey); `smiles_ligand`, added 2026-12-06 from the free-ligand structures of the 20261021 table, agrees for 49 of 49 and is the ligand column.",
+  "ligand_column": "smiles_ligand",
   "identity_kind": "smiles",
   "exclude_columns": [
     "all_conformers_completed",
@@ -26,7 +26,8 @@
     "numbering_backend",
     "numbering_notes",
     "numbering_status",
-    "smiles_noH"
+    "smiles_noH",
+    "smiles"
   ],
   "descriptor_sites": {
     "atoms": [
