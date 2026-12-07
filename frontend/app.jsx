@@ -2695,6 +2695,12 @@ function LibraryAbout({ fs, sessionId, setError, expert }) {
       {!fs.metadata_ok && <p style={{ margin: "0 0 6px" }}>
         <b>Provenance incomplete:</b> {(fs.metadata_problems || []).join("; ")}.
         Models built on it are not fully reproducible until these are filled in.</p>}
+      {/* Not a warning: a missing group map changes no number, only which
+          swap sources are available. It used to be reported in the line
+          above, which said every database the app generates was not
+          reproducible. */}
+      {(fs.capability_notes || []).length > 0 && <p style={{ margin: "0 0 6px" }}>
+        <b>Not declared:</b> {fs.capability_notes.join("; ")}.</p>}
       <b>How these numbers were computed</b>
       <dl className="kv" style={{ marginTop: 6 }}>
         {Object.entries(fs.computation || {}).map(([k, v]) =>
