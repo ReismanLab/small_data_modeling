@@ -5511,9 +5511,12 @@ const CHARGE_KINDS = [["q_mulliken", "Mulliken"], ["q_loewdin", "L\u00f6wdin"],
    everything conceptual DFT builds from them. */
 const ORBITAL_RE = /homo|lumo|gap|hardness|softness|electronegativ|electrophilic|chemical_potential|ionization|electron_affinity/i;
 const ORBITAL_POS = "#2a6fdb", ORBITAL_NEG = "#e0662d";
-/* A natural-bond-orbital column (orca_descriptors' `nbo_<rank>_<atoms>_<field>`):
-   its picture is that one NBO, from the conformer's singlepoint_nbo.json. */
-const NBO_RE = /^nbo_(homo|hm\d*|lp\d*)_/i;
+/* A natural-bond-orbital column: its picture is that one NBO, from the
+   conformer's singlepoint_nbo.json. Two namings - by rank
+   (`nbo_hm2_C1_Cl_energy`) and chemical (`nbo_BD_sigma_H2_Ni_dxy_Ni_boltz`,
+   `nbo_e2_LP_sp_N1_to_BDstar_sigma_Ni_H2`). Must accept exactly what
+   `orbitals.is_nbo_column` accepts; a test compares the two. */
+const NBO_RE = /^nbo_(?:(?:homo|hm\d*|lp\d*)_|(?:e2_)?(?:CR|LP|LV|LPstar|BD|BDstar|3C|3Cstar|3Cn)_)/;
 const VIB_COLOUR = "#d97706";
 const DIPOLE_COLOUR = "#7c3aed";
 const DIPOLE_SCALE = 0.6;   // A of arrow per debye
