@@ -1,21 +1,6 @@
 #!/usr/bin/env bash
-# Start the LigandLab app. First run: ./run.sh --install
-set -e
+# Start the app on macOS or Linux. Same as `python3 run.py`, which does all the
+# work: it used to be duplicated here, and this copy had none of run.py's
+# checks (Python version, a failed install retried, changed dependencies).
 cd "$(dirname "$0")"
-
-if [ ! -d .venv ]; then
-  echo "Creating virtual environment (.venv)..."
-  python3 -m venv .venv
-  ./.venv/bin/pip install --upgrade pip
-  ./.venv/bin/pip install -r requirements.txt
-fi
-
-if [ "$1" == "--install" ]; then
-  ./.venv/bin/pip install -r requirements.txt
-  shift
-fi
-
-echo ""
-echo "  Open your browser at:  http://127.0.0.1:8000"
-echo ""
-exec ./.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+exec python3 run.py "$@"

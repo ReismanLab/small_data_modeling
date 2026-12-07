@@ -13,17 +13,35 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both ends of requires-python in pyproject.toml: 3.11 is the version
+        # BUNNY's modeling.yml pins, 3.14 the newest a colleague can install.
+        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"      # the version BUNNY's modeling.yml pins
+          python-version: ${{ matrix.python-version }}
 
+      - uses: astral-sh/setup-uv@v6
+
+      # A pyproject.toml edited without re-locking would leave users on the
+      # old versions with no symptom; and the pip lock must be the uv lock.
+      - name: Lock files are current
+        run: |
+          uv lock --check
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/expected.lock
+          diff <(grep -v '^#' /tmp/expected.lock) <(grep -v '^#' requirements.lock)
+
+      # Through pip and the exported lock, because that is the path a user
+      # without uv takes, and the one most likely to break unnoticed.
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -r requirements.lock -r requirements-dev.txt
 
       - name: Tests
         run: pytest tests/ -q

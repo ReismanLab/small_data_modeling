@@ -1,5 +1,5 @@
 # Only needed to run the example notebooks and the test suite.
-#   pip install -r requirements-dev.txt
-pytest>=8.0
+#   pip install -r requirements.lock -r requirements-dev.txt
+# (with uv:  uv sync  - the dev group in pyproject.toml is installed by default)
 jupyterlab>=4.0
 jupytext>=1.16        # opens examples/*.py directly as notebooks

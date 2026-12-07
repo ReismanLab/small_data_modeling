@@ -2114,10 +2114,38 @@ the source and fails on a new unencoded call. JSON is safe either way:
 `json.dumps` escapes non-ASCII by default and nothing here passes
 `ensure_ascii=False`.
 
-**`run.py` is the portable entry point.** `run.sh` is bash and hard-codes
-`.venv/bin/python`, which is `.venv\Scripts\python.exe` on Windows. `run.py`
-branches on `os.name`, is standard-library only, and takes `--install` and
-`--port`.
+**`run.py` is the only entry point** (`run.sh` just execs `python3 run.py`).
+Standard-library only and importable under Python 3.9, because that is what
+macOS's `python3` is on a laptop that has never been used for Python.
+
+**Dependencies live in `pyproject.toml` and are locked**, in `uv.lock` and in
+`requirements.lock` (exported from it; `requirements.txt` only forwards to the
+lock). After editing `pyproject.toml`: `uv lock` then
+`uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.lock`;
+CI fails if either is stale. Before this, `>=` ranges gave each colleague
+whatever was newest on install day - a fresh clone got RDKit 2026.9.3 against
+2026.3.5 here - and the first multi-user day was mostly installation failures.
+Measured causes, each now handled in `run.py` and tested in
+`tests/test_bootstrap.py`:
+
+- **Only Python 3.11-3.14 can install it**, `requires-python = ">=3.11,<3.15"`.
+  numpy>=2.3 needs 3.11; the pinned scikit-learn 1.7.2 has no 3.15 wheels, so
+  pip tries to compile it. macOS's `python3` is 3.9.6. `run.py` uses uv when
+  present (`uv sync --frozen --inexact --no-dev` - it fetches a Python itself,
+  and `--inexact` keeps a hand-installed `robert`); otherwise it looks for
+  `python3.14`…`python3.11` / `py -3.x`, and says what to install if none.
+  `MIN_PYTHON`/`MAX_PYTHON` must match `requires-python`; a test checks.
+- **A venv existing was taken as "installed".** A failed first install left
+  `.venv/bin/python`, every later start skipped pip, and installing a correct
+  Python did not help because the 3.9 `.venv` stayed. Now a marker
+  (`.venv/.ligandlab-install.json`, the lock's sha256) is written only after
+  success, a changed lock reinstalls on the next start (so `git pull` needs no
+  `--install`), and a `.venv` made with an unsupported Python is rebuilt.
+- PyYAML was imported but undeclared, arriving only via `uvicorn[standard]`.
+
+Verified from a clean copy of the repo: the pip route launched from Python 3.9
+found 3.14, installed, served `/` and `/api/workflows`, and passed the 324
+tests; both routes replaced a planted 3.9 `.venv`.
 
 Everything else was checked and is fine: paths go through `pathlib`, the atomic
 writes use `Path.replace` (which is `os.replace` and overwrites on Windows), and
@@ -2297,7 +2325,7 @@ with `.venv`'s own — verified by checking which interpreter ends up serving.
 3. `python descriptors.py status --verify` — 6 conflicting duplicates per
    library, 1068 rows → 1062 unique, and confirmation the libraries load.
 
-**Check the environment before trusting a modelling result.** `requirements.txt`
+**Check the environment before trusting a modelling result.** `pyproject.toml`
 pins `scikit-learn==1.7.2` and `pandas<3` because M1c reproduces published
 coefficients, and RFECV/SelectKBest defaults have moved between releases:
 
