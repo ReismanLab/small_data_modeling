@@ -30,7 +30,8 @@ in full in [REFERENCES.md](REFERENCES.md).
 
 ## Getting started
 
-**Install:** Python 3.11+, then
+**Install:** [uv](https://docs.astral.sh/uv/getting-started/installation/)
+(recommended - it fetches the right Python itself) or Python 3.11-3.14, then
 
 ```bash
 git clone https://github.com/ReismanLab/small_data_modeling.git

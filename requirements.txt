@@ -1,50 +1,9 @@
-# Pinned to match the BUNNY paper's own modelling environment
-# (SigmanGroup/BNNY modeling.yml), because reproducing published coefficients
-# only means something if the library versions agree. RFECV and SelectKBest
-# defaults have moved between scikit-learn releases.
-scikit-learn==1.7.2
-numpy>=2.3,<3
-pandas>=2.3,<3
-scipy>=1.16
-rdkit>=2025.3
-
-# the interface
-fastapi>=0.110
-uvicorn[standard]>=0.27
-python-multipart>=0.0.9
-
-# figures, storage, IO
-matplotlib>=3.10
-bokeh>=3.4              # the interactive parity/projection plots, ligand on hover
-joblib>=1.5
-openpyxl>=3.1
-pyarrow>=14.0
-
-# tests
-pytest>=8.0
-
-# The machine learning engine. Install separately, since it pulls a large
-# dependency tree and is only needed once you run a model search:
-#     pip install robert
-# AQME is NOT required: BUNNY descriptors are precomputed, so the CSV workflow
-# needs ROBERT alone. See REFERENCES.md.
-# robert>=1.2
-
-# Open Reaction Database. Apache-2.0. Its datasets are parquet holding
-# serialized protobuf, so decoding needs this; the only new transitive
-# dependencies are protobuf and tqdm. Imported lazily, so the app starts and
-# every other feature works without it.
-ord-schema>=0.8.3
-
-# Reaction fingerprints. DRFP is MIT and deterministic - its package version
-# reproduces a fingerprint, so nothing has to be downloaded. It does pull
-# xgboost and click, which is heavier than it looks; depending on the published
-# package rather than reimplementing is still right, because the point is
-# fidelity to a published fingerprint.
-drfp>=0.3.7
-
-# rxnfp is NOT installed here. Its weights come from the HuggingFace Hub on
-# demand, but torch and transformers (~2.5 GB) cannot be fetched lazily, so it
-# is registered in `rxn_fingerprints.BACKENDS` and refuses with the install
-# command when absent - the same way ROBERT is optional:
-#     pip install torch transformers rxnfp
+# The dependencies are declared in pyproject.toml and locked in
+# requirements.lock (pip) and uv.lock (uv). This file only forwards to the
+# lock, so an old instruction to `pip install -r requirements.txt` still
+# installs the exact, tested versions rather than whatever is newest today.
+#
+# Do not add packages here - edit pyproject.toml, then:
+#     uv lock
+#     uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.lock
+-r requirements.lock

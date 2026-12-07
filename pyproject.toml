@@ -1,0 +1,67 @@
+# The one place the dependencies are declared.
+#
+# Two lock files are generated from it, and both are committed:
+#   uv.lock            - used by `uv` (run.py prefers it when uv is installed)
+#   requirements.lock  - the same versions for plain pip, which run.py falls
+#                        back to; regenerate it with
+#       uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.lock
+#
+# After changing anything below:  uv lock  &&  the export above.
+#
+# Why locked at all: a `>=` range gives each person whatever was newest on the
+# day they installed, so two laptops running "the same app" ran different
+# RDKit releases - whose canonical SMILES output is not stable between versions.
+
+[project]
+name = "ligandlab"
+version = "0.1.0"
+description = "Correlating N,N-bidentate ligand descriptors with enantioselectivity and yield"
+readme = "README.md"
+# The upper bound is real, not caution. numpy>=2.3 needs 3.11, and
+# scikit-learn 1.7.2 (pinned, see below) ships no wheels for 3.15, so pip
+# tries to compile it from source and fails without a compiler. Raise this
+# only together with the scikit-learn pin.
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    # Pinned to match the BUNNY paper's own modelling environment
+    # (SigmanGroup/BNNY modeling.yml): reproducing published coefficients only
+    # means something if the library versions agree, and RFECV / SelectKBest
+    # defaults have moved between scikit-learn releases.
+    "scikit-learn==1.7.2",
+    "numpy>=2.3,<3",
+    "pandas>=2.3,<3",
+    "scipy>=1.16",
+    "rdkit>=2025.3",
+    # the interface
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+    # figures, storage, IO
+    "matplotlib>=3.10",
+    "bokeh>=3.4",
+    "joblib>=1.5",
+    "openpyxl>=3.1",
+    "pyarrow>=14.0",
+    # Imported by orca_pipeline and cluster_sync. It used to arrive only
+    # because uvicorn[standard] happens to depend on it.
+    "pyyaml>=6.0",
+    # tests (selftest and the test suite are part of checking an install)
+    "pytest>=8.0",
+    # Open Reaction Database (Apache-2.0); imported lazily.
+    "ord-schema>=0.8.3",
+    # Reaction fingerprints (MIT, deterministic); imported lazily.
+    "drfp>=0.3.7",
+]
+# Not installed by default - see REFERENCES.md and docs/INSTALL.md:
+#   robert                      (pip install robert)
+#   torch transformers rxnfp    (~2.5 GB)
+
+[dependency-groups]
+dev = [
+    "jupyterlab>=4.0",
+    "jupytext>=1.16",
+]
+
+[tool.uv]
+# This is an application, not a library: install its dependencies, not itself.
+package = false

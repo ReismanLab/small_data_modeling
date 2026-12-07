@@ -1,33 +1,62 @@
 # Installing the reaction correlation workbench
 
 Everything here is for someone who has never installed a Python program. If you
-have, the short version is: Python 3.11+, `git clone`, `python3 run.py`, open
-<http://127.0.0.1:8000>.
+have, the short version is: install [uv](https://docs.astral.sh/uv/) (or have
+Python 3.11-3.14), `git clone`, `python3 run.py`, open <http://127.0.0.1:8000>.
 
 When it is running, the [user guide](USER_GUIDE.md) walks through a first
 analysis with the PyOx example in this repository.
 
-You need **Python 3.11 or newer** and nothing else. Everything the app uses is
-installed into a virtual environment inside the project folder, so nothing is
-added to your system Python and uninstalling is deleting the folder.
+You need **either uv or Python 3.11 to 3.14**, and nothing else. Everything the
+app uses is installed into a virtual environment inside the project folder, at
+the exact versions in the repository's lock files, so every laptop runs the same
+packages, nothing is added to your system Python, and uninstalling is deleting
+the folder.
 
 If you have never used a terminal: on macOS open **Terminal** (⌘-space, type
 "terminal"); on Windows open **PowerShell** (Start menu, type "powershell"); on
 Linux open your usual one. Every command below is typed there, one line at a
 time, pressing Return after each.
 
-## 1. Check you have Python
+## 1. Install uv (recommended) or check your Python
+
+**uv** is a small installer that fetches the right Python by itself, so it does
+not matter which Python your laptop has - or whether it has one. Most failed
+installs came from the wrong Python, so this is the step that avoids them. It
+needs no administrator rights.
+
+macOS and Linux:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Then **close the terminal and open a new one**. That's all; `run.py` finds and
+uses uv from then on.
+
+**Without uv** you need Python **3.11, 3.12, 3.13 or 3.14** - not older, and not
+3.15, which is too new for the scikit-learn version this app is pinned to.
+Check with:
 
 ```bash
 python3 --version
 ```
 
-On Windows use `python --version`. You want `3.11` or higher. If the command is
-not found, or the number is lower, install Python from
-[python.org/downloads](https://www.python.org/downloads/) - on Windows tick
-**"Add python.exe to PATH"** on the first screen of the installer, which is the
-one step that is easy to miss and the one that causes "python is not
-recognized" later. Then close the terminal, open a new one, and check again.
+(`python --version` on Windows). On a Mac, `python3` is often Apple's own 3.9;
+that is fine as long as another suitable Python is also installed, because
+`run.py` looks for `python3.14` … `python3.11` and uses that. If you have none,
+install **Python 3.12** from
+[python.org/downloads](https://www.python.org/downloads/) (scroll to "Looking
+for a specific release?") - on Windows tick **"Add python.exe to PATH"** on the
+first screen of the installer, which is the one step that is easy to miss and
+the one that causes "python is not recognized" later. Then close the terminal,
+open a new one.
 
 ## 2. Check you have git
 
@@ -114,7 +143,8 @@ alone on Windows, tells you where you are.
 python3 run.py
 ```
 
-On Windows: `python run.py`, or `py run.py` if that is not found.
+On Windows: `python run.py`, or `py run.py` if that is not found. With uv you
+can also use `uv run run.py`, which works even with no Python installed at all.
 
 The first run creates `.venv/` and downloads the packages - several minutes and
 a few hundred megabytes, with a lot of output. It is finished when it prints
@@ -124,13 +154,11 @@ a few hundred megabytes, with a lot of output. It is finished when it prints
 ```
 
 Open that address in your browser and you have the app. Stop it with **Ctrl-C**
-in the terminal (Ctrl, not ⌘, on macOS too). Later runs skip the install and
-start in seconds.
+in the terminal (Ctrl, not ⌘, on macOS too). Later runs start in seconds:
+they only install something when the lock file has changed (after a `git pull`)
+or when an earlier install did not finish.
 
-> `./run.sh` does exactly the same thing on macOS and Linux. On Windows use
-> `python run.py`: `run.sh` is a bash script and hard-codes `.venv/bin/python`,
-> which is `.venv\Scripts\python.exe` there. `run.py` branches on the platform,
-> so it is the one entry point that works everywhere.
+> `./run.sh` on macOS and Linux simply runs `python3 run.py`.
 
 ## 5. Confirm the install is healthy
 
@@ -158,11 +186,12 @@ delete those folders and run it again.
 
 ```bash
 git pull
-python3 run.py --install
+python3 run.py
 ```
 
-The `--install` reinstalls the requirements, which is only needed when they
-have changed; `python3 run.py` alone is enough otherwise.
+If the update changed the dependencies, `run.py` notices and installs them
+before starting. `python3 run.py --install` forces a full reinstall, which you
+should only need if something is broken.
 
 ## Optional extras
 
@@ -174,14 +203,20 @@ and says what is missing when you ask for them:
 ./.venv/bin/python -m pip install torch transformers rxnfp    # the learned reaction fingerprint (~2.5 GB)
 ```
 
+If uv set up the folder, `.venv` has no pip of its own: use
+`uv pip install --python .venv robert` instead. Either way they survive later
+starts - `run.py` does not remove packages it did not install.
+
 ## If something goes wrong
 
 | what you see | what it means |
 |---|---|
-| `python: command not found` | Python is not installed, or not on your PATH. Try `python3`, or `py` on Windows; otherwise reinstall from python.org with **Add to PATH** ticked. |
+| `python: command not found` | Python is not installed, or not on your PATH. Install uv (step 1) and run `uv run run.py`; or try `python3`, or `py` on Windows; otherwise install Python 3.12 from python.org with **Add to PATH** ticked. |
+| `This app needs Python 3.11 to 3.14` | `run.py` found no suitable Python. Install uv (step 1, easiest) or Python 3.12, open a new terminal, and run it again. |
+| `No matching distribution found for numpy` / `scikit-learn`, or pip tries to *build* scikit-learn | An old copy of the app, run with Python 3.9, 3.10 or 3.15. `git pull` and run `python3 run.py` again: it now picks a suitable Python and rebuilds `.venv` itself. |
 | `git: command not found`, or `git` opens a help page and nothing else | git is not installed, or you installed it in a window that was already open - close the terminal, open a new one, and check `git --version` again. See step 2. |
 | `No module named venv`, or the virtual environment cannot be created | On Debian or Ubuntu: `sudo apt install python3-venv`. |
-| The install fails part-way | Run `python3 run.py --install` again - a half-finished download is the usual cause. If it keeps failing, delete the `.venv` folder and start over. |
+| The install fails part-way | Run `python3 run.py` again - a half-finished download is the usual cause, and an install that did not finish is retried automatically. Behind a university proxy or VPN, try another network. If it keeps failing, delete the `.venv` folder and start over. |
 | `Address already in use` | The app is already running in another window, or something else has port 8000. Use `python3 run.py --port 8011` and open that port instead. |
 | The page loads but is blank | The interface fetches React, Babel and Bokeh from CDNs, so the first load needs internet. |
 | `python3 run.py` works but `./run.sh` says "permission denied" | `chmod +x run.sh`, or just use `python3 run.py`. |
@@ -197,12 +232,15 @@ python3 run.py
 
 Then open <http://127.0.0.1:8000>. Stop it with Ctrl-C.
 
-To reinstall dependencies after pulling changes, or to serve somewhere else:
+To force a full reinstall, or to serve somewhere else:
 
 ```bash
 python run.py --install
 python run.py --port 8011
 ```
+
+`python run.py --pip` ignores uv even when it is installed, which is only
+useful for checking the pip route.
 
 ## Running the other scripts
 
