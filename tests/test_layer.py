@@ -8879,3 +8879,34 @@ def test_an_nbo_column_says_what_kinds_of_orbital_it_holds_across_the_library():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_the_interface_recognises_every_nbo_column_the_backend_can_draw():
+    """`NBO_RE` in app.jsx decides whether a descriptor's 3D view opens on its
+    NBO and offers the "this NBO" button. It matched only the rank naming
+    (`nbo_hm2_...`), so a chemically named column such as
+    `nbo_BD_sigma_H2_Ni_dxy_Ni_boltz` - which `orbitals.is_nbo_column` accepts
+    and the backend can draw - got no button and opened on plain elements. The
+    two lists live in two languages, so this compares them on real names.
+    """
+    import re
+    from backend import orbitals
+    src = (Path(__file__).resolve().parent.parent
+           / "frontend" / "app.jsx").read_text(encoding="utf-8")
+    m = re.search(r"^const NBO_RE = /(.+)/([a-z]*);$", src, re.M)
+    assert m, "NBO_RE not found in app.jsx"
+    ui = re.compile(m.group(1), re.I if "i" in m.group(2) else 0)
+
+    drawable = ["nbo_hm2_C1_Cl_energy", "nbo_homo_N1_occupancy", "nbo_lp1_N2_energy",
+                "nbo_BD_sigma_H2_Ni_dxy_Ni_boltz", "nbo_LP_dz2_Ni_occupancy_mean",
+                "nbo_BDstar_sigma_Cl_C1_energy_mean", "nbo_CR_s_C1_energy",
+                "nbo_e2_LP_sp_N1_to_BDstar_sigma_Ni_H2", "nbo_LPstar_d_Ni_energy",
+                "nbo_3Cn_Ni_H1_H2_energy"]
+    not_nbo = ["HOMO_Boltz", "q_nbo_N1_boltz", "nbo_charge_Ni_boltz",
+               "fminus_cm5_C2_boltz", "NBO_BD_sigma_H2_Ni"]
+    for name in drawable:
+        assert orbitals.is_nbo_column(name.removesuffix("_boltz")), name
+        assert ui.match(name), f"app.jsx does not recognise {name}"
+    for name in not_nbo:
+        assert not orbitals.is_nbo_column(name), name
+        assert not ui.match(name), f"app.jsx wrongly treats {name} as an NBO"
