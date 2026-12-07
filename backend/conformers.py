@@ -213,6 +213,38 @@ def available(fs) -> dict:
     }
 
 
+def _ensemble_of(path: str) -> str:
+    """The ensemble a conformer path belongs to: the folder above the molecule.
+
+    Paths are `<root>/<ensemble>/<molecule>/<conformer>`, so the ensemble is the
+    third segment from the end.
+    """
+    parts = str(path).rstrip("/").split("/")
+    return parts[-3] if len(parts) >= 3 else ""
+
+
+def _pools_several_ensembles(num, path_column: str) -> bool:
+    """Whether this library's conformers come from more than one ensemble.
+
+    A pooled library holds the same molecule's conformers from several searches,
+    and each search numbers its own conformers from 1 - so `conf_8` names a
+    different structure in each. The geometry shown is still the right one, it
+    is resolved from the whole path; the LABEL beside it is what would read as
+    agreement with another database's `conf_8`. Measured on the real pooled set:
+    seven ensembles, 50,029 conformers, every molecule in several of them.
+    """
+    try:
+        return num[path_column].map(_ensemble_of).nunique() > 1
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+def _conformer_label(path: str, qualify: bool) -> str:
+    """What to call this conformer. Qualified by its ensemble in a pooled library."""
+    name = str(path).rstrip("/").split("/")[-1]
+    return f"{_ensemble_of(path)}/{name}" if qualify else name
+
+
 def for_descriptor(fs, key_value: str, column: str,
                    condensation: str | None, site: str | None = None,
                    measure: dict | None = None) -> dict:
@@ -325,7 +357,9 @@ def for_descriptor(fs, key_value: str, column: str,
     out.update(status="ok", weight=float(w[pos]),
                energy_hartree=float(e.iloc[pos]),
                relative_energy_kcal=rel,
-               conformer=str(row[cfg["path_column"]]).rstrip("/").split("/")[-1])
+               conformer=_conformer_label(
+                   str(row[cfg["path_column"]]),
+                   _pools_several_ensembles(num, cfg["path_column"])))
 
     base = Path(cfg.get("root") or ".").expanduser()
     geo = base / str(row[cfg["path_column"]]).strip("/") / (

@@ -120,9 +120,36 @@ def check_metadata(meta: dict) -> list[str]:
                          ("provenance", REQUIRED_PROVENANCE)):
         block = meta.get(parent) or {}
         problems += [f"missing '{parent}.{k}'" for k in keys if not block.get(k)]
-    if not meta.get("descriptor_groups"):
-        problems.append("missing 'descriptor_groups' (needed for descriptor swapping)")
     return problems
+
+
+def check_capabilities(meta: dict) -> list[str]:
+    """What this database cannot do for want of a declaration, not of provenance.
+
+    Kept apart from `check_metadata` because the two have different consequences
+    and were being reported as one. A missing `level_of_theory` means a number
+    cannot be traced to the calculation that produced it - that is a
+    reproducibility failure. A missing `descriptor_groups` costs nothing of the
+    sort: the group map is not in the fingerprint, not in the matrix hash and not
+    an input to any number, so a model fitted without it is the same model. What
+    it costs is one swap source, and not the default one - `spec["swap_source"]`
+    is `correlated_twins`, which reads the near-duplicates preprocessing pruned
+    and needs no metadata at all. Reporting it as "will not be fully
+    reproducible" overstated it on every database the app generates, none of
+    which declares property families.
+    """
+    notes: list[str] = []
+    groups = meta.get("descriptor_groups")
+    if not groups or not any(
+            isinstance(v, (list, tuple)) and v
+            for k, v in groups.items() if not str(k).startswith("_")):
+        notes.append(
+            "no property families are declared ('descriptor_groups'), so every "
+            "descriptor is one ungrouped pool. Refinement still runs on its "
+            "default source, the near-duplicates preprocessing pruned; what is "
+            "unavailable is swapping within a declared family "
+            "(swap_source 'descriptor_group' or 'both')")
+    return notes
 
 
 class FeatureSet:
@@ -219,6 +246,7 @@ class FeatureSet:
         if self.meta_missing and self.data_path is not None:
             self._infer_meta()
         self.metadata_problems = check_metadata(self.meta)
+        self.capability_notes = check_capabilities(self.meta)
         if self.meta_missing:
             self.metadata_problems.insert(0, "no metadata.json")
         self.load_report: dict = {}
@@ -522,6 +550,7 @@ class FeatureSet:
             "metadata_ok": self.meta_error is None and not self.metadata_problems,
             "metadata_error": self.meta_error,
             "metadata_problems": self.metadata_problems,
+            "capability_notes": self.capability_notes,
             "computation": self.meta.get("computation", {}),
             "provenance": self.meta.get("provenance", {}),
             "citation": self.meta.get("citation"),
@@ -944,6 +973,7 @@ def install_from_url(key: str, url: str, *, label: str | None = None,
         "identity": identity.describe(identity_kind),
         "workbook": book,
         "metadata_problems": check_metadata(meta),
+        "capability_notes": check_capabilities(meta),
         "summary": fs.summary(),
     }
 
